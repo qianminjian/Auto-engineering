@@ -71,7 +71,8 @@
 | `incidents/2026-09-03-real-host-l4-closure.md` | 候选 Build 双宿主真实 L4 终态与发布 evidence artifact 待补记录 |
 | `incidents/2026-09-28-generation-reuse-boundary.md` | 跨会话 Worker generation 复用、空 native artifact 与租约清理后的恢复边界 |
 | `IMPLEMENTATION-TRACKER.md` | 当前任务状态、优先级与 EARS 验收 |
-| `2026-10-27-loop-followup-tracker.md` | T1519–T1530 的 Worker 结果来源、宿主崩溃、L3 验收、并发发布与结构门禁明细；主 Tracker 分页，不改当前权威顺序 |
+| `2026-10-27-loop-followup-tracker.md` | T1519–T1533 的 Worker 结果来源、宿主崩溃、L3 验收、并发发布与结构门禁明细；主 Tracker 分页，不改当前权威顺序 |
+| `2026-11-23-loop-acceptance-design-review.md` | T1531 复核固定 L3 Canary 的同轮验收矛盾、分场景候选与切换前必须证明的真实宿主恢复路径；尚未改发布门槛 |
 | `2026-09-29-loop-design-implementation-audit.md` | 当前设计、代码分层、事故修复与未闭环发布证据的对照审计 |
 | `2026-10-03-loop-comprehensive-remediation-plan.md` | T913 全面审计、证据驱动修复、L2 与双宿主真实 L3/L4 实施计划 |
 | `HISTORY.md` | 历史里程碑与 Git 追溯入口 |
