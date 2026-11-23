@@ -1,0 +1,219 @@
+[[scenario]]
+id = "R01"
+priority = "P1"
+minimum_level = "L2"
+design_dimensions = ["worker.completed"]
+description = "多 Worker 只部分完成时不得误判整批完成。"
+required_evidence = { missing_worker_outcome = "未完成 Worker 仍被列为缺失 outcome", active_action_stable = "active Action 不提前推进" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_multi_worker_partial_completion_requires_all_outcomes"]
+
+[[scenario]]
+id = "R02"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["worker.completed"]
+description = "等待观察超时不等于 Worker 失败，仍运行的 Worker 可以完成同一 Action。"
+required_evidence = { running_worker_not_failed = "running Worker 未被判失败", same_action_resumed = "同一 Action 在 outcome 到达后继续" }
+test_nodeids = ["tests/test_phase85_async_lifecycle.py::test_public_cli_async_worker_trajectory_uses_current_action_artifacts"]
+
+[[scenario]]
+id = "R03"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = []
+description = "无效 native 业务结果必须在接受前被拒绝。"
+required_evidence = { protocol_failure = "结果被路由为协议失败", action_not_advanced = "失败结果未推进当前 Action" }
+test_nodeids = [
+  "tests/test_cli_dev_loop_tick.py::test_public_cli_routes_invalid_native_business_result_to_failure_outcome",
+  "tests/test_cli_dev_loop_tick.py::test_public_cli_finalize_preserves_invalid_native_failure",
+]
+
+[[scenario]]
+id = "R04"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["transaction.assembler_reject"]
+description = "损坏的私有 artifact 可由绑定的 native 事实修复，旧代际事实必须被拒绝。"
+required_evidence = { artifact_preserved = "原 artifact 被隔离并保留", no_duplicate_spawn = "同 generation/fence 修复时不重复 spawn" }
+test_nodeids = [
+  "tests/test_cli_dev_loop_tick.py::test_public_cli_repairs_private_artifact_through_finalize_validate_tick",
+  "tests/test_worker_evidence_recovery_contract.py::test_native_ready_rejects_stale_generation_or_fence",
+]
+
+[[scenario]]
+id = "R05"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["transaction.process_recovery"]
+description = "Coordinator 在 Worker outcome 提交后恢复时复用事实，不重新启动 Worker。"
+required_evidence = { action_preserved = "恢复后仍绑定原 active Action", spawn_count_unchanged = "Worker spawn 数未增加" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_resume_after_worker_outcome_does_not_respawn_worker"]
+
+[[scenario]]
+id = "R06"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["transaction.core_reject"]
+description = "Core 拒绝 Architect 结果后，拒绝与接受事件保持同一 Action 绑定，并复用已完成 Worker。"
+required_evidence = { outcomes_preserved = "既有 Worker outcomes 保留", accepted_once_no_spawn = "同 Action 只接受一次且不再 spawn", same_action_event_bound = "拒绝事实和后续接受结果均因果绑定原 Action" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_architect_result_repair_keeps_worker_outcomes_and_hides_spawn"]
+
+[[scenario]]
+id = "R07"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = []
+description = "重复结果保持幂等，迟到结果只审计、不改当前状态。"
+required_evidence = { duplicate_is_idempotent = "重复提交返回同一 next Action", late_result_no_advance = "迟到结果不推进 EventStore 当前 Action" }
+test_nodeids = [
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_duplicate_result_replays_same_next_action",
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_late_result_is_audited_without_advancing_current_action",
+]
+
+[[scenario]]
+id = "R08"
+priority = "P1"
+minimum_level = "L2"
+design_dimensions = ["transaction.process_recovery"]
+description = "多个独立 CLI 进程从唯一 EventStore 恢复并到达 TERMINAL。"
+required_evidence = { reaches_terminal = "跨进程轨迹最终为 TERMINAL", event_store_replay = "状态可由同一 EventStore 重放" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_single_component_reaches_terminal_across_processes"]
+
+[[scenario]]
+id = "R09"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["transaction.process_recovery"]
+description = "跨 Session 恢复须有 Worker 终态或经外层确认进程退出的 owner 证明；普通 SessionEnd 不足以接管，证据不明时等待且不 spawn。"
+required_evidence = { active_action_unique = "EventStore active Action 保持唯一", ambiguous_owner_waits = "无进程退出证据或仅有 SessionEnd/StopFailure 时 WAIT_RESOURCE 且无 spawn", owner_proof_allows_recovery = "匹配终态或 Action/session/build/generation/fence 绑定的 HostProcessExit 后安全恢复" }
+test_nodeids = [
+  "tests/test_cli_dev_loop_tick.py::test_worker_execution_identity_reuses_fact_generation_during_native_recovery",
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_native_recovery_reuses_generation_and_rotates_fence",
+  "tests/test_cli_dev_loop_tick.py::TestInitMode::test_public_resume_waits_when_session_changes_without_termination_evidence[None]",
+  "tests/test_cli_dev_loop_tick.py::TestInitMode::test_public_resume_waits_when_session_changes_without_termination_evidence[StopFailure]",
+  "tests/test_cli_dev_loop_tick.py::TestInitMode::test_public_resume_waits_after_matching_owner_session_end_without_worker_terminal_observation",
+  "tests/test_cli_dev_loop_tick.py::TestInitMode::test_public_resume_rotates_worker_generation_after_matching_terminal_observation[True]",
+  "tests/test_cli_dev_loop_tick.py::TestInitMode::test_public_resume_rotates_worker_generation_after_matching_terminal_observation[False]",
+  "tests/test_host_stop_report.py::test_owner_termination_proof_rejects_session_fence_mismatch[session-mismatch]",
+  "tests/test_host_stop_report.py::test_owner_termination_proof_rejects_session_fence_mismatch[build-mismatch]",
+]
+
+[[scenario]]
+id = "R10"
+priority = "P1"
+minimum_level = "L2"
+design_dimensions = []
+description = "恢复时宿主能力变化必须 fail-closed。"
+required_evidence = { stable_capability_error = "返回稳定能力不兼容错误", action_preserved = "EventStore 中 active Action 保持不变" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_resume_fails_closed_when_host_capability_changes"]
+
+[[scenario]]
+id = "R11"
+priority = "P1"
+minimum_level = "L2"
+design_dimensions = ["transaction.process_recovery"]
+description = "公开 resume 遇到内外 Action 身份错绑的 Stop Report 时必须拒绝，且保留 active Action。"
+required_evidence = { stable_identity_error = "CLI 返回稳定 Stop Report identity 错误而非 traceback", action_preserved = "EventStore 中原 active Action 未改变" }
+test_nodeids = ["tests/test_cli_dev_loop_tick.py::TestInitMode::test_public_resume_rejects_mismatched_stop_report_action_identity"]
+
+[[scenario]]
+id = "R12"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["worker.timed_out", "resource.budget_exhaustion"]
+description = "Worker 明确超时后保留同一 Action，且达到失败预算上限时有界停止。"
+required_evidence = { timeout_routed = "超时路由为 HOST_WORKER_TIMEOUT", action_preserved = "重试耗尽不更换 active Action" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_worker_failure_preserves_action_for_resource_wait"]
+
+[[scenario]]
+id = "R13"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["worker.failed"]
+description = "业务测试失败必须作为 Worker 失败交接，不能把业务 payload 伪装成成功 Result。"
+required_evidence = { public_failure_chain = "失败事实经公开 record/finalize/tick 链路", action_preserved = "失败后 active Action 保持不变" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_business_test_failure_uses_same_action_failure_path"]
+
+[[scenario]]
+id = "R14"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["resource.capacity"]
+description = "宿主容量不足或 Worker 所有权丢失时进入资源等待，不伪造 Worker 结果。"
+required_evidence = { resource_wait = "两类资源错误均进入 WAIT_RESOURCE", action_and_attestation_safe = "原 active Action 保持且无伪造 attestation" }
+test_nodeids = [
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_host_resource_failure_keeps_same_action_without_worker_result[HOST_AGENT_CAPACITY-agent_slot]",
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_host_resource_failure_keeps_same_action_without_worker_result[HOST_WORKER_OWNER_LOST-worker_ownership]",
+]
+
+[[scenario]]
+id = "R15"
+priority = "P1"
+minimum_level = "L2"
+design_dimensions = [
+  "coordinator.valid",
+  "transaction.first_finalize",
+  "transaction.accepted",
+  "resource.repeated_round_trips",
+  "resource.token_attribution",
+]
+description = "合法 Coordinator 结果必须沿 finalize、validate、tick 提交并由 EventStore 记录接受与下一 Action。"
+required_evidence = { result_causation_bound = "Result identity 与 Action causation 绑定", accepted_and_next_issued = "EventStore 同时记录 ResultAccepted 和下一 ActionIssued" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_gap_scan_finalize_validate_tick_roundtrip"]
+
+[[scenario]]
+id = "R16"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = [
+  "coordinator.empty",
+  "coordinator.missing_required",
+  "coordinator.type_error",
+]
+description = "Coordinator 结果为空、缺必填字段或字段类型错误时，不得推进或丢失 active Action。"
+required_evidence = { invalid_inputs_repaired = "三类结构无效输入均触发可操作 repair", result_not_accepted = "EventStore 仍只有原 active Action 且未接受 Result" }
+test_nodeids = [
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_rejects_invalid_coordinator_shapes_without_advancing[coordinator_payload0-empty]",
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_rejects_invalid_coordinator_shapes_without_advancing[coordinator_payload1-missing-required]",
+  "tests/test_p0_e2e_product_closure.py::test_public_cli_rejects_invalid_coordinator_shapes_without_advancing[coordinator_payload2-wrong-type]",
+]
+
+[[scenario]]
+id = "R17"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["coordinator.old_action_file"]
+description = "Coordinator 误传旧 Action 的工作文件时，Finalize 只能重绑并消费当前 Action 的输入。"
+required_evidence = { current_action_causation = "Result causation 绑定当前 Action", stale_result_ignored = "旧 Result 路径未写入或推进" }
+test_nodeids = ["tests/test_cli_dev_loop_tick.py::TestMutexAndLegacy::test_finalize_rebinds_stale_paths_to_active_action_work_files"]
+
+[[scenario]]
+id = "R18"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["worker.cancelled"]
+description = "原生 Worker cancelled 必须作为明确失败事实处理，保留当前 Action 并等待重试。"
+required_evidence = { cancellation_preserved = "Outcome 保留 cancelled 与 native handle", action_not_advanced = "失败 Result 不推进 EventStore active Action" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_cancelled_worker_follows_failure_and_waits_on_same_action"]
+
+[[scenario]]
+id = "R19"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["resource.context_timeout"]
+description = "Provider stream idle timeout 必须落 Stop Report；恢复复用已提交 Worker outcome 和同一 active Action。"
+required_evidence = { timeout_report_bound = "Stop Report 归一为 HOST_PROVIDER_STREAM_IDLE_TIMEOUT 且绑定原 Action", recovery_is_safe = "恢复不重启已完成 Worker、不接受伪造 Result，EventStore active Action 不变" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_provider_stream_idle_timeout_recovers_same_action"]
+
+[[scenario]]
+id = "R20"
+priority = "P0"
+minimum_level = "L2"
+design_dimensions = ["host.codex_claude_equivalent"]
+description = "Codex 与 Claude 从相同语义输入经公开 CLI 产生等价的接受结果和下一 Action。"
+required_evidence = { both_host_transitions = "两个宿主各自完成 finalize、validate、tick", equivalent_next_action = "EventStore 均接受唯一 Result 并产生语义相同的下一 Action" }
+test_nodeids = ["tests/test_p0_e2e_product_closure.py::test_public_cli_codex_claude_action_transition_is_semantically_equivalent"]
+
+[design_coverage]
+pending_dimensions = [
+]

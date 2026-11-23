@@ -11,12 +11,15 @@ from auto_engineering.loop.stages.plan_refine import PlanRefineHandler
 from auto_engineering.loop.tick_orchestrator import TickOrchestrator
 
 
-def _context(**extensions: object) -> TransitionContext:
+def _context(
+    *, include_audit_scope: bool = True, **extensions: object
+) -> TransitionContext:
+    defaults = {"audit_scope_files": []} if include_audit_scope else {}
     return TransitionContext(
         thread_id="thread-1",
         tick=5,
         event_sequence=10,
-        extensions=extensions,
+        extensions={**defaults, **extensions},
     )
 
 
@@ -214,6 +217,33 @@ def test_critic_preserves_explicit_cross_batch_blocker_for_refine() -> None:
     assert decision.action_context["feedback"] == [finding]
 
 
+def test_critic_refines_cross_batch_blocker_after_last_batch() -> None:
+    finding = {
+        "finding_id": "F-CROSS-LAST",
+        "severity": "P1",
+        "kind": "implementation_defect",
+        "file": "pyproject.toml",
+        "issue": "前一批的打包配置需要修复",
+    }
+
+    decision = CriticHandler().apply(
+        {"majors_in_a_row": 0, "total_majors": 0},
+        {
+            "verdict": "MAJOR",
+            "findings": [],
+            "cross_batch_findings": [finding],
+        },
+        _context(allowed_file_targets=[], has_more_batches=False),
+    )
+
+    assert decision.next_stage == "architect"
+    assert decision.refine_source == "critic"
+    assert not any(
+        event.event_type is LoopEventType.WORK_REOPENED
+        for event in decision.events
+    )
+
+
 def test_critic_legacy_out_of_scope_finding_is_plan_gap() -> None:
     """旧 Result 没有 kind 时，以文件边界确定性识别计划缺口。"""
     decision = CriticHandler().apply(
@@ -323,6 +353,7 @@ def test_assurance_bundle_recounts_findings_instead_of_trusting_worker() -> None
                         "architecture", "code_quality", "engineering",
                         "virtualization", "team_design_coverage",
                     ],
+                    "total_audited_files": 0,
                     "findings": [{
                         "severity": "P1", "authority_class": "objective_defect",
                         "description": "缺陷",
@@ -338,6 +369,126 @@ def test_assurance_bundle_recounts_findings_instead_of_trusting_worker() -> None
     assert decision.terminal is False
     assert decision.action_context["error"]["error_code"] == (
         "ASSURANCE_AUDIT_COUNT_MISMATCH"
+    )
+
+
+def test_assurance_bundle_rejects_audited_file_count_outside_core_scope() -> None:
+    decision = CriticHandler().apply(
+        {"majors_in_a_row": 0, "total_majors": 0},
+        {
+            "verdict": "APPROVE",
+            "findings": [],
+            "assurance_bundle": {
+                "component_verification": {
+                    "component": "Goal",
+                    "coverage_map": [],
+                    "missing_count": 0,
+                    "diverged_count": 0,
+                },
+                "system_audit": {
+                    "dimensions": [
+                        "architecture", "code_quality", "engineering",
+                        "virtualization", "team_design_coverage",
+                    ],
+                    "findings": [],
+                    "p0_count": 0,
+                    "p1_count": 0,
+                    "p2_count": 0,
+                    "total_audited_files": 1,
+                    "missing_count": 0,
+                    "diverged_count": 0,
+                },
+            },
+        },
+        _context(
+            has_more_batches=False,
+            assurance_component="Goal",
+            audit_scope_files=["a.py", "b.py"],
+        ),
+    )
+
+    assert decision.terminal is False
+    assert decision.action_context["error"]["error_code"] == (
+        "ASSURANCE_AUDIT_FILE_COUNT_MISMATCH"
+    )
+
+
+def test_missing_audited_file_count_reports_exact_core_scope_for_repair() -> None:
+    decision = CriticHandler().apply(
+        {"majors_in_a_row": 0, "total_majors": 0},
+        {
+            "verdict": "APPROVE",
+            "findings": [],
+            "assurance_bundle": {
+                "component_verification": {
+                    "component": "Goal",
+                    "coverage_map": [],
+                    "missing_count": 0,
+                    "diverged_count": 0,
+                },
+                "system_audit": {
+                    "dimensions": [
+                        "architecture", "code_quality", "engineering",
+                        "virtualization", "team_design_coverage",
+                    ],
+                    "findings": [],
+                    "p0_count": 0,
+                    "p1_count": 0,
+                    "p2_count": 0,
+                    "missing_count": 0,
+                    "diverged_count": 0,
+                },
+            },
+        },
+        _context(
+            has_more_batches=False,
+            assurance_component="Goal",
+            audit_scope_files=["a.py", "b.py"],
+        ),
+    )
+
+    error = decision.action_context["error"]
+    assert error["error_code"] == "ASSURANCE_AUDIT_FILE_COUNT_MISMATCH"
+    assert "expected=2" in error["message"]
+
+
+def test_assurance_bundle_rejects_missing_core_audit_scope() -> None:
+    decision = CriticHandler().apply(
+        {"majors_in_a_row": 0, "total_majors": 0},
+        {
+            "verdict": "APPROVE",
+            "findings": [],
+            "assurance_bundle": {
+                "component_verification": {
+                    "component": "Goal",
+                    "coverage_map": [],
+                    "missing_count": 0,
+                    "diverged_count": 0,
+                },
+                "system_audit": {
+                    "dimensions": [
+                        "architecture", "code_quality", "engineering",
+                        "virtualization", "team_design_coverage",
+                    ],
+                    "findings": [],
+                    "p0_count": 0,
+                    "p1_count": 0,
+                    "p2_count": 0,
+                    "total_audited_files": 0,
+                    "missing_count": 0,
+                    "diverged_count": 0,
+                },
+            },
+        },
+        _context(
+            include_audit_scope=False,
+            has_more_batches=False,
+            assurance_component="Goal",
+        ),
+    )
+
+    assert decision.action_context["error"]["error_code"] == (
+        "ASSURANCE_AUDIT_SCOPE_MISSING"
     )
 
 

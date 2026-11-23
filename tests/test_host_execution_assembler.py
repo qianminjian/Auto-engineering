@@ -18,6 +18,10 @@ from auto_engineering.host.execution_assembler import (
     collect_host_evidence_violations,
 )
 from auto_engineering.host.outcome_recovery import OutcomeRecoveryService
+from auto_engineering.host.path_contract import (
+    worker_native_result_path,
+    worker_outcome_path,
+)
 from auto_engineering.host.result_contract import ResultContractService
 from auto_engineering.host.spawn_contract import WorkerInvocationSpec
 from auto_engineering.host.worker_attestation import (
@@ -607,6 +611,67 @@ def test_record_worker_outcome_merges_business_artifact_with_host_fact(
     assert outcomes == [recorded]
 
 
+def test_record_architect_plan_without_alternative_branch_and_native_prose(
+    tmp_path: Path,
+) -> None:
+    """完整计划分支可省略互斥变更分支，原生说明文字不覆盖业务产物。"""
+
+    action = _action(tmp_path)
+    action["expected_format"] = {
+        "plan": "string",
+        "batch_plan": "array",
+        "file_list": "array",
+        "contracts": "array",
+        "obligations": "array",
+        "decision_impacts": "array",
+        "design_change_requests": "array",
+    }
+    action["host_execution"]["work_files"] = {
+        "outcomes": ".ae-state/host-runtime/work/outcomes.json",
+    }
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    payload = {
+        "plan": "按既有设计实施",
+        "batch_plan": [{"batch_id": "B1", "tasks": []}],
+        "file_list": [],
+        "contracts": [],
+        "obligations": [],
+        "decision_impacts": [],
+    }
+    private_path = tmp_path / action["spawn"]["invocations"][0]["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    private_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    assembler = HostExecutionAssembler(tmp_path)
+    assembler.stage_native_result(
+        action=action,
+        worker_id="critic-0",
+        native_result_file=native_path,
+        raw_envelope=(
+            '{"content":[{"type":"text","text":"Architect 已完成"}]}'
+        ).encode(),
+    )
+    recorded = assembler.record_worker_outcome(
+        action=action,
+        worker_id="critic-0",
+        native_worker_handle="native-architect-1",
+        native_result_file=native_path,
+        status="completed",
+        actual_model="opus",
+        isolation_evidence="fork_turns=none",
+    )
+
+    assert recorded["payload"] == payload
+    assert json.loads(private_path.read_text(encoding="utf-8")) == payload
+    outcomes = json.loads(
+        (tmp_path / ".ae-state/host-runtime/work/outcomes.json").read_text()
+    )["outcomes"]
+    assert outcomes == [recorded]
+
+
 def test_record_worker_outcome_routes_business_test_failure_to_worker_failure(
     tmp_path: Path,
 ) -> None:
@@ -768,6 +833,33 @@ def test_stage_native_result_preserves_exact_envelope_atomically(
     )
 
     assert native_path.read_bytes() == raw_envelope
+
+
+def test_stage_native_result_rejects_replacing_hook_captured_envelope(
+    tmp_path: Path,
+) -> None:
+    """stdin 不能覆盖 Hook 已捕获的另一份原生回包。"""
+
+    action = _action(tmp_path)
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    native_path = tmp_path / native_ref
+    original = b'{"worker_id":"critic-0","status":"completed","payload":{"verdict":"APPROVE"},"summary":"native"}'
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_bytes(original)
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_NATIVE_RESULT_CONFLICT:critic-0",
+    ):
+        HostExecutionAssembler(tmp_path).stage_native_result(
+            action=action,
+            worker_id="critic-0",
+            native_result_file=native_path,
+            raw_envelope=b'{"worker_id":"critic-0","status":"completed","payload":{"verdict":"REJECT"},"summary":"rewritten"}',
+        )
+
+    assert native_path.read_bytes() == original
 
 
 def test_record_only_recovery_view_reuses_plan_without_spawn(
@@ -1066,6 +1158,214 @@ def test_record_worker_outcome_repairs_invalid_private_artifact_from_bound_nativ
     ).hexdigest()
     quarantined_artifact = tmp_path / quarantine_record["quarantined_artifact_ref"]
     assert quarantined_artifact.read_bytes() == json.dumps(private_artifact).encode()
+
+
+def test_record_worker_outcome_rejects_duplicate_native_json_keys(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = b'{"plan":"first","plan":"second"}'
+    native_path.write_bytes(original_bytes)
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_NATIVE_RESULT_INVALID:critic-0",
+    ):
+        HostExecutionAssembler(tmp_path).record_worker_outcome(
+            action=action,
+            worker_id="critic-0",
+            native_worker_handle="native-duplicate-1",
+            native_result_file=native_path,
+            status="completed",
+            actual_model="unreported",
+            isolation_evidence="fork_turns=none",
+        )
+    assert native_path.read_bytes() == original_bytes
+
+
+def test_record_worker_outcome_repairs_duplicate_private_json_keys_from_native_result(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    private_path = tmp_path / action["spawn"]["invocations"][0]["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    original_bytes = (
+        b'{"worker_id":"critic-0","status":"failed",'
+        b'"status":"completed","payload":{"verdict":"APPROVE"},'
+        b'"summary":"native completion"}'
+    )
+    private_path.write_bytes(original_bytes)
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(
+        json.dumps({
+            "worker_id": "critic-0",
+            "status": "completed",
+            "payload": {"verdict": "APPROVE"},
+            "summary": "native completion",
+        }),
+        encoding="utf-8",
+    )
+
+    recorded = HostExecutionAssembler(tmp_path).record_worker_outcome(
+        action=action,
+        worker_id="critic-0",
+        native_worker_handle="native-critic-1",
+        native_result_file=native_path,
+        status="completed",
+        actual_model="unreported",
+        isolation_evidence="fork_turns=none",
+    )
+
+    assert recorded["payload"] == {"verdict": "APPROVE"}
+    assert not private_path.exists()
+    quarantines = list(
+        (tmp_path / ".ae-state/host-runtime/worker-outcome-quarantine").glob("*.json")
+    )
+    assert len(quarantines) == 1
+    quarantine = json.loads(quarantines[0].read_text(encoding="utf-8"))
+    archived = tmp_path / quarantine["quarantined_artifact_ref"]
+    assert archived.read_bytes() == original_bytes
+
+
+def test_record_worker_outcome_rejects_native_result_replaced_after_host_capture(
+    tmp_path: Path,
+) -> None:
+    """私有结果损坏时，Hook 捕获后被替换的正文不得成为修复权威。"""
+
+    action = _action(tmp_path)
+    action["execution_generation"] = 1
+    action["fencing_token"] = "a" * 64
+    template = action["host_execution"]["workers"][0]
+    template.update({"execution_generation": 1, "fencing_token": "b" * 64})
+    outcome_ref = worker_outcome_path("action-1", "critic-0", 1)
+    action["spawn"]["invocations"][0]["outcome_path"] = outcome_ref
+    template["outcome_path"] = outcome_ref
+    native_ref = worker_native_result_path("action-1", "critic-0", 1)
+    template["native_result_path"] = native_ref
+    private_path = tmp_path / outcome_ref
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    private_path.write_text('{"status":"completed"}', encoding="utf-8")
+
+    assembler = HostExecutionAssembler(tmp_path)
+    native_path = tmp_path / native_ref
+    captured = json.dumps({
+        "worker_id": "critic-0",
+        "status": "completed",
+        "payload": {"verdict": "APPROVE"},
+        "summary": "captured native result",
+    }).encode()
+    assembler.stage_native_result(
+        action=action,
+        worker_id="critic-0",
+        native_result_file=native_path,
+        raw_envelope=captured,
+    )
+    native_path.write_bytes(json.dumps({
+        "worker_id": "critic-0",
+        "status": "completed",
+        "payload": {"verdict": "REJECT"},
+        "summary": "replaced native result",
+    }).encode())
+
+    with pytest.raises(
+        WorkerOutcomeCollectionError,
+        match="HOST_PROTOCOL_FAILURE:critic-0",
+    ):
+        assembler.inspect_private_worker_artifacts(action=action)
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_NATIVE_RESULT_CONTENT_MISMATCH:critic-0",
+    ):
+        assembler.record_worker_outcome(
+            action=action,
+            worker_id="critic-0",
+            native_worker_handle="native-critic-1",
+            native_result_file=native_path,
+            status="completed",
+            actual_model="unreported",
+            isolation_evidence="fork_turns=none",
+        )
+
+
+def test_record_worker_outcome_rejects_noncanonical_bound_native_result_path(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    template = action["host_execution"]["workers"][0]
+    template["execution_generation"] = 2
+    template["fencing_token"] = "f" * 64
+    native_ref = ".ae-state/host-runtime/native-results/legacy.json"
+    template["native_result_path"] = native_ref
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(json.dumps({
+        "worker_id": "critic-0",
+        "status": "completed",
+        "payload": {"verdict": "APPROVE"},
+        "summary": "native completion",
+    }), encoding="utf-8")
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_NATIVE_RESULT_PATH_INVALID:critic-0",
+    ):
+        HostExecutionAssembler(tmp_path).record_worker_outcome(
+            action=action,
+            worker_id="critic-0",
+            native_worker_handle="native-critic-1",
+            native_result_file=native_path,
+            status="completed",
+            actual_model="unreported",
+            isolation_evidence="fork_turns=none",
+        )
+
+
+def test_record_worker_outcome_does_not_mutate_target_of_private_path_symlink(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    invocation = action["spawn"]["invocations"][0]
+    private_path = tmp_path / invocation["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = tmp_path / "user-owned.json"
+    original_target = b'{"keep":"untouched"}'
+    target_path.write_bytes(original_target)
+    private_path.symlink_to(target_path)
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(json.dumps({
+        "worker_id": "critic-0",
+        "status": "completed",
+        "payload": {"verdict": "APPROVE"},
+        "summary": "native completion",
+    }), encoding="utf-8")
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_OUTCOME_PATH_SYMLINK:critic-0",
+    ):
+        HostExecutionAssembler(tmp_path).record_worker_outcome(
+            action=action,
+            worker_id="critic-0",
+            native_worker_handle="native-critic-1",
+            native_result_file=native_path,
+            status="completed",
+            actual_model="unreported",
+            isolation_evidence="fork_turns=none",
+        )
+
+    assert private_path.is_symlink()
+    assert target_path.read_bytes() == original_target
 
 
 def test_record_worker_outcome_rejects_nested_codex_result_wrapper(
@@ -1744,6 +2044,66 @@ def test_record_worker_outcome_replaces_same_generation_protocol_placeholder(
     assert json.loads(
         (tmp_path / ".ae-state/host-runtime/work/outcomes.json").read_text()
     )["outcomes"] == [repaired]
+
+
+def test_native_business_conflict_cannot_be_repaired_by_rewriting_private_file(
+    tmp_path: Path,
+) -> None:
+    """同一次执行的真实内容冲突不能靠事后改写私有文件洗成成功。"""
+
+    action = _action(tmp_path)
+    action["host_execution"]["work_files"] = {
+        "outcomes": ".ae-state/host-runtime/work/outcomes.json",
+    }
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    private_path = tmp_path / action["spawn"]["invocations"][0]["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    private_path.write_text(json.dumps({
+        "worker_id": "critic-0",
+        "status": "completed",
+        "payload": {"verdict": "APPROVE"},
+        "summary": "私有结果",
+    }), encoding="utf-8")
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(json.dumps({
+        "content": [{"type": "text", "text": '{"verdict":"REJECT"}'}],
+    }), encoding="utf-8")
+    assembler = HostExecutionAssembler(tmp_path)
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_NATIVE_RESULT_CONFLICT:critic-0",
+    ):
+        assembler.record_worker_outcome(
+            action=action, worker_id="critic-0", native_worker_handle="native-host-1",
+            native_result_file=native_path, status="completed", actual_model="host-model",
+            isolation_evidence="fork_turns=none",
+        )
+    failure = assembler.record_host_protocol_failure(
+        action=action, worker_id="critic-0", native_worker_handle="native-host-1",
+        actual_model="host-model", isolation_evidence="fork_turns=none",
+        detail="WORKER_NATIVE_RESULT_CONFLICT:critic-0", native_output_available=True,
+    )
+    private_path.write_text(json.dumps({
+        "worker_id": "critic-0",
+        "status": "completed",
+        "payload": {"verdict": "REJECT"},
+        "summary": "事后改写",
+    }), encoding="utf-8")
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="OUTCOMES_CONFLICT:critic-0",
+    ):
+        assembler.record_worker_outcome(
+            action=action, worker_id="critic-0", native_worker_handle="native-host-1",
+            native_result_file=native_path, status="completed", actual_model="host-model",
+            isolation_evidence="fork_turns=none",
+        )
+    assert json.loads(
+        (tmp_path / action["host_execution"]["work_files"]["outcomes"]).read_text()
+    )["outcomes"] == [failure]
 
 
 def test_record_worker_outcome_replaces_failed_prior_generation_on_retry(
@@ -2495,6 +2855,55 @@ def test_restore_prepared_journal_materializes_authoritative_outcomes(
 
     assert restored is None
     assert json.loads(target.read_text()) == {"outcomes": [original]}
+
+
+def test_restore_rejects_action_id_that_is_not_a_safe_journal_name(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    action["message_id"] = "../../../../outside-action"
+
+    with pytest.raises(HostEvidenceValidationError, match="ACTION_IDENTITY_INVALID"):
+        HostExecutionAssembler(tmp_path).restore_committed_result_to_file(
+            action=action,
+            result_path=Path("result.json"),
+        )
+
+
+def test_restore_prepared_journal_rejects_changed_outcome_fingerprint(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    original = NativeWorkerOutcome(
+        worker_id="critic-0",
+        native_worker_handle="agent-123",
+        status="completed",
+        payload={"verdict": "PASS"},
+        summary="通过",
+        actual_model="gpt-5.6-sol",
+        isolation_evidence="fork_context=false",
+    ).to_dict()
+    journal = tmp_path / ".ae-state/host-runtime/outcomes/action-1.json"
+    journal.parent.mkdir(parents=True)
+    journal.write_text(json.dumps({
+        "schema_version": "1.0",
+        "status": "prepared",
+        "action_message_id": "action-1",
+        "outcomes": [original],
+        "outcomes_fingerprint": "tampered-fingerprint",
+    }))
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_MISMATCH",
+    ):
+        HostExecutionAssembler(tmp_path).restore_committed_result_to_file(
+            action=action,
+            result_path=Path("result.json"),
+            outcomes_path=Path("recovered-outcomes.json"),
+        )
+
+    assert not (tmp_path / "recovered-outcomes.json").exists()
 
 
 def test_restore_rejected_journal_materializes_authoritative_outcomes(

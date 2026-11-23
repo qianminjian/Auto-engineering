@@ -107,6 +107,49 @@ def test_activation_builds_baseline_from_projected_candidate(tmp_path) -> None:
     assert "plan_patch_base_revision" in state._runtime_ctx
 
 
+def test_activation_persists_validated_design_decision_evidence(tmp_path) -> None:
+    batch = {
+        "batch_id": "B1",
+        "component": "Core",
+        "design_section": "§1",
+        "tasks": [{"id": "T1", "description": "实现", "file_targets": ["src/core.py"]}],
+    }
+    impacts = [{"decision_id": "D-1", "impact": "preserve"}]
+    decision_evidence = {
+        "schema_version": "1.0",
+        "semantic_enforcement": "full",
+        "source_ref": "design/spec.md",
+        "source_sha256": "a" * 64,
+        "impacts": impacts,
+    }
+    state = EngineState(thread_id="thread-1", requirement="按设计实现")
+    state.batch_plan = [batch]
+    state._runtime_ctx["architecture_candidate"] = {
+        "plan": "保留现有设计",
+        "batch_plan": [batch],
+        "contracts": {},
+        "obligations": [],
+        "decision_impacts": impacts,
+    }
+    state._runtime_ctx["design_decision_evidence"] = decision_evidence
+    emitted: list[tuple[LoopEventType, dict]] = []
+
+    result = ArchitectureActivationService(tmp_path).activate(
+        state=state,
+        design_doc=None,
+        batch_state=None,
+        progress_tree=None,
+        verification_layers=None,
+        emit=lambda event_type, payload: emitted.append((event_type, payload)),
+    )
+
+    assert result.baseline["design_decision_evidence"] == decision_evidence
+    assert emitted[0][0] is LoopEventType.ARCHITECTURE_BASELINE_ACCEPTED
+    assert emitted[0][1]["baseline"]["design_decision_evidence"] == (
+        decision_evidence
+    )
+
+
 def test_plan_patch_activation_compares_canonical_routed_batches(tmp_path) -> None:
     old_batch = {
         "batch_id": "B1",

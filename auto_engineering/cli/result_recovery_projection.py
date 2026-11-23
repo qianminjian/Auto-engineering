@@ -6,10 +6,20 @@ import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from auto_engineering.cli.architect_repair_guidance import architect_repair_guidance
+from auto_engineering.cli.component_verifier_repair_guidance import (
+    component_verifier_repair_guidance,
+)
+from auto_engineering.cli.critic_repair_guidance import critic_repair_guidance
+from auto_engineering.cli.gap_scan_repair_guidance import gap_scan_repair_guidance
 from auto_engineering.cli.native_result_recovery import native_result_worker_ids
+from auto_engineering.cli.reinitialization_recovery import (
+    complete_selected_reinitialization,
+)
+from auto_engineering.cli.result_rejection_fact import (
+    record_result_rejection_fact,  # noqa: F401
+)
 from auto_engineering.cli.state_reconciliation_projection import (
     validate_state_reconciliation_result_file,  # noqa: F401
 )
@@ -18,15 +28,35 @@ from auto_engineering.host.outcome_file import (
     parse_outcomes_document,
 )
 from auto_engineering.host.recovery_contract import WORKER_PROTOCOL_ERROR_CODES
+from auto_engineering.loop.action_responses import ErrorResponse
 
 if TYPE_CHECKING:
     from auto_engineering.loop.event_store import SQLiteEventStore
 
 
+def read_result_candidate(result_file: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """读取一次候选 Result，并返回稳定的解析错误描述。"""
+
+    try:
+        result = json.loads(result_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"无法解析 result 文件: {exc}"
+    if not isinstance(result, dict):
+        return None, "result 文件必须是 JSON object"
+    return result, None
+
+
+def result_parse_error_action(
+    message: str,
+    current_state: dict[str, Any],
+) -> dict[str, Any]:
+    return ErrorResponse("RESULT_PARSE_ERROR", message, current_state).to_dict()
+
+
 def record_outcome_acceptance(
     *,
     root: Path,
-    submitted_result_file: Path,
+    submitted_result: Mapping[str, Any] | None,
     core_response: Mapping[str, Any],
 ) -> bool:
     """用 Core 响应完成宿主候选 Result 事务；无 journal 时保持兼容。"""
@@ -37,15 +67,11 @@ def record_outcome_acceptance(
         OutcomeJournalTransitionError,
     )
 
-    try:
-        submitted = json.loads(submitted_result_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(submitted, Mapping):
+    if not isinstance(submitted_result, Mapping):
         return False
     journal = OutcomeJournal(root)
     try:
-        return journal.complete_from_core(submitted, core_response)
+        return journal.complete_from_core(submitted_result, core_response)
     except OutcomeJournalTransitionError as exc:
         raise RuntimeError(f"OUTCOME_ACCEPTANCE_RECORD_FAILED:{exc}") from exc
 
@@ -101,6 +127,23 @@ def project_result_repair_action(
             rejection_message,
             projected["result_rejection"].get("violations", []),
         )
+        if active_action.get("stage") == "critic":
+            repair_instruction += critic_repair_guidance(
+                projected["result_rejection"].get("error_code"),
+                rejection_message,
+                projected["result_rejection"].get("violations", []),
+            )
+        if active_action.get("action") == "gap_scan":
+            repair_instruction += gap_scan_repair_guidance(
+                str(projected["result_rejection"].get("error_code", "")),
+                rejection_message,
+                projected["result_rejection"].get("violations", []),
+            )
+        if active_action.get("action") == "component_verifier":
+            repair_instruction += component_verifier_repair_guidance(
+                str(projected["result_rejection"].get("error_code", "")),
+                rejection_message,
+            )
     projected["instruction"] = (
         f"{original_instruction}\n\n## Result 修复\n\n{repair_instruction}"
         if isinstance(original_instruction, str) and original_instruction
@@ -191,6 +234,12 @@ def project_submitted_worker_failure_recovery(
         project_root=root,
         action=mapped_action,
     )
+    native_result_workers = native_result_worker_ids(
+        host_execution,
+        action=mapped_action,
+        root=root,
+        root_bound_path_fn=root_bound_path_fn,
+    )
     if classification.code in {
         "HOST_WORKER_ARTIFACT_REPAIRABLE",
         "HOST_WORKER_ATTESTATION_MISSING",
@@ -198,7 +247,14 @@ def project_submitted_worker_failure_recovery(
         return project_host_attestation_repair_action_fn(
             mapped_action,
             worker_id=classification.worker_id,
+            worker_ids=tuple(
+                worker_id
+                for worker_id in native_result_workers
+                if worker_id != classification.worker_id
+            ),
             detail=classification.detail or "private_business_artifact_only",
+            missing_fields=classification.missing_fields,
+            artifact_refs=classification.artifact_refs,
             repair_kind=(
                 "worker_artifact"
                 if classification.code == "HOST_WORKER_ARTIFACT_REPAIRABLE"
@@ -211,17 +267,15 @@ def project_submitted_worker_failure_recovery(
             worker_id=classification.worker_id,
             detail=classification.detail or "private_native_protocol_invalid",
             repair_kind="protocol_failure",
+            missing_fields=classification.missing_fields,
+            artifact_refs=classification.artifact_refs,
+            native_result_rejection=classification.native_result_rejection,
         )
-    native_result_workers = native_result_worker_ids(
-        host_execution,
-        action=mapped_action,
-        root=root,
-        root_bound_path_fn=root_bound_path_fn,
-    )
-    if len(native_result_workers) == 1:
+    if native_result_workers:
         return project_host_attestation_repair_action_fn(
             mapped_action,
             worker_id=native_result_workers[0],
+            worker_ids=tuple(native_result_workers[1:]),
             detail="native_result_ready_without_record_worker_outcome",
         )
     return None
@@ -229,7 +283,8 @@ def project_submitted_worker_failure_recovery(
 
 def process_state_reconciliation_result(
     *,
-    result_file: Path,
+    result_file: Path | None,
+    submitted_result: Mapping[str, Any] | None = None,
     root: Path,
     events: SQLiteEventStore,
     debug: bool = False,
@@ -239,9 +294,14 @@ def process_state_reconciliation_result(
 ) -> dict | None:
     """处理协调 Gate Result；非协调 Result 返回 None 交回常规 Tick。"""
 
-    try:
-        result = json.loads(result_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    if isinstance(submitted_result, Mapping):
+        result = dict(submitted_result)
+    elif result_file is not None:
+        try:
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None
+    else:
         return None
     if not isinstance(result, dict):
         return None
@@ -251,62 +311,36 @@ def process_state_reconciliation_result(
     if resolution.get("resolution") == "reconcile":
         return None
 
-    from auto_engineering.loop.protocol import payload_digest
     from auto_engineering.loop.state_reconciliation import StateReconciliationService
 
     thread_id = result.get("thread_id")
     causation_id = result.get("causation_id")
-    if isinstance(thread_id, str) and isinstance(causation_id, str):
-        replay = events.load_protocol_result(thread_id, causation_id)
-        if replay is not None:
-            previous_hash, response = replay
-            if previous_hash != payload_digest(result):
-                raise ValueError("RESULT_CONFLICT: 相同协调 Gate 已提交不同选择")
-            return response
+    outcome = StateReconciliationService(events).select(result)
+    if outcome.choice != "reinitialize":
+        return dict(outcome.response)
+    if outcome.response.get("thread_id") != thread_id:
+        return dict(outcome.response)
 
     old_state = events.load_projection(str(thread_id))
     if old_state is None:
         raise ValueError("STATE_CORRUPT: 协调 Result 对应的旧 thread 不存在")
-    outcome = StateReconciliationService(events).select(result)
-    if outcome.choice != "reinitialize":
-        return dict(outcome.response)
-
-    old_thread_id = old_state.thread_id
-    new_thread_id = str(uuid4())
-    try:
-        inj = build_injectables_fn(root)
-        orch = tick_orchestrator_cls(
-            root,
-            event_store=events,
-            context_offloader=inj["context_offloader"],
-            session_summarizer=inj.get("session_summarizer"),
-            tracer=inj["tracer"],
-            audit_logger=inj["audit_logger"],
-            debug=debug,
-            debug_dir=debug_dir,
-        )
-        design_doc_path = outcome.intent.get("design_doc_path")
-        if not isinstance(design_doc_path, str) or not design_doc_path:
-            raise ValueError("STATE_RECONCILIATION_INTENT_INVALID")
-        from auto_engineering.loop.design_ledger_reinitialization import (
-            reinitialize_design_intake,
-        )
-
-        resolved_design_doc = Path(design_doc_path)
-        if not resolved_design_doc.is_absolute():
-            resolved_design_doc = root / resolved_design_doc
-        reinitialize_design_intake(root, resolved_design_doc)
-        action = orch.init(
-            old_state.requirement,
-            design_doc_path=design_doc_path,
-            thread_id=new_thread_id,
-        )
-        if isinstance(causation_id, str):
-            events.replace_protocol_result_response(
-                old_thread_id,
-                causation_id,
-                action,
-            )
-        return action
-    except BaseException:
-        raise
+    new_thread_id = outcome.new_thread_id
+    if not isinstance(new_thread_id, str) or not new_thread_id:
+        raise ValueError("STATE_REINITIALIZATION_TARGET_UNRECOVERABLE")
+    if not isinstance(causation_id, str) or not causation_id:
+        raise ValueError("STATE_REINITIALIZATION_CAUSATION_INVALID")
+    design_doc_path = outcome.intent.get("design_doc_path")
+    if not isinstance(design_doc_path, str) or not design_doc_path:
+        raise ValueError("STATE_RECONCILIATION_INTENT_INVALID")
+    return complete_selected_reinitialization(
+        root=root,
+        events=events,
+        old_state=old_state,
+        new_thread_id=new_thread_id,
+        causation_id=causation_id,
+        design_doc_path=design_doc_path,
+        build_injectables_fn=build_injectables_fn,
+        tick_orchestrator_cls=tick_orchestrator_cls,
+        debug=debug,
+        debug_dir=debug_dir,
+    )

@@ -156,6 +156,23 @@ class ArchitectureActivationService:
         architect_plan_coverage = (
             dict(raw_coverage) if isinstance(raw_coverage, Mapping) else None
         )
+        raw_decision_evidence = state._runtime_ctx.get(
+            "design_decision_evidence"
+        )
+        if not isinstance(raw_decision_evidence, Mapping):
+            previous_evidence = (state.architecture_baseline or {}).get(
+                "design_decision_evidence"
+            )
+            raw_decision_evidence = (
+                previous_evidence
+                if isinstance(previous_evidence, Mapping)
+                else None
+            )
+        design_decision_evidence = (
+            deepcopy(dict(raw_decision_evidence))
+            if isinstance(raw_decision_evidence, Mapping)
+            else None
+        )
         if isinstance(raw_candidate, dict):
             candidate_batches = self._canonical_batches(
                 raw_candidate.get("batch_plan", []),
@@ -203,6 +220,7 @@ class ArchitectureActivationService:
             obligations=obligations,
             accepted_at_tick=state.tick,
             architect_plan_coverage=architect_plan_coverage,
+            design_decision_evidence=design_decision_evidence,
         )
 
     @staticmethod

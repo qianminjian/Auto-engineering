@@ -319,6 +319,32 @@ def test_wizard_can_cancel_without_writing(
     assert "已取消" in capsys.readouterr().out
 
 
+def test_wizard_rejects_invalid_config_without_prompting_or_overwriting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import auto_engineering.cli.doctor as doctor
+    from auto_engineering.cli import main
+
+    config_path = tmp_path / "ae.toml"
+    original = "[project\n"
+    config_path.write_text(original, encoding="utf-8")
+
+    def unexpected_prompt(*args: object, **kwargs: object) -> str:
+        pytest.fail("无效配置必须在展示向导前被拒绝")
+
+    monkeypatch.setattr(doctor.click, "prompt", unexpected_prompt)
+    result = CliRunner().invoke(
+        main,
+        ["doctor", "--wizard", "--project-root", str(tmp_path)],
+    )
+
+    assert result.exit_code != 0
+    assert "ae.toml 无效" in result.output
+    assert "原文件未修改" in result.output
+    assert config_path.read_text(encoding="utf-8") == original
+
+
 def test_wizard_enables_categories_and_saves(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -401,4 +427,6 @@ def test_doctor_acceptance_profile_passes_with_complete_evidence_flags(
     )
 
     assert result.exit_code == 0
-    assert "真实产品验收前置条件已满足" in result.output
+    assert "验收证据开关已配置" in result.output
+    assert "真实宿主安装和 L3/L4 仍需单独验证" in result.output
+    assert "真实产品验收前置条件已满足" not in result.output

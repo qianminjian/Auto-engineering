@@ -1,4 +1,4 @@
-"""Phase 80 T407：显式领域事件 Reducer 与 legacy replay。"""
+"""显式领域事件 Reducer 与投影通道边界。"""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def test_lifecycle_event_replays_orchestrator_retry_counter() -> None:
     }
 
 
-def test_legacy_adapter_does_not_hide_other_stage_event_cross_channel_fields() -> None:
+def test_state_patch_cannot_hide_other_stage_event_cross_channel_fields() -> None:
     registry = default_reducer_registry()
 
     with pytest.raises(EventChannelViolation, match="StageAdvanced"):

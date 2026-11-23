@@ -33,7 +33,7 @@ def test_engine_state_validation_rejects_invalid_scalar_fields(
     with pytest.raises(ValueError):
         validate_field_value(name, value)
 
-# v5.8 状态字段（含 #43-47 会话预算与 Developer 证据锚点）。
+# v5.8 状态字段（含跨 Session、ProjectProfile 与 Setup 恢复诊断字段）。
 _EXPECTED_V58_FIELDS = {
     "requirement", "current_stage",
     "thread_id", "majors_in_a_row", "total_majors",
@@ -72,8 +72,9 @@ _EXPECTED_V58_FIELDS = {
     "open_findings",
     # #50-52 Phase 73 ProjectProfile 与 setup 能力
     "project_profile", "project_profile_id", "missing_project_capabilities",
-    "project_setup_failure_streak", "project_setup_failure_fingerprint",
-    "project_setup_baseline_files",
+    "project_setup_failure_streak", "project_setup_last_failure_code",
+    "project_setup_failure_fingerprint",
+    "project_setup_baseline_files", "project_setup_baseline_hashes",
     # #53-57 Phase 78 架构事实与确定性修复控制
     "architecture_baseline", "repair_cycle_count",
     "unchanged_finding_streak", "last_finding_fingerprint",
@@ -325,8 +326,8 @@ class TestEngineStateBoundary:
         """to_dict 输出含全部当前公共字段（不含内部字段）。"""
         state = EngineState()
         d = state.to_dict()
-        assert len(d) == 71, (
-            f"to_dict 应含 71 字段, 实际 {len(d)}: "
+        assert len(d) == 73, (
+            f"to_dict 应含 73 字段, 实际 {len(d)}: "
             f"{sorted(d.keys())}"
         )
         assert "suggested_fix" in d, "to_dict 必须包含 suggested_fix (Self-Refine 深化)"
@@ -337,6 +338,19 @@ class TestEngineStateBoundary:
         assert "_write_log" not in d, "to_dict 不包含内部审计字段 _write_log"
         assert d["session_summary"] is None
         assert d["thread_id"] == state.thread_id
+        assert d["project_setup_baseline_hashes"] == {}
+
+    def test_setup_baseline_hashes_round_trip_and_reject_invalid_values(self) -> None:
+        state = EngineState(project_setup_baseline_hashes={"src/main.py": "a" * 64})
+        restored = EngineState.from_dict(state.to_dict())
+        assert restored.project_setup_baseline_hashes == {"src/main.py": "a" * 64}
+
+        with pytest.raises(ValueError, match="project_setup_baseline_hashes"):
+            state.write_field(
+                "project_setup_baseline_hashes",
+                {"src/main.py": "not-a-sha256"},
+                writer="orchestrator",
+            )
 
     def test_from_dict_with_empty_dict_uses_all_defaults(self) -> None:
         """from_dict({}) → 使用全部默认值."""

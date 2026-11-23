@@ -29,6 +29,7 @@ from auto_engineering.loop.action_responses import (
     ErrorResponse,
     build_terminal_acceptance_summary,
 )
+from auto_engineering.loop.deep_audit_contract import validate_deep_audit_findings
 
 __all__ = [
     "RESULT_SCHEMA",
@@ -513,11 +514,6 @@ def validate_result_format(result: dict, stage: str) -> list[str]:
 
     # deep_audit: findings severity 值域
     elif stage in ("plate_deep_audit", "system_deep_audit"):
-        allowed = schema["severity_values"]
-        for f in result.get("findings") or []:
-            if isinstance(f, dict) and f.get("severity") not in allowed:
-                errors.append(
-                    f"finding severity 非法 '{f.get('severity')}', 合法: {allowed}")
-                break
+        errors.extend(validate_deep_audit_findings(result.get("findings")))
 
     return errors

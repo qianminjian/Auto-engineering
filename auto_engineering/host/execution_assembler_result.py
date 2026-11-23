@@ -150,11 +150,7 @@ class ResultFinalizationMixin:
             raise HostEvidenceValidationError(violations)
         plan: SpawnPlan = context["plan"]
         message_id = context["message_id"]
-        journal_path = (
-            self.project_root
-            / ".ae-state/host-runtime/outcomes"
-            / f"{message_id}.json"
-        )
+        journal_path = OutcomeJournal(self.project_root).path_for(message_id)
         existing = OutcomeRecoveryService.read_json(journal_path)
         outcome_by_worker = {item.worker_id: item for item in outcomes}
         if existing is not None and existing.get("status") in {

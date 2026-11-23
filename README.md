@@ -91,7 +91,7 @@ Host-neutral Core (auto_engineering/)
 
 ```bash
 uv run pytest tests/ --no-cov --timeout=120 -q
-<!-- test-baseline --> 3021 passed / 1 skipped; coverage gate currently 90.753122% (18461/20342 statements，达到 90% 自动门禁；真实双宿主终态仍需单独验收)
+<!-- test-baseline --> 3902 passed / 5 skipped; coverage 90.76% (T1442 协议拒绝安全分类与摘要隐私回归通过；真实宿主 L3/L4 仍未终态)
 ```
 
 ## 环境变量

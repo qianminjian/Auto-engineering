@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 _HOST_PATHS = {
     "claude-code": (
@@ -43,6 +44,96 @@ _CURRENT_RUNTIME_FILES = (
     "scripts/collect_product_evidence.py",
 )
 _RETIRED_RUNTIME_SYMBOLS = ("HOST_SUPERVISOR_PROTOCOL_ERROR",)
+_CODEX_REQUIRED_HOOK_EVENTS = (
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "Stop",
+    "SessionEnd",
+    "SubagentStop",
+)
+
+
+def _codex_hook_errors(plugin: object, root: Path) -> list[str]:
+    """校验 Codex 清单引用的 Hook 文件及其关键事件结构。"""
+    if not isinstance(plugin, dict):
+        return ["Codex Plugin manifest 必须是 JSON 对象"]
+    hook_script = root / "hooks/codex-hook.sh"
+    try:
+        resolved_script = hook_script.resolve(strict=True)
+    except OSError:
+        return ["Codex Hook 脚本 hooks/codex-hook.sh 不存在"]
+    if not resolved_script.is_relative_to(root.resolve()):
+        return ["Codex Hook 脚本路径越出发布包目录"]
+    if not resolved_script.is_file() or not resolved_script.stat().st_mode & 0o111:
+        return ["Codex Hook 脚本 hooks/codex-hook.sh 必须是可执行文件"]
+
+    reference = plugin.get("hooks")
+    if not isinstance(reference, str):
+        return ["Codex Plugin hooks 必须引用以 ./ 开头的 Hook 配置文件"]
+    reference_path = PurePosixPath(reference.removeprefix("./"))
+    if reference_path.is_absolute() or ".." in reference_path.parts or "\\" in reference:
+        return ["Codex Hook 配置路径越出插件目录"]
+    if not reference.startswith("./"):
+        return ["Codex Plugin hooks 必须引用以 ./ 开头的 Hook 配置文件"]
+    relative = reference_path
+    plugin_root = root.resolve()
+    hook_path = plugin_root.joinpath(*relative.parts)
+    try:
+        resolved = hook_path.resolve(strict=True)
+    except OSError:
+        return ["Codex Hook 配置文件不存在"]
+    if not resolved.is_relative_to(plugin_root):
+        return ["Codex Hook 配置路径越出插件目录"]
+    if not resolved.is_file():
+        return ["Codex Hook 配置路径不是文件"]
+
+    try:
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return ["Codex Hook 配置不是有效 JSON"]
+    hooks = payload.get("hooks") if isinstance(payload, dict) else None
+    if not isinstance(hooks, dict):
+        return ["Codex Hook 配置必须包含 hooks 对象"]
+
+    errors: list[str] = []
+    for event in _CODEX_REQUIRED_HOOK_EVENTS:
+        groups = hooks.get(event)
+        if not isinstance(groups, list) or not groups:
+            errors.append(f"Codex Hook 缺少 {event} 事件")
+            continue
+        valid_group = any(
+            isinstance(group, dict)
+            and isinstance(group.get("hooks"), list)
+            and any(
+                isinstance(item, dict)
+                and item.get("type") == "command"
+                and isinstance(item.get("command"), str)
+                and _is_codex_hook_command(item["command"], event)
+                for item in group["hooks"]
+            )
+            for group in groups
+        )
+        if not valid_group:
+            errors.append(
+                f"Codex Hook {event} 未调用包内 hooks/codex-hook.sh"
+            )
+    return errors
+
+
+def _is_codex_hook_command(command: str, event: str) -> bool:
+    """确认 command 实际执行指定脚本，而非仅在参数中提到它。"""
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return False
+    return (
+        len(parts) >= 2
+        and parts[0] == "$PLUGIN_ROOT/hooks/codex-hook.sh"
+        and event in parts[1:]
+    )
+
+
 _RETIRED_RUNTIME_CONTENT = {
     "from auto_engineering.host.supervisor": "已退役 Supervisor 导入",
     "import auto_engineering.host.supervisor": "已退役 Supervisor 导入",
@@ -139,6 +230,10 @@ def check_host_package(root: Path, host: str) -> list[str]:
     plugin = json.loads(
         (root / plugin_dir / "plugin.json").read_text(encoding="utf-8")
     )
+    if not isinstance(plugin, dict):
+        if host == "codex":
+            return ["Codex Plugin manifest 必须是 JSON 对象"]
+        return ["Claude Plugin manifest 必须是 JSON 对象"]
     if plugin.get("name") != "auto-engineering":
         errors.append(f"{plugin_dir}/plugin.json name 无效")
 
@@ -155,11 +250,30 @@ def check_host_package(root: Path, host: str) -> list[str]:
         pre_tool_hooks = hook_manifest.get("hooks", {}).get("PreToolUse", [])
         if not pre_tool_hooks or "hooks/pre-tool.sh" not in json.dumps(pre_tool_hooks):
             errors.append("Claude Plugin 未注册 PreToolUse 安全防护")
+        post_tool_hooks = hook_manifest.get("hooks", {}).get("PostToolUse", [])
+        required_result_tools = {"Agent", "Task", "TaskOutput"}
+        has_result_capture = any(
+            isinstance(group, dict)
+            and isinstance(group.get("matcher"), str)
+            and required_result_tools.issubset(
+                {
+                    item.strip()
+                    for item in group["matcher"].split("|")
+                }
+            )
+            and "hooks/post-tool.sh" in json.dumps(group.get("hooks", []))
+            for group in post_tool_hooks
+        ) if isinstance(post_tool_hooks, list) else False
+        if not has_result_capture:
+            errors.append(
+                "Claude Plugin 未注册 Agent/Task/TaskOutput PostToolUse 结果捕获 Hook"
+            )
         for event_name in ("SessionEnd", "StopFailure"):
             boundary_hooks = hook_manifest.get("hooks", {}).get(event_name, [])
             if not boundary_hooks or "hooks/stop.sh" not in json.dumps(boundary_hooks):
                 errors.append(f"Claude Plugin 未注册 Host Runtime {event_name} 边界")
     else:
+        errors.extend(_codex_hook_errors(plugin, root))
         agents = (root / "AGENTS.md").read_text(encoding="utf-8")
         skill = (
             root / "skills/auto-engineering/SKILL.md"

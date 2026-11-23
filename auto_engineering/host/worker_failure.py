@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from auto_engineering.host.outcome_journal import OutcomeJournal
 from auto_engineering.host.outcome_recovery import OutcomeRecoveryService
 from auto_engineering.host.recovery_contract import (
     HOST_PROTOCOL_FAILURE,
@@ -121,6 +122,7 @@ class WorkerFailureService:
             ]
         if violations:
             raise HostEvidenceValidationError(violations)
+        assert isinstance(message_id, str)
         serialized_outcomes = [item.to_dict() for item in outcomes]
         failure_text = " | ".join(item.summary.strip() for item in outcomes
                                    if item.summary.strip())[:512]
@@ -154,17 +156,15 @@ class WorkerFailureService:
             for item in outcomes
         )
         error_code = (
-            HOST_PROTOCOL_FAILURE
-            if protocol_failure
-            else "HOST_WORKER_OWNER_LOST"
-            if timeout_issues
+            "HOST_WORKER_OWNER_LOST" if timeout_issues
+            else HOST_PROTOCOL_FAILURE if protocol_failure
             else "HOST_WORKER_TIMEOUT" if is_timeout else "HOST_WORKER_FAILED"
         )
         failure_kind = (
-            "protocol" if protocol_failure else "timeout" if is_timeout else "worker"
+            "ownership" if timeout_issues
+            else "protocol" if protocol_failure
+            else "timeout" if is_timeout else "worker"
         )
-        if timeout_issues:
-            failure_kind = "ownership"
         fingerprint_payload = {
             "action_message_id": message_id,
             "outcomes": serialized_outcomes,
@@ -173,11 +173,7 @@ class WorkerFailureService:
         fingerprint = hashlib.sha256(
             _canonical_bytes(fingerprint_payload)
         ).hexdigest()
-        journal_path = (
-            self.project_root
-            / ".ae-state/host-runtime/outcomes"
-            / f"{message_id}.json"
-        )
+        journal_path = OutcomeJournal(self.project_root).path_for(message_id)
         existing = OutcomeRecoveryService.read_json(journal_path)
         failure_attempt = 1
         attempt_history: list[dict[str, Any]] = []
@@ -268,7 +264,7 @@ class WorkerFailureService:
         }
         _atomic_write_json(journal_path, {
             "schema_version": "1.0",
-            "status": "protocol_failed" if protocol_failure else "worker_failed",
+            "status": "protocol_failed" if protocol_failure and not timeout_issues else "worker_failed",
             "failure_kind": failure_kind,
             "attempt_history": attempt_history,
             "fingerprint": fingerprint,

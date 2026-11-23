@@ -110,6 +110,66 @@ class TestSafetyGate:
         verdict = gate.run(tmp_path)
         assert verdict.passed is False
 
+    def test_unreadable_source_fails_closed(self, tmp_path: Path, monkeypatch) -> None:
+        import auto_engineering.gates.safety as safety_module
+
+        (tmp_path / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        monkeypatch.setattr(
+            safety_module,
+            "read_file_with_status",
+            lambda *_args, **_kwargs: (None, "read_failed"),
+            raising=False,
+        )
+
+        verdict = safety_module.SafetyGate(use_gitleaks=False).run(tmp_path)
+
+        assert verdict.passed is False
+        assert "扫描不完整" in verdict.message
+
+    def test_oversized_source_fails_closed(self, tmp_path: Path, monkeypatch) -> None:
+        import auto_engineering.gates.safety as safety_module
+
+        (tmp_path / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        monkeypatch.setattr(safety_module, "_MAX_FILE_MB", 0)
+
+        verdict = safety_module.SafetyGate(use_gitleaks=False).run(tmp_path)
+
+        assert verdict.passed is False
+        assert "扫描不完整" in verdict.message
+
+    def test_out_of_root_file_symlink_fails_closed(self, tmp_path: Path) -> None:
+        from auto_engineering.gates.safety import SafetyGate
+
+        project_root = tmp_path / "project"
+        project_root.mkdir()
+        outside_file = tmp_path / "outside.py"
+        outside_file.write_text("VALUE = 1\n", encoding="utf-8")
+        (project_root / "linked.py").symlink_to(outside_file)
+
+        verdict = SafetyGate(use_gitleaks=False).run(project_root)
+
+        assert verdict.passed is False
+        assert "扫描不完整" in verdict.message
+
+    def test_gitleaks_uses_native_output_redaction(self, tmp_path: Path, monkeypatch):
+        from types import SimpleNamespace
+
+        import auto_engineering.gates.safety as safety_module
+
+        monkeypatch.setattr(safety_module, "_scan_dir", lambda _root: ([], []))
+        captured: dict[str, list[str]] = {}
+
+        def fake_run(command, **_kwargs):
+            captured["command"] = command
+            return SimpleNamespace(returncode=1, stdout="Finding: synthetic-value")
+
+        monkeypatch.setattr(safety_module.subprocess, "run", fake_run)
+
+        verdict = safety_module.SafetyGate().run(tmp_path)
+
+        assert verdict.passed is False
+        assert "--redact=100" in captured["command"]
+
 
 # ============================================================
 # Group 3: Gate 1 — Lint (ruff)

@@ -150,6 +150,7 @@ _WRITE_OWNERS: dict[str, frozenset[str]] = {
     "missing_project_capabilities": frozenset({"orchestrator"}),
     "project_setup_failure_fingerprint": frozenset({"orchestrator"}),
     "project_setup_baseline_files": frozenset({"orchestrator"}),
+    "project_setup_baseline_hashes": frozenset({"orchestrator"}),
     "architecture_baseline":      frozenset({"orchestrator"}),
     "repair_cycle_count":         frozenset({"orchestrator"}),
     "unchanged_finding_streak":   frozenset({"orchestrator"}),
@@ -261,8 +262,10 @@ class EngineState:
     project_profile_id: str = ""  # #51 当前 Profile 内容摘要
     missing_project_capabilities: list[str] = field(default_factory=list)  # #52 setup 缺失能力
     project_setup_failure_streak: int = 0  # Setup 连续失败次数；达到阈值后 WAIT_RESOURCE
+    project_setup_last_failure_code: str = ""  # 最近一次 Setup 失败类别，供恢复状态诊断
     project_setup_failure_fingerprint: str = ""  # WAIT_RESOURCE 时最后一次失败输入摘要
     project_setup_baseline_files: list[str] = field(default_factory=list)  # T677 setup 起始文件基线
+    project_setup_baseline_hashes: dict[str, str] = field(default_factory=dict)
     architecture_baseline: dict[str, Any] | None = None  # #53 已接受 Architect 事实投影
     repair_cycle_count: int = 0  # #54 当前 Batch 局部返修次数
     unchanged_finding_streak: int = 0  # #55 无证据增量的相同 Finding 次数

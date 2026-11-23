@@ -53,7 +53,7 @@ def ensure_state_dir(root: Path) -> Path:
             with ignore_file.open("x", encoding="utf-8") as handle:
                 handle.write(_STATE_GITIGNORE)
         except FileExistsError:
-            pass
+            return state_dir
     return state_dir
 
 

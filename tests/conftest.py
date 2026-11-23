@@ -104,6 +104,33 @@ def run_async(coro):
     return asyncio.run(coro)
 
 
+@pytest.fixture
+def codex_host_context(monkeypatch):
+    """为依赖 Codex Host Adapter 的测试提供虚构且稳定的宿主身份。"""
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "synthetic-test-thread")
+    monkeypatch.setenv("CODEX_SESSION_ID", "synthetic-test-session")
+
+
+@pytest.fixture
+def scenario_evidence(request):
+    """记录场景测试真实通过的证据断言；普通全量测试也执行同一断言。"""
+    from scripts.check_e2e_scenario_coverage import _ScenarioEvidence
+
+    declared = {
+        evidence_id
+        for marker in request.node.iter_markers(name="loop_scenario")
+        for evidence_id in marker.kwargs.get("evidence", [])
+    }
+    observed: dict[str, set[str]] = {}
+    for plugin in request.config.pluginmanager.get_plugins():
+        plugin_observed = getattr(plugin, "runtime_evidence_by_nodeid", None)
+        if isinstance(plugin_observed, dict):
+            observed = plugin_observed
+            break
+    return _ScenarioEvidence(request.node.nodeid, declared, observed)
+
+
 # 2026-07-04 (v5.0 深度审计 P1-S-01): fail-CLOSED 是新默认行为.
 # 测试场景默认不期望走严格沙箱 (除非明确测沙箱, 如 test_tool_sandbox.py).
 # autouse fixture 自动设 ALLOW_NO_SANDBOX=true 旁路, 避免每个测试显式声明.

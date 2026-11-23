@@ -244,17 +244,37 @@ def test_persisted_recovery_projection_is_idempotent(tmp_path: Path) -> None:
     from auto_engineering.loop.events import LoopEvent, LoopEventType
 
     state = EngineState(thread_id="thread-1", current_stage="developer")
+    action = {
+        "schema_version": "1.1",
+        "message_type": "action",
+        "message_id": "action-1",
+        "thread_id": state.thread_id,
+        "tick": 0,
+        "stage": "developer",
+        "correlation_id": state.thread_id,
+        "extensions": {},
+        "action": "developer",
+    }
     with SQLiteEventStore(tmp_path / "events.db") as events:
         events.commit_tick(
-            events=[LoopEvent.create(
-                thread_id=state.thread_id,
-                sequence=0,
-                event_type=LoopEventType.LOOP_INITIALIZED,
-                payload={"state": state.to_dict()},
-                correlation_id=state.thread_id,
-            )],
+            events=[
+                LoopEvent.create(
+                    thread_id=state.thread_id,
+                    sequence=0,
+                    event_type=LoopEventType.LOOP_INITIALIZED,
+                    payload={"state": state.to_dict()},
+                    correlation_id=state.thread_id,
+                ),
+                LoopEvent.create(
+                    thread_id=state.thread_id,
+                    sequence=1,
+                    event_type=LoopEventType.ACTION_ISSUED,
+                    payload={"action": action},
+                    correlation_id=state.thread_id,
+                ),
+            ],
             state=state,
-            action={"thread_id": state.thread_id, "message_id": "action-1"},
+            action=action,
         )
         kwargs = {
             "expected_format": {"gate_resolution": {"gate_id": "state_reconciliation"}},
@@ -277,15 +297,21 @@ def test_persisted_recovery_projection_is_idempotent(tmp_path: Path) -> None:
             **kwargs,
         )
         assert second["message_id"] == first["message_id"]
-        assert len(events.load_stream(state.thread_id)) == 2
+        assert len(events.load_stream(state.thread_id)) == 3
         status = persisted_reconciliation_gate_status(
             first,
             projected,
-            status_action={"action": "gate"},
+            status_action={
+                "action": "gate",
+                "extensions": {
+                    "ae": {"execution_control": {"disposition": "WAIT_USER"}}
+                },
+            },
             next_operation={"operation": "resume"},
         )
         assert status is not None
-        assert status["active_action"] == {"action": "gate"}
+        assert status["active_action"]["action"] == "gate"
+        assert "next_operation" not in status
         assert persisted_reconciliation_gate_status(
             {"action": "developer"}, projected,
             status_action={}, next_operation={},

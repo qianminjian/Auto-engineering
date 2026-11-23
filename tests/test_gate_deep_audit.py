@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import MappingProxyType
 
 from auto_engineering.gates.base import Gate, GateVerdict
 from auto_engineering.gates.deep_audit import DeepAuditFinding, DeepAuditGate, DeepAuditReport
@@ -72,7 +73,43 @@ class TestDeepAuditGateWithFindings:
         gate.contracts = {"findings": findings}
         verdict = gate.run(Path("/tmp"))
         assert verdict.passed is False
-        assert verdict.details["p0_count"] == 1
+
+    def test_reported_audit_file_count_must_match_core_scope(self):
+        gate = DeepAuditGate()
+        gate.contracts = {
+            "findings": [],
+            "audit_scope_files": ["src/a.py", "src/b.py"],
+            "total_audited_files": 1,
+        }
+
+        verdict = gate.run(Path("/tmp"))
+
+        assert verdict.passed is False
+        assert "expected=2, reported=1" in verdict.message
+
+    def test_audit_report_uses_core_verified_file_count(self):
+        gate = DeepAuditGate()
+        gate.contracts = {
+            "findings": [],
+            "audit_scope_files": ["src/a.py", "src/b.py"],
+            "total_audited_files": 2,
+        }
+
+        verdict = gate.run(Path("/tmp"))
+
+        assert verdict.passed is True
+        assert verdict.details["total_audited_files"] == 2
+        assert verdict.details["p0_count"] == 0
+
+    def test_reported_audit_file_count_without_core_scope_fails_closed(self):
+        gate = DeepAuditGate()
+        gate.contracts = {"findings": [], "total_audited_files": 1}
+
+        verdict = gate.run(Path("/tmp"))
+
+        assert verdict.passed is False
+        assert verdict.details["input_errors"]
+        assert "Core 提供的审计文件范围无效" in verdict.message
 
     def test_p1_within_threshold_passes(self):
         """P1 数量 <= 阈值 → pass."""
@@ -174,6 +211,49 @@ class TestDeepAuditGateWithFindings:
         verdict = gate.run(Path("/tmp"))
         assert verdict.passed is True
         assert verdict.suggestions == []
+
+    def test_invalid_authority_class_cannot_downgrade_a_blocking_finding(self):
+        gate = DeepAuditGate()
+        gate.contracts = {
+            "findings": [{
+                "severity": "P0",
+                "authority_class": "typo",
+                "dimension": "代码质量",
+                "file": "a.py",
+                "line": 1,
+                "description": "严重缺陷",
+                "evidence": "可复现",
+                "suggested_fix": "修复",
+            }],
+        }
+
+        verdict = gate.run(Path("/tmp"))
+
+        assert verdict.passed is False
+        assert verdict.details["input_errors"]
+
+    def test_invalid_finding_entry_does_not_disappear_from_audit(self):
+        gate = DeepAuditGate()
+        gate.contracts = {"findings": ["severity=P0: missing required guard"]}
+
+        verdict = gate.run(Path("/tmp"))
+
+        assert verdict.passed is False
+        assert verdict.details["input_errors"]
+
+    def test_mapping_finding_is_counted_instead_of_silently_ignored(self):
+        gate = DeepAuditGate()
+        gate.contracts = {"findings": [MappingProxyType({
+            "severity": "P0",
+            "file": "a.py",
+            "line": 1,
+            "description": "阻断缺陷",
+        })]}
+
+        verdict = gate.run(Path("/tmp"))
+
+        assert verdict.passed is False
+        assert verdict.details["p0_count"] == 1
 
 
 class TestDeepAuditGateDedup:

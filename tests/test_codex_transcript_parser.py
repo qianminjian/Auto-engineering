@@ -77,6 +77,78 @@ def test_codex_parser_aggregates_parent_and_children_and_ignores_unrelated(
     assert result["output_tokens"] == 150
     assert result["model"] == "gpt-test"
     assert result["message_count"] == 2
+    assert all(
+        context["cumulative_snapshot"] is True
+        for context in result["host_contexts"]
+    )
+
+
+def test_codex_parser_is_defined_in_its_host_specific_module() -> None:
+    assert CodexSessionTranscriptParser.__module__ == (
+        "auto_engineering.metrics.codex_transcript_parser"
+    )
+
+
+def test_codex_parser_keeps_first_snapshot_pending_until_usage_is_read(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    sessions = tmp_path / "sessions"
+    parser = CodexSessionTranscriptParser(
+        project, thread_id="parent-thread", sessions_root=sessions
+    )
+
+    assert parser.collect()["host_contexts"] == []
+    transcript = sessions / "2026" / "08" / "21" / "rollout-parent-thread.jsonl"
+    _append(transcript, _meta(thread_id="parent-thread", cwd=project))
+    _append(transcript, _usage(100, 20, 10))
+
+    result = parser.collect()
+
+    assert result["input_tokens"] == 80
+    assert result["host_contexts"][0]["cumulative_snapshot"] is True
+
+
+def test_codex_parser_marks_late_read_child_as_its_own_snapshot(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    sessions = tmp_path / "sessions" / "2026" / "08" / "21"
+    parent = sessions / "rollout-parent-thread.jsonl"
+    child = sessions / "rollout-child.jsonl"
+    _append(parent, _meta(thread_id="parent-thread", cwd=project))
+    _append(parent, _usage(100, 20, 10))
+    _append(child, _meta(
+        thread_id="parent-thread", cwd=project, parent_thread_id="parent-thread"
+    ))
+    _append(child, _usage(80, 10, 5))
+    parser = CodexSessionTranscriptParser(
+        project, thread_id="parent-thread", sessions_root=tmp_path / "sessions"
+    )
+    original_read = CodexSessionTranscriptParser._read_cumulative
+    child_readable = False
+
+    def flaky_read(path: Path):
+        if path == child and not child_readable:
+            return (0, 0, 0, 0), "", False, 0
+        return original_read(path)
+
+    monkeypatch.setattr(
+        CodexSessionTranscriptParser, "_read_cumulative", staticmethod(flaky_read)
+    )
+    first = parser.collect()
+    assert first["host_contexts"][0]["cumulative_snapshot"] is True
+
+    child_readable = True
+    second = parser.collect()
+
+    child_context = next(
+        context for context in second["host_contexts"]
+        if context["host_context_id"].endswith(":rollout-child")
+    )
+    assert child_context["cumulative_snapshot"] is True
 
 
 def test_codex_parser_reports_only_positive_cumulative_delta(tmp_path: Path) -> None:
@@ -92,6 +164,7 @@ def test_codex_parser_reports_only_positive_cumulative_delta(tmp_path: Path) -> 
     )
     first = parser.collect()
     assert first["input_tokens"] == 200
+    assert first["host_contexts"][0]["cumulative_snapshot"] is True
 
     _append(parent, _usage(1400, 1100, 140))
     second = parser.collect()
@@ -99,7 +172,47 @@ def test_codex_parser_reports_only_positive_cumulative_delta(tmp_path: Path) -> 
     assert second["input_tokens"] == 100
     assert second["cache_read_tokens"] == 300
     assert second["output_tokens"] == 40
+    assert "cumulative_snapshot" not in second["host_contexts"][0]
     assert parser.collect()["input_tokens"] == 0
+
+    restarted = CodexSessionTranscriptParser(
+        project, thread_id=thread_id, sessions_root=tmp_path / "sessions"
+    )
+    replayed = restarted.collect()
+    assert replayed["input_tokens"] == 300
+    assert replayed["output_tokens"] == 140
+    assert replayed["host_contexts"][0]["cumulative_snapshot"] is True
+
+
+def test_codex_parser_keeps_new_round_trip_when_cumulative_usage_is_unchanged(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    thread_id = "parent-thread"
+    parent = tmp_path / "sessions" / f"rollout-{thread_id}.jsonl"
+    _append(parent, _meta(thread_id=thread_id, cwd=project))
+    usage = _usage(1000, 800, 100)
+    _append(parent, usage)
+    parser = CodexSessionTranscriptParser(
+        project, thread_id=thread_id, sessions_root=tmp_path / "sessions"
+    )
+
+    parser.collect()
+    _append(parent, usage)
+    result = parser.collect()
+
+    assert result["host_contexts"] == [{
+        "host_context_id": f"openai:{parent.stem}",
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "model": "unknown",
+        "round_trips": 1,
+        "usage_source": "codex-rollout",
+        "provider": "openai",
+    }]
 
 
 def test_codex_parser_rejects_missing_or_malformed_session_facts(
@@ -132,4 +245,42 @@ def test_codex_parser_skips_malformed_and_non_usage_lines(tmp_path: Path) -> Non
     parser = CodexSessionTranscriptParser(
         project, thread_id="thread", sessions_root=tmp_path
     )
-    assert parser._read_cumulative(path) == ((0, 0, 0, 0), "", False)
+    assert parser._read_cumulative(path) == ((0, 0, 0, 0), "", False, 0)
+
+
+def test_codex_parser_skips_valid_json_values_that_are_not_objects(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    metadata_path = tmp_path / "metadata.jsonl"
+    metadata_path.write_text(
+        '"not-an-event"\n'
+        + json.dumps(_meta(thread_id="thread", cwd=project))
+        + "\n",
+        encoding="utf-8",
+    )
+    usage_path = tmp_path / "usage.jsonl"
+    usage_path.write_text(
+        "[]\n"
+        + json.dumps({"type": "event_msg", "payload": "not-an-object"})
+        + "\n"
+        + json.dumps({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": {"input_tokens": "invalid"}},
+            },
+        })
+        + "\n"
+        + json.dumps(_usage(100, 20, 10))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert CodexSessionTranscriptParser._read_meta(metadata_path) == _meta(
+        thread_id="thread", cwd=project
+    )["payload"]
+    assert CodexSessionTranscriptParser._read_cumulative(usage_path) == (
+        (80, 20, 0, 10), "", True, 1
+    )

@@ -135,6 +135,18 @@ def test_production_has_one_canonical_event_store_definition() -> None:
     assert definitions == [("auto_engineering/loop/event_store.py", "SQLiteEventStore")]
 
 
+def test_codex_wait_attempt_has_one_action_scoped_source() -> None:
+    """Wait attempt 只从已持久化的当前 Action observation 读取。"""
+    source = _source("auto_engineering/host/codex_wait_observation.py")
+    tree = ast.parse(source)
+    functions = {
+        node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+    }
+
+    assert "next_wait_attempt" not in functions
+    assert '"next_wait_attempt"' not in source
+
+
 def test_engine_state_exposes_one_owned_write_api() -> None:
     source = _source("auto_engineering/engine/state.py")
 
@@ -197,7 +209,7 @@ def test_host_watchdog_uses_canonical_event_store_reader() -> None:
     source = _source("auto_engineering/host/watchdog.py")
 
     assert "from auto_engineering.loop.event_store import SQLiteEventStore" in source
-    assert "event_store.semantic_signature()" in source
+    assert "event_store.semantic_signature(thread_id)" in source
     assert "import sqlite3" not in source
     assert "loop_events" not in source
     assert "action_snapshots" not in source

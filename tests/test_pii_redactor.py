@@ -282,6 +282,22 @@ class TestPIIRedactorDict:
         assert len(phone_findings) >= 1
         assert "138" in phone_findings[0]["matched"]
 
+    def test_scan_dict_finds_pii_in_key(self) -> None:
+        findings = self._redactor().scan_dict({"api_key=generated": "safe"})
+
+        assert any(finding["rule"] == "api_key" for finding in findings)
+
+    def test_redact_dict_redacts_pii_key(self) -> None:
+        redacted = self._redactor().redact_dict({"api_key=generated": "safe"})
+
+        assert redacted == {"***REDACTED***": "safe"}
+
+    def test_redact_dict_rejects_key_collision(self) -> None:
+        data = {"api_key=generated": "first", "***REDACTED***": "second"}
+
+        with pytest.raises(ValueError, match="PII_REDACTION_KEY_COLLISION"):
+            self._redactor().redact_dict(data)
+
     def test_scan_dict_finds_pii_in_nested_dict(self) -> None:
         """scan_dict recursively finds PII in nested dicts."""
         r = self._redactor()

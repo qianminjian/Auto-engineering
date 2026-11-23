@@ -11,6 +11,10 @@ import pytest
 from auto_engineering.gates.base import SubprocessResult
 from auto_engineering.gates.profile import ProfileCommandGate
 from auto_engineering.gates.registry import build_gates_from_profile
+from auto_engineering.loop.stages.base import TransitionContext
+from auto_engineering.loop.stages.developer import DeveloperHandler
+from auto_engineering.loop.tick_gate_runner import TickGateRunner
+from auto_engineering.loop.transition_context_factory import TransitionContextFactory
 from auto_engineering.project_profile import ProjectProfile
 
 
@@ -58,6 +62,122 @@ def test_profile_gates_use_exact_commands_without_python_fallback(tmp_path: Path
     assert by_name["test"].command == ("npm", "run", "test")
     assert by_name["type_check"].command is None
     assert "PROJECT_COMMAND_UNVERIFIED" in by_name["type_check"].run(tmp_path).message
+
+
+def test_setup_marks_undeclared_quality_commands_not_applicable(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "src" / "demo.py"
+    source.parent.mkdir()
+    source.write_text("VALUE = 1\n", encoding="utf-8")
+    profile = _profile(tmp_path, {
+        "test": ["python", "-m", "unittest", "discover"],
+    })
+    seen: list[str] = []
+
+    def gate_runner(gate_names, project_root):
+        seen.extend(gate_names)
+        return {
+            name: {"passed": True, "message": "ok"}
+            for name in gate_names
+        }
+
+    runner = TickGateRunner(
+        tmp_path, project_profile=profile, gate_runner=gate_runner,
+    )
+
+    results, _ = runner.run(["src/demo.py"], stage="project_setup")
+
+    assert "test" in seen
+    assert {"lint", "type_check", "build"}.isdisjoint(seen)
+    assert all(results[name]["not_applicable"] for name in ("lint", "type_check", "build"))
+    assert results["test"]["passed"] is True
+
+
+def test_developer_marks_undeclared_optional_quality_commands_not_applicable(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "src" / "demo.py"
+    source.parent.mkdir()
+    source.write_text("VALUE = 1\n", encoding="utf-8")
+    profile = _profile(tmp_path, {
+        "test": ["python", "-m", "unittest", "discover"],
+    })
+    seen: list[str] = []
+
+    def gate_runner(gate_names, project_root):
+        seen.extend(gate_names)
+        return {
+            name: {"passed": True, "message": "ok", "status": "pass"}
+            for name in gate_names
+        }
+
+    runner = TickGateRunner(
+        tmp_path, project_profile=profile, gate_runner=gate_runner,
+    )
+    results, _ = runner.run(["src/demo.py"], stage="developer")
+
+    assert "test" in seen
+    assert {"lint", "type_check", "build"}.isdisjoint(seen)
+    assert all(
+        results[name]["not_applicable"]
+        for name in ("lint", "type_check", "build")
+    )
+    blocking = TransitionContextFactory.blocking_gate_results(results)
+    assert blocking == []
+
+    decision = DeveloperHandler().apply(
+        {},
+        {"files_changed": ["src/demo.py"]},
+        TransitionContext(
+            thread_id="thread-1",
+            tick=1,
+            event_sequence=2,
+            extensions={
+                "blocking_gate_results": blocking,
+                "has_more_batches_after_advance": False,
+                "completed_batch_id": "B1",
+                "completed_task_count": 1,
+                "completed_task_ids": ["B1-T1"],
+                "design_section": "Goal",
+                "progress_node_id": "comp/Goal",
+            },
+        ),
+    )
+    assert decision.advance_stage is True
+    assert decision.next_stage == "critic"
+
+
+def test_developer_does_not_skip_an_undeclared_test_command(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "src" / "demo.py"
+    source.parent.mkdir()
+    source.write_text("VALUE = 1\n", encoding="utf-8")
+    profile = _profile(tmp_path, {})
+    seen: list[str] = []
+
+    def gate_runner(gate_names, project_root):
+        seen.extend(gate_names)
+        return {
+            name: {
+                "passed": False,
+                "status": "fail",
+                "message": "PROJECT_COMMAND_UNVERIFIED: 未提供 test 命令",
+            }
+            if name == "test"
+            else {"passed": True, "message": "ok", "status": "pass"}
+            for name in gate_names
+        }
+
+    runner = TickGateRunner(
+        tmp_path, project_profile=profile, gate_runner=gate_runner,
+    )
+    results, _ = runner.run(["src/demo.py"], stage="developer")
+
+    assert "test" in seen
+    blocking = TransitionContextFactory.blocking_gate_results(results)
+    assert [item["gate_name"] for item in blocking] == ["test"]
 
 
 def test_profile_test_gate_rejects_zero_tests(tmp_path: Path, monkeypatch) -> None:

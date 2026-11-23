@@ -15,12 +15,15 @@ from auto_engineering.loop.stages.verification import (
 from auto_engineering.loop.tick_orchestrator import TickOrchestrator
 
 
-def _context(**extensions: object) -> TransitionContext:
+def _context(
+    *, include_audit_scope: bool = True, **extensions: object
+) -> TransitionContext:
+    defaults = {"audit_scope_files": []} if include_audit_scope else {}
     return TransitionContext(
         thread_id="thread-1",
         tick=4,
         event_sequence=9,
-        extensions=extensions,
+        extensions={**defaults, **extensions},
     )
 
 
@@ -92,7 +95,7 @@ def test_plate_audit_recounts_findings_and_requests_refine() -> None:
     }
     decision = PlateDeepAuditHandler().apply(
         {},
-        {"findings": [finding, finding]},
+        {"findings": [finding, finding], "total_audited_files": 0},
         _context(p1_threshold=10),
     )
 
@@ -102,10 +105,39 @@ def test_plate_audit_recounts_findings_and_requests_refine() -> None:
     assert decision.audit_counts == (1, 0, 0)
 
 
+def test_plate_audit_rejects_file_count_outside_core_scope() -> None:
+    decision = PlateDeepAuditHandler().apply(
+        {},
+        {"findings": [], "total_audited_files": 1},
+        _context(
+            p1_threshold=10,
+            audit_scope_files=["foo.py", "bar.py"],
+        ),
+    )
+
+    assert decision.refine_source == "plate_deep_audit"
+    finding = _changes(decision)["open_findings"][0]
+    assert finding["dimension"] == "audit_coverage"
+    assert "expected=2" in finding["description"]
+    assert "reported=1" in finding["description"]
+
+
+def test_plate_audit_rejects_missing_core_scope() -> None:
+    decision = PlateDeepAuditHandler().apply(
+        {},
+        {"findings": [], "total_audited_files": 0},
+        _context(include_audit_scope=False, p1_threshold=10),
+    )
+
+    assert decision.action_context["error"]["error_code"] == (
+        "AUDIT_SCOPE_MISSING"
+    )
+
+
 def test_deep_audit_revision_is_owned_by_verification_event() -> None:
     decision = PlateDeepAuditHandler().apply(
         {},
-        {"findings": []},
+        {"findings": [], "total_audited_files": 0},
         _context(
             audit_revision_key="plate_deep_audit:Core",
             audit_revision_fingerprint="sha256:abc",
@@ -124,7 +156,12 @@ def test_deep_audit_revision_replays_through_verification_reducer() -> None:
     }
     decision = SystemDeepAuditHandler().apply(
         state,
-        {"findings": [], "missing_count": 0, "diverged_count": 0},
+        {
+            "findings": [],
+            "missing_count": 0,
+            "diverged_count": 0,
+            "total_audited_files": 0,
+        },
         _context(
             audit_revision_key="system_deep_audit",
             audit_revision_fingerprint="sha256:def",
@@ -156,7 +193,7 @@ def test_single_p1_cannot_pass_final_deep_audit() -> None:
 
     decision = SystemDeepAuditHandler().apply(
         {},
-        {"findings": [finding]},
+        {"findings": [finding], "total_audited_files": 0},
         _context(p1_threshold=10),
     )
 
@@ -168,6 +205,43 @@ def test_single_p1_cannot_pass_final_deep_audit() -> None:
     assert open_finding["description"] == "race"
 
 
+def test_system_deep_audit_rejects_file_count_outside_core_scope() -> None:
+    decision = SystemDeepAuditHandler().apply(
+        {"file_list": ["a.py", "b.py"]},
+        {"findings": [], "total_audited_files": 1},
+        _context(audit_scope_files=["a.py", "b.py"]),
+    )
+
+    assert decision.terminal is False
+    assert decision.refine_source == "system_deep_audit"
+    finding = _changes(decision)["open_findings"][0]
+    assert finding["dimension"] == "audit_coverage"
+    assert "expected=2" in finding["description"]
+    assert "reported=1" in finding["description"]
+
+
+def test_system_deep_audit_rejects_missing_core_scope() -> None:
+    decision = SystemDeepAuditHandler().apply(
+        {"file_list": []},
+        {"findings": [], "total_audited_files": 0},
+        _context(include_audit_scope=False, p1_threshold=10),
+    )
+
+    assert decision.action_context["error"]["error_code"] == (
+        "AUDIT_SCOPE_MISSING"
+    )
+
+
+def test_orchestrator_binds_canonical_file_list_to_audit_context(tmp_path) -> None:
+    orchestrator = TickOrchestrator(tmp_path)
+    orchestrator.init("核对深度审计范围")
+    orchestrator._state.file_list = ["src/a.py", "src/b.py"]
+
+    extensions = orchestrator._transition_extensions("system_deep_audit")
+
+    assert extensions["audit_scope_files"] == ["src/a.py", "src/b.py"]
+
+
 def test_aggregate_coverage_count_becomes_structured_refine_evidence() -> None:
     decision = SystemDeepAuditHandler().apply(
         {},
@@ -175,6 +249,7 @@ def test_aggregate_coverage_count_becomes_structured_refine_evidence() -> None:
             "findings": [],
             "missing_count": 2,
             "diverged_count": 1,
+            "total_audited_files": 0,
         },
         _context(),
     )
@@ -200,7 +275,7 @@ def test_out_of_scope_p1_is_audited_but_does_not_trigger_refine() -> None:
 
     decision = SystemDeepAuditHandler().apply(
         {},
-        {"findings": [finding]},
+        {"findings": [finding], "total_audited_files": 0},
         _context(p1_threshold=0),
     )
 
@@ -221,7 +296,9 @@ def test_advisory_p1_is_recorded_without_refine() -> None:
     }
 
     decision = SystemDeepAuditHandler().apply(
-        {}, {"findings": [finding]}, _context(p1_threshold=0),
+        {},
+        {"findings": [finding], "total_audited_files": 0},
+        _context(p1_threshold=0),
     )
 
     assert decision.terminal is True
@@ -237,12 +314,12 @@ def test_advisory_p1_is_recorded_without_refine() -> None:
 def test_plate_pass_routes_to_next_plate_or_cropped_layer() -> None:
     more = PlateDeepAuditHandler().apply(
         {},
-        {},
+        {"findings": [], "total_audited_files": 0},
         _context(has_more_plates=True, verification_layers="full", p1_threshold=10),
     )
     cropped = PlateDeepAuditHandler().apply(
         {},
-        {},
+        {"findings": [], "total_audited_files": 0},
         _context(has_more_plates=False, verification_layers="plate", p1_threshold=10),
     )
 
@@ -275,6 +352,7 @@ def test_system_deep_audit_preserves_stale_design_feedback() -> None:
         {
             "design_docs_stale": True,
             "design_doc_suggestions": "同步接口章节",
+            "total_audited_files": 0,
         },
         _context(p1_threshold=10),
     )
@@ -293,7 +371,7 @@ def test_system_deep_audit_preserves_stale_design_feedback() -> None:
 def test_system_deep_audit_coverage_gap_requests_refine() -> None:
     decision = SystemDeepAuditHandler().apply(
         {},
-        {"missing_count": 1},
+        {"missing_count": 1, "total_audited_files": 0},
         _context(p1_threshold=10),
     )
 

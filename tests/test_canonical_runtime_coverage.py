@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -143,6 +144,9 @@ def test_project_setup_scope_only_reports_new_business_files(tmp_path: Path) -> 
         _state=EngineState(
             thread_id="thread-1",
             project_setup_baseline_files=["src/main.py"],
+            project_setup_baseline_hashes={
+                "src/main.py": hashlib.sha256(b"# AE_SETUP_SMOKE\n").hexdigest(),
+            },
         ),
     )
     profile = SimpleNamespace(source_roots=("src",), test_roots=("tests",))
@@ -152,6 +156,50 @@ def test_project_setup_scope_only_reports_new_business_files(tmp_path: Path) -> 
     assert violations["business_implementation"] == ["src/feature.py"]
     assert violations["business_tests"] == ["tests/feature_test.py"]
     assert is_minimal_setup_source(owner, Path("src/main.py"))
+
+
+@pytest.mark.parametrize(
+    ("mutation", "relative_path", "violation_kind"),
+    [
+        ("modify", "src/main.py", "business_implementation"),
+        ("delete", "src/main.py", "business_implementation"),
+        ("delete", "src/__init__.py", "business_implementation"),
+        ("modify", "tests/test_business.py", "business_tests"),
+        ("delete", "tests/test_business.py", "business_tests"),
+        ("delete", "tests/conftest.py", "business_tests"),
+    ],
+)
+def test_project_setup_scope_reports_modified_or_deleted_baseline_business_files(
+    tmp_path: Path,
+    mutation: str,
+    relative_path: str,
+    violation_kind: str,
+) -> None:
+    from auto_engineering.loop.project_setup_scope import (
+        project_setup_scope_violations,
+    )
+
+    source = tmp_path / relative_path
+    source.parent.mkdir()
+    original = b"def business(): return 1\n"
+    source.write_bytes(original)
+    state = SimpleNamespace(
+        project_setup_baseline_files=[relative_path],
+        project_setup_baseline_hashes={
+            relative_path: hashlib.sha256(original).hexdigest(),
+        },
+    )
+    owner = SimpleNamespace(project_root=tmp_path, _state=state)
+    profile = SimpleNamespace(source_roots=("src",), test_roots=("tests",))
+
+    if mutation == "modify":
+        source.write_text("def business(): return 2\n", encoding="utf-8")
+    else:
+        source.unlink()
+
+    violations = project_setup_scope_violations(owner, profile)
+
+    assert violations[violation_kind] == [relative_path]
 
 
 @pytest.mark.parametrize(
@@ -259,6 +307,23 @@ def test_native_result_probe_rejects_noncanonical_json_documents(
             root=tmp_path,
             root_bound_path_fn=lambda path, root: root / path,
         ) == []
+
+
+def test_native_result_probe_rejects_duplicate_keys_and_preserves_original_bytes(
+    tmp_path: Path,
+) -> None:
+    from auto_engineering.cli.native_result_recovery import native_result_worker_ids
+
+    result = tmp_path / "result.json"
+    original_bytes = b'{"plan":"first","plan":"second"}'
+    result.write_bytes(original_bytes)
+    assert native_result_worker_ids(
+        {"workers": [{"worker_id": "worker-1", "native_result_path": "result.json"}]},
+        action={"spawn": {"invocations": [{"worker_id": "worker-1"}]}},
+        root=tmp_path,
+        root_bound_path_fn=lambda path, root: root / path,
+    ) == []
+    assert result.read_bytes() == original_bytes
 
 
 def test_native_result_probe_rejects_unbound_or_incomplete_worker_records(
@@ -440,6 +505,7 @@ def test_resume_host_platform_rejects_incomplete_action_and_invalid_reports(
     tmp_path: Path,
 ) -> None:
     from auto_engineering.cli.host_action_identity import resume_host_platform
+    from auto_engineering.host.stop_report import HostStopReportError
 
     assert resume_host_platform(tmp_path, {}) is None
     report_dir = tmp_path / ".ae-state" / "host-runtime" / "stop-reports"
@@ -449,9 +515,56 @@ def test_resume_host_platform_rejects_incomplete_action_and_invalid_reports(
         json.dumps({"thread_id": "other", "disposition": "CONTINUE"}),
         encoding="utf-8",
     )
-    assert resume_host_platform(
-        tmp_path, {"thread_id": "thread-1", "message_id": "action-1"}
-    ) is None
+    with pytest.raises(HostStopReportError, match="HOST_STOP_REPORT_INDEX_MIGRATION_REQUIRED"):
+        resume_host_platform(
+            tmp_path, {"thread_id": "thread-1", "message_id": "action-1"}
+        )
+
+
+def test_empty_native_object_is_not_recoverable_and_original_bytes_are_preserved(
+    tmp_path: Path,
+) -> None:
+    from auto_engineering.cli.host_action_identity import (
+        _has_valid_native_result_artifact,
+    )
+    from auto_engineering.host.path_contract import worker_native_result_path
+
+    action = {
+        "message_id": "action-empty-native",
+        "spawn": {"invocations": [{"worker_id": "worker-0"}]},
+    }
+    native_path = tmp_path / worker_native_result_path(
+        action["message_id"], "worker-0", 1
+    )
+    native_path.parent.mkdir(parents=True)
+    original_bytes = b"{}"
+    native_path.write_bytes(original_bytes)
+
+    assert not _has_valid_native_result_artifact(action, tmp_path, 1)
+    assert native_path.read_bytes() == original_bytes
+
+
+def test_duplicate_native_object_keys_are_not_reusable_for_generation_recovery(
+    tmp_path: Path,
+) -> None:
+    from auto_engineering.cli.host_action_identity import (
+        _has_valid_native_result_artifact,
+    )
+    from auto_engineering.host.path_contract import worker_native_result_path
+
+    action = {
+        "message_id": "action-duplicate-native",
+        "spawn": {"invocations": [{"worker_id": "worker-0"}]},
+    }
+    native_path = tmp_path / worker_native_result_path(
+        action["message_id"], "worker-0", 1
+    )
+    native_path.parent.mkdir(parents=True)
+    original_bytes = b'{"plan":"first","plan":"second"}'
+    native_path.write_bytes(original_bytes)
+
+    assert not _has_valid_native_result_artifact(action, tmp_path, 1)
+    assert native_path.read_bytes() == original_bytes
 
 
 def test_host_action_identity_fail_closed_for_invalid_lease_reports_and_inputs(
@@ -464,6 +577,7 @@ def test_host_action_identity_fail_closed_for_invalid_lease_reports_and_inputs(
         resume_host_platform,
     )
     from auto_engineering.host.runtime_driver import HostRunLeaseStore
+    from auto_engineering.host.stop_report import HostStopReportError
 
     monkeypatch.setattr(
         HostRunLeaseStore,
@@ -493,29 +607,10 @@ def test_host_action_identity_fail_closed_for_invalid_lease_reports_and_inputs(
             "platform": "not-a-host",
         }), encoding="utf-8",
     )
-    assert resume_host_platform(
-        tmp_path, {"thread_id": "thread-1", "message_id": "action-1"}
-    ) is None
-
-    valid_report = report_dir / "valid.json"
-    valid_report.write_text(
-        json.dumps({
-            "thread_id": "thread-1", "action_message_id": "action-1",
-            "disposition": "CONTINUE", "lease_cleared": True,
-            "platform": "codex",
-        }), encoding="utf-8",
-    )
-    original_stat = Path.stat
-
-    def fail_valid_report_stat(path: Path, *args: object, **kwargs: object):
-        if path == valid_report:
-            raise OSError("report disappeared")
-        return original_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", fail_valid_report_stat)
-    assert resume_host_platform(
-        tmp_path, {"thread_id": "thread-1", "message_id": "action-1"}
-    ) == "codex"
+    with pytest.raises(HostStopReportError, match="HOST_STOP_REPORT_INDEX_MIGRATION_REQUIRED"):
+        resume_host_platform(
+            tmp_path, {"thread_id": "thread-1", "message_id": "action-1"}
+        )
 
     action = {"spawn": {}, "message_id": ""}
     assert bind_worker_execution_identity(action, tmp_path) is action
@@ -525,6 +620,7 @@ def test_host_action_identity_fail_closed_for_invalid_lease_reports_and_inputs(
     )["message_id"] == "action-1"
     monkeypatch.setenv("AE_HOST_PLATFORM", "codex")
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
     assert bind_worker_execution_identity(
         {"spawn": {}, "message_id": "action-1"}, tmp_path
     )["message_id"] == "action-1"

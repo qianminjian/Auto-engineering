@@ -27,7 +27,7 @@ StageName = Literal[
 class LifecycleEffects:
     """Stage 转换声明的进程内生命周期动作；不承载业务状态 patch。"""
 
-    collect_token_usage: bool = False
+    collect_token_usage: bool = True
     completed_batch_id: str | None = None
     snapshot_developer_output: bool = False
     persist_state: bool = False

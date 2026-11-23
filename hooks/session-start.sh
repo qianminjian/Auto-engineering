@@ -25,11 +25,12 @@ CHECKS_JSON=""
 
 # ── 运行时隔离：只使用当前项目的唯一 .ae-state/.ae-runtime ──
 RUNTIME_ROOT=$("${AE_PLUGIN_ROOT}/scripts/ae-run" --print-runtime-root 2>/dev/null) || RUNTIME_ROOT=
-RUNTIME_PYTHON="${RUNTIME_ROOT}/bin/python"
+RUNTIME_PYTHON=$("${AE_PLUGIN_ROOT}/scripts/ae-run" --print-runtime-python 2>/dev/null) || RUNTIME_PYTHON=
+RUNTIME_BIN="${RUNTIME_PYTHON%/*}"
 _bootstrap() {
   # Hook 不得在项目 cwd 安装依赖或把开发 .venv 放入 PATH。
-  if [[ -d "${RUNTIME_ROOT}/bin" ]]; then
-    export PATH="${RUNTIME_ROOT}/bin:$PATH"
+  if [[ -d "$RUNTIME_BIN" ]]; then
+    export PATH="$RUNTIME_BIN:$PATH"
   fi
 }
 

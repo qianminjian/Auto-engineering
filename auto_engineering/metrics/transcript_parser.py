@@ -16,13 +16,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from auto_engineering.metrics.codex_transcript_parser import CodexSessionTranscriptParser
+from auto_engineering.metrics.host_context_usage import host_context_usage
+
 _logger = logging.getLogger(__name__)
 
 # Claude Code session transcript directory
 _CC_PROJECTS_DIR = Path.home() / ".claude" / "projects"
-_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
-
-
 def _encode_cwd(cwd: str) -> str:
     """Encode a project directory path the same way Claude Code does.
 
@@ -54,6 +54,7 @@ class SessionTranscriptParser:
         self._message_usage: dict[tuple[str, str], tuple[int, int, int, int]] = {}
         self._current_session_file: Path | None = None
         self._subagent_offset: dict[str, int] = {}
+        self._read_contexts: set[str] = set()
 
     # ---- public API ----------------------------------------------------
 
@@ -77,11 +78,16 @@ class SessionTranscriptParser:
         total_cache_write = 0
         models: set[str] = set()
         message_count = 0
+        host_contexts: list[dict[str, Any]] = []
 
         # Main session file — incremental read
         try:
-            new_offset, input_t, output_t, cache_read, cache_write, models_set, msg_count = (
-                self._read_incremental(session_file, self._offset))
+            (
+                new_offset, input_t, output_t, cache_read, cache_write,
+                models_set, msg_count, read_succeeded,
+            ) = self._read_incremental(session_file, self._offset)
+            if not read_succeeded:
+                raise OSError("session transcript was not readable")
             self._offset = new_offset
             total_input += input_t
             total_output += output_t
@@ -89,6 +95,20 @@ class SessionTranscriptParser:
             total_cache_write += cache_write
             models.update(models_set)
             message_count += msg_count
+            context_key = str(session_file)
+            if msg_count or any((input_t, cache_read, cache_write, output_t)):
+                context = host_context_usage(
+                    context_id=session_file.stem,
+                    values=(input_t, cache_read, cache_write, output_t),
+                    model=", ".join(sorted(models_set)),
+                    round_trips=msg_count,
+                    source="claude-transcript",
+                    provider="anthropic",
+                )
+                if context_key not in self._read_contexts:
+                    context["cumulative_snapshot"] = True
+                host_contexts.append(context)
+            self._read_contexts.add(context_key)
         except (json.JSONDecodeError, OSError):
             _logger.debug("Failed to read main session file", exc_info=True)
 
@@ -102,9 +122,10 @@ class SessionTranscriptParser:
                     try:
                         (
                             new_off, input_t, output_t, cache_read,
-                            cache_write, models_set, msg_count,
-                        ) = (
-                            self._read_incremental(agent_file, sub_off))
+                            cache_write, models_set, msg_count, read_succeeded,
+                        ) = self._read_incremental(agent_file, sub_off)
+                        if not read_succeeded:
+                            continue
                         self._subagent_offset[fkey] = new_off
                         total_input += input_t
                         total_output += output_t
@@ -112,6 +133,20 @@ class SessionTranscriptParser:
                         total_cache_write += cache_write
                         models.update(models_set)
                         message_count += msg_count
+                        snapshot = fkey not in self._read_contexts
+                        if msg_count or any((input_t, cache_read, cache_write, output_t)):
+                            context = host_context_usage(
+                                context_id=agent_file.stem,
+                                values=(input_t, cache_read, cache_write, output_t),
+                                model=", ".join(sorted(models_set)),
+                                round_trips=msg_count,
+                                source="claude-transcript",
+                                provider="anthropic",
+                            )
+                            if snapshot:
+                                context["cumulative_snapshot"] = True
+                            host_contexts.append(context)
+                        self._read_contexts.add(fkey)
                     except (OSError, UnicodeDecodeError, ValueError):
                         _logger.debug(
                             "Failed to read subagent file %s", agent_file,
@@ -129,6 +164,7 @@ class SessionTranscriptParser:
             "source": "transcript",
             "usage_source": "claude-transcript",
             "provider": "anthropic",
+            "host_contexts": host_contexts,
         }
 
     def reset(self) -> None:
@@ -137,6 +173,7 @@ class SessionTranscriptParser:
         self._message_usage.clear()
         self._subagent_offset.clear()
         self._current_session_file = None
+        self._read_contexts.clear()
 
     # ---- internal ------------------------------------------------------
 
@@ -154,7 +191,7 @@ class SessionTranscriptParser:
 
     def _read_incremental(
         self, filepath: Path, offset: int,
-    ) -> tuple[int, int, int, int, int, set[str], int]:
+    ) -> tuple[int, int, int, int, int, set[str], int, bool]:
         """Read new lines from *filepath* starting at *offset*.
 
         Returns (new_offset, input_tokens, output_tokens, models_set, msg_count).
@@ -162,11 +199,11 @@ class SessionTranscriptParser:
         try:
             stat = filepath.stat()
         except OSError:
-            return offset, 0, 0, 0, 0, set(), 0
+            return offset, 0, 0, 0, 0, set(), 0, False
 
         file_size = stat.st_size
         if offset >= file_size:
-            return offset, 0, 0, 0, 0, set(), 0
+            return offset, 0, 0, 0, 0, set(), 0, True
 
         with open(filepath, encoding="utf-8") as fh:
             fh.seek(offset)
@@ -240,6 +277,7 @@ class SessionTranscriptParser:
             total_cache_write,
             models,
             msg_count,
+            True,
         )
 
     def _empty_result(self) -> dict[str, Any]:
@@ -253,179 +291,7 @@ class SessionTranscriptParser:
             "source": "transcript",
             "usage_source": "claude-transcript",
             "provider": "anthropic",
-        }
-
-
-class CodexSessionTranscriptParser:
-    """Incrementally project Codex rollout usage for one parent thread."""
-
-    def __init__(
-        self,
-        project_root: str | Path,
-        *,
-        thread_id: str,
-        sessions_root: Path = _CODEX_SESSIONS_DIR,
-    ) -> None:
-        self._project_root = Path(project_root).resolve()
-        self._thread_id = thread_id
-        self._sessions_root = sessions_root.expanduser().resolve()
-        self._main_file: Path | None = None
-        self._file_totals: dict[str, tuple[int, int, int, int]] = {}
-
-    def collect(self) -> dict[str, Any]:
-        main = self._main_file or self._find_main_file()
-        if main is None:
-            return self._empty_result()
-        self._main_file = main
-        files = [main]
-        try:
-            candidates = sorted(main.parent.glob("*.jsonl"))
-        except OSError:
-            candidates = []
-        for candidate in candidates:
-            if candidate != main and self._is_child(candidate):
-                files.append(candidate)
-
-        totals = [0, 0, 0, 0]
-        models: set[str] = set()
-        changed_files = 0
-        for path in files:
-            current, model, found = self._read_cumulative(path)
-            if not found:
-                continue
-            key = str(path)
-            previous = self._file_totals.get(key, (0, 0, 0, 0))
-            deltas = tuple(
-                max(current[index] - previous[index], 0)
-                for index in range(4)
-            )
-            for index, value in enumerate(deltas):
-                totals[index] += value
-            if any(deltas):
-                changed_files += 1
-            self._file_totals[key] = tuple(
-                max(current[index], previous[index]) for index in range(4)
-            )  # type: ignore[assignment]
-            if model:
-                models.add(model)
-        return {
-            "input_tokens": totals[0],
-            "output_tokens": totals[3],
-            "cache_read_tokens": totals[1],
-            "cache_write_tokens": totals[2],
-            "model": ", ".join(sorted(models)) if models else "unknown",
-            "message_count": changed_files,
-            "source": "transcript",
-            "usage_source": "codex-rollout",
-            "provider": "openai",
-        }
-
-    def reset(self) -> None:
-        self._main_file = None
-        self._file_totals.clear()
-
-    def _find_main_file(self) -> Path | None:
-        try:
-            candidates = sorted(
-                self._sessions_root.rglob(f"*{self._thread_id}.jsonl"),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
-            )
-        except OSError:
-            return None
-        for candidate in candidates:
-            meta = self._read_meta(candidate)
-            if (
-                meta.get("thread_source") != "subagent"
-                and meta.get("session_id") == self._thread_id
-                and self._same_project(meta.get("cwd"))
-            ):
-                return candidate
-        return None
-
-    def _is_child(self, path: Path) -> bool:
-        meta = self._read_meta(path)
-        return (
-            meta.get("thread_source") == "subagent"
-            and meta.get("parent_thread_id") == self._thread_id
-            and self._same_project(meta.get("cwd"))
-        )
-
-    def _same_project(self, raw: object) -> bool:
-        if not isinstance(raw, str) or not raw:
-            return False
-        try:
-            return Path(raw).resolve() == self._project_root
-        except OSError:
-            return False
-
-    @staticmethod
-    def _read_meta(path: Path) -> dict[str, Any]:
-        try:
-            with path.open(encoding="utf-8") as stream:
-                for line in stream:
-                    entry = json.loads(line)
-                    if entry.get("type") == "session_meta":
-                        payload = entry.get("payload")
-                        return dict(payload) if isinstance(payload, dict) else {}
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            pass
-        return {}
-
-    @staticmethod
-    def _read_cumulative(
-        path: Path,
-    ) -> tuple[tuple[int, int, int, int], str, bool]:
-        latest: tuple[int, int, int, int] | None = None
-        model = ""
-        try:
-            with path.open(encoding="utf-8") as stream:
-                for line in stream:
-                    try:
-                        entry = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    payload = entry.get("payload", {})
-                    if entry.get("type") == "turn_context":
-                        value = payload.get("model")
-                        if isinstance(value, str):
-                            model = value
-                    if not (
-                        entry.get("type") == "event_msg"
-                        and payload.get("type") == "token_count"
-                    ):
-                        continue
-                    usage = payload.get("info", {}).get("total_token_usage")
-                    if not isinstance(usage, dict):
-                        continue
-                    raw_input = int(usage.get("input_tokens", 0) or 0)
-                    cached = int(usage.get("cached_input_tokens", 0) or 0)
-                    cache_write = int(
-                        usage.get("cache_write_input_tokens", 0) or 0
-                    )
-                    output = int(usage.get("output_tokens", 0) or 0)
-                    latest = (
-                        max(raw_input - cached - cache_write, 0),
-                        cached,
-                        cache_write,
-                        output,
-                    )
-        except (OSError, UnicodeDecodeError):
-            return (0, 0, 0, 0), model, False
-        return latest or (0, 0, 0, 0), model, latest is not None
-
-    @staticmethod
-    def _empty_result() -> dict[str, Any]:
-        return {
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_read_tokens": 0,
-            "cache_write_tokens": 0,
-            "model": "unknown",
-            "message_count": 0,
-            "source": "transcript",
-            "usage_source": "codex-rollout",
-            "provider": "openai",
+            "host_contexts": [],
         }
 
 

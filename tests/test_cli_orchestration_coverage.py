@@ -29,6 +29,9 @@ class _EventStore:
     def unfinished_threads(self) -> list[str]:
         return []
 
+    def reinitialization_source_threads(self) -> list[str]:
+        return []
+
     def load_projection(self, thread_id: str):
         del thread_id
         return None
@@ -84,6 +87,18 @@ class _Orchestrator:
         return cls(root)
 
     def tick(self, result_file: Path) -> dict[str, object]:
+        if self.tick_error is not None:
+            raise self.tick_error
+        return dict(self.action)
+
+    def read_result_file(
+        self, result_file: Path,
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+        del result_file
+        return {}, None
+
+    def tick_dict(self, result: dict[str, object]) -> dict[str, object]:
+        del result
         if self.tick_error is not None:
             raise self.tick_error
         return dict(self.action)
@@ -268,6 +283,123 @@ def test_tick_step_updates_metrics_and_closes_store(
         assert Collector.ended[-1] == ("PASS", 9)
 
 
+def test_tick_step_reads_candidate_once_for_recovery_and_tick(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    _patch_tick_types: None,
+) -> None:
+    dev_loop = import_module("auto_engineering.cli.dev_loop")
+    candidate = {"message_id": "result-1", "causation_id": "action-1"}
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(candidate), encoding="utf-8")
+    read_count = 0
+    original_read_text = Path.read_text
+
+    def count_result_reads(path: Path, *args: object, **kwargs: object) -> str:
+        nonlocal read_count
+        if path == result_file:
+            read_count += 1
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", count_result_reads)
+    monkeypatch.setattr(dev_loop, "get_default_config", lambda: _config())
+    monkeypatch.setattr(dev_loop, "_build_injectables", lambda root: {
+        "context_offloader": object(),
+        "session_summarizer": object(),
+        "tracer": None,
+        "audit_logger": None,
+    })
+    monkeypatch.setattr(dev_loop, "_required_unfinished_thread", lambda _events: "thread-1")
+    monkeypatch.setattr(
+        dev_loop,
+        "_load_active_action",
+        lambda _thread, _events: {"message_id": "action-1"},
+    )
+    recovery_candidates: list[object] = []
+    tick_candidates: list[object] = []
+    monkeypatch.setattr(
+        dev_loop,
+        "_project_submitted_worker_failure_recovery",
+        lambda **kwargs: recovery_candidates.append(kwargs["submitted_result"]),
+    )
+
+    def read_result_file(self, path: Path):
+        del self
+        return json.loads(path.read_text(encoding="utf-8")), None
+
+    def tick_dict(self, result):
+        del self
+        tick_candidates.append(result)
+        return {"action": "developer"}
+
+    monkeypatch.setattr(_Orchestrator, "read_result_file", read_result_file)
+    monkeypatch.setattr(_Orchestrator, "tick_dict", tick_dict)
+
+    dev_loop.run_tick_step(result_file, tmp_path)
+
+    assert len(recovery_candidates) == 1
+    assert len(tick_candidates) == 1
+    assert recovery_candidates[0] == tick_candidates[0] == candidate
+    assert recovery_candidates[0] is not tick_candidates[0]
+    assert read_count == 1
+    assert json.loads(capsys.readouterr().out)["action"] == "developer"
+
+
+def test_tick_step_turns_invalid_utf8_into_structured_parse_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    _patch_tick_types: None,
+) -> None:
+    dev_loop = import_module("auto_engineering.cli.dev_loop")
+    result_file = tmp_path / "result.json"
+    result_file.write_bytes(b"\xff")
+    monkeypatch.setattr(dev_loop, "get_default_config", lambda: _config())
+    monkeypatch.setattr(dev_loop, "_build_injectables", lambda root: {
+        "context_offloader": object(),
+        "session_summarizer": object(),
+        "tracer": None,
+        "audit_logger": None,
+    })
+    monkeypatch.setattr(dev_loop, "_required_unfinished_thread", lambda _events: "thread-1")
+    monkeypatch.setattr(
+        dev_loop,
+        "_load_active_action",
+        lambda _thread, _events: {"message_id": "action-1"},
+    )
+    monkeypatch.setattr(
+        dev_loop,
+        "_project_submitted_worker_failure_recovery",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        _Orchestrator,
+        "state_snapshot",
+        lambda _self: SimpleNamespace(to_dict=lambda: {"thread_id": "thread-1"}),
+    )
+
+    def read_result_file(self, path: Path):
+        del self
+        try:
+            return json.loads(path.read_text(encoding="utf-8")), None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None, {"action": "error", "error_code": "RESULT_PARSE_ERROR"}
+
+    monkeypatch.setattr(_Orchestrator, "read_result_file", read_result_file)
+    monkeypatch.setattr(
+        _Orchestrator,
+        "tick_dict",
+        lambda _self, _result: {"action": "developer"},
+    )
+
+    dev_loop.run_tick_step(result_file, tmp_path)
+
+    action = json.loads(capsys.readouterr().out)
+    assert action["action"] == "error"
+    assert action["error_code"] == "RESULT_PARSE_ERROR"
+
+
 def test_tick_step_returns_structured_projection_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -434,6 +566,9 @@ def test_tick_resume_rejects_non_current_unfinished_thread(
         def unfinished_threads(self) -> list[str]:
             return ["current-thread"]
 
+        def load_projection(self, thread_id: str) -> None:
+            return None
+
         def load_action_snapshot(self, thread_id: str) -> dict[str, object] | None:
             raise AssertionError(f"不应读取非当前 thread: {thread_id}")
 
@@ -476,15 +611,31 @@ def test_tick_resume_reuses_stop_report_host_platform(
         def close(self) -> None:
             return None
 
-    reports = tmp_path / ".ae-state/host-runtime/stop-reports"
-    reports.mkdir(parents=True)
-    (reports / "resume.json").write_text(json.dumps({
-        "thread_id": action["thread_id"],
-        "action_message_id": action["message_id"],
-        "platform": "claude-code",
-        "disposition": "CONTINUE",
-        "lease_cleared": True,
-    }), encoding="utf-8")
+    from auto_engineering.host.runtime_driver import HostRunLease, fencing_token_for
+    from auto_engineering.host.stop_report import HostStopReport, HostStopReportStore
+
+    lease = HostRunLease(
+        schema_version="1.0",
+        thread_id=str(action["thread_id"]),
+        action_message_id=str(action["message_id"]),
+        platform="claude-code",
+        host_session_id="session-resume-platform",
+        build_id="build-resume-platform",
+        disposition="CONTINUE",
+        continuation_required=True,
+        yield_allowed=False,
+        fencing_token=fencing_token_for(
+            str(action["message_id"]), "session-resume-platform", 1
+        ),
+    )
+    report = HostStopReport.from_lease(
+        lease,
+        event_name="HostProcessExit",
+        termination_category="host_process_exited_with_continue",
+        reason="HOST_PROCESS_INTERRUPTED",
+        lease_cleared=True,
+    )
+    HostStopReportStore(tmp_path).save(report)
 
     captured: dict[str, str | None] = {}
 

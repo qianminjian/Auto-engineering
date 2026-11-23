@@ -50,6 +50,41 @@ def test_architecture_baseline_digest_is_stable_and_content_bound() -> None:
     assert first["baseline_id"] != changed["baseline_id"]
 
 
+def test_architecture_baseline_digest_binds_decision_evidence() -> None:
+    common = {
+        "revision": 1,
+        "design_doc_path": "design/spec.md",
+        "design_doc_digest": "a" * 64,
+        "plan": "实现服务端边界",
+        "batch_plan": [{"batch_id": "B1", "tasks": []}],
+        "contracts": {},
+        "obligations": [],
+        "accepted_at_tick": 9,
+    }
+    preserved = build_architecture_baseline(
+        **common,
+        design_decision_evidence={
+            "schema_version": "1.0",
+            "semantic_enforcement": "full",
+            "source_ref": "design/spec.md",
+            "source_sha256": "b" * 64,
+            "impacts": [{"decision_id": "D-1", "impact": "preserve"}],
+        },
+    )
+    changed = build_architecture_baseline(
+        **common,
+        design_decision_evidence={
+            "schema_version": "1.0",
+            "semantic_enforcement": "full",
+            "source_ref": "design/spec.md",
+            "source_sha256": "b" * 64,
+            "impacts": [{"decision_id": "D-1", "impact": "change"}],
+        },
+    )
+
+    assert preserved["baseline_id"] != changed["baseline_id"]
+
+
 def test_architecture_baseline_survives_stage_clear_and_round_trip() -> None:
     state = EngineState(
         current_stage="architect",
@@ -134,7 +169,72 @@ def test_architect_rejects_test_whose_implementation_is_in_a_future_batch() -> N
     assert "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID" in error
 
 
-def test_architect_accepts_tdd_test_and_implementation_in_same_batch() -> None:
+def test_architect_rejects_implementation_before_related_test() -> None:
+    result = {
+        "batch_plan": [
+            {
+                "batch_id": "B1",
+                "tasks": [{
+                    "id": "B1-T1",
+                    "kind": "implementation",
+                    "module_ref": "utility.download",
+                    "file_targets": ["src/utility/download.ts"],
+                    "depends_on": [],
+                }],
+            },
+            {
+                "batch_id": "B2",
+                "tasks": [{
+                    "id": "B2-T1",
+                    "kind": "test",
+                    "module_ref": "utility.download",
+                    "file_targets": ["tests/utility/download.test.ts"],
+                    "depends_on": ["B1-T1"],
+                }],
+            },
+        ],
+        "contracts": {},
+        "obligations": [],
+    }
+
+    error = validate_architect_obligations(result, {})
+
+    assert error is not None
+    assert "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID" in error
+
+
+def test_architect_rejects_test_task_that_depends_on_implementation() -> None:
+    result = {
+        "batch_plan": [{
+            "batch_id": "B1",
+            "tasks": [
+                {
+                    "id": "B1-T1",
+                    "kind": "implementation",
+                    "module_ref": "utility.download",
+                    "file_targets": ["src/utility/download.ts"],
+                    "depends_on": [],
+                },
+                {
+                    "id": "B1-T2",
+                    "kind": "test",
+                    "module_ref": "utility.download",
+                    "file_targets": ["tests/utility/download.test.ts"],
+                    "depends_on": ["B1-T1"],
+                },
+            ],
+        }],
+        "contracts": {},
+        "obligations": [],
+    }
+
+    error = validate_architect_obligations(result, {})
+
+    assert error is not None
+    assert "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID" in error
+
+
+def test_architect_accepts_test_before_dependent_implementation_in_same_batch() -> None:
     result = {
         "batch_plan": [{
             "batch_id": "B1",
@@ -160,6 +260,100 @@ def test_architect_accepts_tdd_test_and_implementation_in_same_batch() -> None:
     }
 
     assert validate_architect_obligations(result, {}) is None
+
+
+def test_architect_accepts_independent_tdd_pairs_in_same_module() -> None:
+    result = {
+        "batch_plan": [
+            {
+                "batch_id": "B1",
+                "tasks": [
+                    {
+                        "id": "B1-T1",
+                        "kind": "test",
+                        "module_ref": "utility.download",
+                        "file_targets": ["tests/utility/parse.test.ts"],
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "B1-T2",
+                        "kind": "implementation",
+                        "module_ref": "utility.download",
+                        "file_targets": ["src/utility/parse.ts"],
+                        "depends_on": ["B1-T1"],
+                    },
+                ],
+            },
+            {
+                "batch_id": "B2",
+                "tasks": [
+                    {
+                        "id": "B2-T1",
+                        "kind": "test",
+                        "module_ref": "utility.download",
+                        "file_targets": ["tests/utility/fetch.test.ts"],
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "B2-T2",
+                        "kind": "implementation",
+                        "module_ref": "utility.download",
+                        "file_targets": ["src/utility/fetch.ts"],
+                        "depends_on": ["B2-T1"],
+                    },
+                ],
+            },
+        ],
+        "contracts": {},
+        "obligations": [],
+    }
+
+    assert validate_architect_obligations(result, {}) is None
+
+
+def test_architect_reports_all_missing_test_dependencies_for_module() -> None:
+    result = {
+        "batch_plan": [{
+            "batch_id": "B1",
+            "tasks": [
+                {
+                    "id": "B1-T1",
+                    "kind": "contract_test",
+                    "module_ref": "counter",
+                    "file_targets": ["tests/test_counter_contract.py"],
+                    "depends_on": [],
+                },
+                {
+                    "id": "B1-T2",
+                    "kind": "contract_test",
+                    "module_ref": "counter",
+                    "file_targets": ["tests/test_counter_package.py"],
+                    "depends_on": [],
+                },
+                {
+                    "id": "B1-T3",
+                    "kind": "test",
+                    "module_ref": "counter",
+                    "file_targets": ["tests/test_counter.py"],
+                    "depends_on": [],
+                },
+                {
+                    "id": "B1-T4",
+                    "kind": "implementation",
+                    "module_ref": "counter",
+                    "file_targets": ["src/counter.py"],
+                    "depends_on": ["B1-T1"],
+                },
+            ],
+        }],
+        "contracts": {},
+        "obligations": [],
+    }
+
+    error = validate_architect_obligations(result, {})
+
+    assert error is not None
+    assert "缺失的测试任务 id：B1-T2, B1-T3" in error
 
 
 def test_architect_without_design_doc_rejects_empty_plate_keys() -> None:
@@ -250,14 +444,14 @@ def test_architect_accepts_custom_title_with_multiple_valid_plate_keys() -> None
             "design_sections": ["§4", "§8"],
             "tasks": [
                 {
-                    "id": "B1-T1", "description": "实现基础能力",
-                    "kind": "implementation", "module_ref": "§4",
-                    "file_targets": ["src/base.ts"], "depends_on": [],
+                    "id": "B1-T1", "description": "验证基础能力",
+                    "kind": "test", "module_ref": "§4",
+                    "file_targets": ["tests/base.test.ts"], "depends_on": [],
                 },
                 {
-                    "id": "B1-T2", "description": "验证基础能力",
-                    "kind": "test", "module_ref": "§4",
-                    "file_targets": ["tests/base.test.ts"],
+                    "id": "B1-T2", "description": "实现基础能力",
+                    "kind": "implementation", "module_ref": "§4",
+                    "file_targets": ["src/base.ts"],
                     "depends_on": ["B1-T1"],
                 },
             ],

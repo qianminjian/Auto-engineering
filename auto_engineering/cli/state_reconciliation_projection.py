@@ -114,6 +114,7 @@ def persist_recovery_gate(
                     "reason_codes": ["active_action_requires_reinitialize"],
                     "missing_anchors": [],
                     "intent": intent,
+                    "gate_action": gate,
                 }
             }
         },
@@ -130,7 +131,7 @@ def persisted_reconciliation_gate_status(
     state: EngineState | None,
     *,
     status_action: Mapping[str, Any],
-    next_operation: Mapping[str, Any],
+    next_operation: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
     """在设计源漂移时读取已持久化的状态协调 Gate。"""
     gate = action.get("gate")
@@ -141,7 +142,7 @@ def persisted_reconciliation_gate_status(
         or gate.get("id") != "state_reconciliation"
     ):
         return None
-    return {
+    status = {
         "thread_id": state.thread_id,
         "current_stage": state.current_stage,
         "expected_stage": state.expected_stage,
@@ -150,8 +151,17 @@ def persisted_reconciliation_gate_status(
         "total_majors": state.total_majors,
         "plan_refine_count": state.plan_refine_count,
         "active_action": dict(status_action),
-        "next_operation": dict(next_operation),
     }
+    extensions = status_action.get("extensions")
+    ae = extensions.get("ae") if isinstance(extensions, Mapping) else None
+    execution_control = ae.get("execution_control") if isinstance(ae, Mapping) else None
+    if (
+        isinstance(next_operation, Mapping)
+        and isinstance(execution_control, Mapping)
+        and execution_control.get("disposition") == "CONTINUE"
+    ):
+        status["next_operation"] = dict(next_operation)
+    return status
 
 
 def host_mapping_error_action(

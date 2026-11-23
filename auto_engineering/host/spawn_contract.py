@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from auto_engineering.host.path_contract import (
+    worker_native_result_path,
+    worker_outcome_path,
+)
+
 
 class SpawnContractError(ValueError):
     """SpawnPlan 或 WorkerOutcome 不满足最小权限合同。"""
@@ -157,6 +162,17 @@ class SpawnPlan:
             raise SpawnContractError("SPAWN_PLAN_INVALID")
         if len({item.worker_id for item in invocations}) != len(invocations):
             raise SpawnContractError("WORKER_ID_DUPLICATE")
+        if (
+            len({
+                worker_outcome_path("spawn-contract", item.worker_id, 1)
+                for item in invocations
+            }) != len(invocations)
+            or len({
+                worker_native_result_path("spawn-contract", item.worker_id, 1)
+                for item in invocations
+            }) != len(invocations)
+        ):
+            raise SpawnContractError("WORKER_ID_PATH_COLLISION")
         return cls(contract_version, invocations)
 
     @classmethod

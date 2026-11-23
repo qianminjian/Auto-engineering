@@ -9,15 +9,21 @@ from auto_engineering.cli.dev_loop import _process_state_reconciliation_result
 from auto_engineering.engine.state import EngineState
 from auto_engineering.loop.event_store import SQLiteEventStore
 from auto_engineering.loop.events import LoopEvent, LoopEventType
-from auto_engineering.loop.protocol import action_envelope, validate_action_envelope
+from auto_engineering.loop.protocol import (
+    action_envelope,
+    payload_digest,
+    validate_action_envelope,
+)
 from auto_engineering.loop.state_reconciliation import (
     StateReconciliationError,
     StateReconciliationService,
 )
 
 
-def _seed(root: Path) -> tuple[SQLiteEventStore, EngineState, dict]:
-    events = SQLiteEventStore(root / "events.db")
+def _seed(
+    root: Path, event_db_path: Path | None = None,
+) -> tuple[SQLiteEventStore, EngineState, dict]:
+    events = SQLiteEventStore(event_db_path or root / "events.db")
     state = EngineState(
         requirement="按当前设计开发",
         thread_id="thread-old",
@@ -52,13 +58,22 @@ def _seed(root: Path) -> tuple[SQLiteEventStore, EngineState, dict]:
         message_id="gate-message",
     )
     events.commit_tick(
-        events=[LoopEvent.create(
-            thread_id=state.thread_id,
-            sequence=0,
-            event_type=LoopEventType.LOOP_INITIALIZED,
-            payload={"state": state.to_dict()},
-            correlation_id=state.thread_id,
-        )],
+        events=[
+            LoopEvent.create(
+                thread_id=state.thread_id,
+                sequence=0,
+                event_type=LoopEventType.LOOP_INITIALIZED,
+                payload={"state": state.to_dict()},
+                correlation_id=state.thread_id,
+            ),
+            LoopEvent.create(
+                thread_id=state.thread_id,
+                sequence=1,
+                event_type=LoopEventType.ACTION_ISSUED,
+                payload={"action": gate},
+                correlation_id=state.thread_id,
+            ),
+        ],
         state=state,
         action=gate,
     )
@@ -95,12 +110,16 @@ def test_reinitialize_selection_supersedes_old_thread_and_keeps_audit(tmp_path: 
     assert projection.state_reconciliation["choice"] == "reinitialize"
     assert outcome.choice == "reinitialize"
     assert outcome.intent["design_doc_path"] == "design/current.md"
+    assert outcome.new_thread_id == projection.state_reconciliation["new_thread_id"]
     assert outcome.response["action"] == "done"
     assert outcome.response["verdict"] == "SUPERSEDED"
     validate_action_envelope(outcome.response)
-    assert [event.event_type.value for event in events.load_stream("thread-old")][-2:] == [
+    _, recovered_action = events.load_recovery_bundle("thread-old")
+    assert recovered_action == outcome.response
+    assert [event.event_type.value for event in events.load_stream("thread-old")][-3:] == [
         "StateReconciliationSelected",
         "ThreadSuperseded",
+        "ActionIssued",
     ]
 
 
@@ -113,7 +132,14 @@ def test_reinitialize_selection_is_idempotent(tmp_path: Path) -> None:
     repeated = service.select(result)
 
     assert repeated == first
-    assert len(events.load_stream("thread-old")) == 3
+    stream = events.load_stream("thread-old")
+    assert len(stream) == 6
+    accepted = [
+        event for event in stream
+        if event.event_type is LoopEventType.RESULT_ACCEPTED
+    ]
+    assert len(accepted) == 1
+    assert accepted[0].payload["result_hash"] == payload_digest(result)
 
 
 def test_reinitialize_result_validation_is_read_only(tmp_path: Path) -> None:
@@ -243,3 +269,206 @@ def test_cli_reinitialize_creates_new_thread_and_replays_new_action(tmp_path: Pa
         events=events,
     )
     assert repeated == action
+    StateReconciliationService(events).validate(result)
+    assert StateReconciliationService(events).select(result).response == action
+
+
+@pytest.mark.parametrize("recovery_entry", ["result", "resume"])
+def test_reinitialize_recovers_after_new_action_before_replay_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], recovery_entry: str,
+) -> None:
+    design = tmp_path / "design" / "current.md"
+    design.parent.mkdir()
+    design.write_text("## B1. 页面\n### B1.1 容器\n#### 初始化页面\n", encoding="utf-8")
+    event_db = tmp_path / ".ae-state" / "events.db"
+    event_db.parent.mkdir()
+    events, _, gate = _seed(tmp_path, event_db)
+    result = _result(gate)
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(result), encoding="utf-8")
+
+    def interrupt_binding(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("CRASH_AFTER_NEW_ACTION")
+
+    monkeypatch.setattr(events, "replace_protocol_result_response", interrupt_binding)
+    with pytest.raises(RuntimeError, match="CRASH_AFTER_NEW_ACTION"):
+        _process_state_reconciliation_result(result_file=result_file, root=tmp_path, events=events)
+    old_state = events.load_projection("thread-old")
+    assert old_state is not None and old_state.state_reconciliation is not None
+    target_id = old_state.state_reconciliation["new_thread_id"]
+    first_action = events.load_action_snapshot(target_id)
+    assert first_action is not None
+    events.close()
+
+    reopened = SQLiteEventStore(event_db)
+    import importlib
+
+    dev_loop = importlib.import_module("auto_engineering.cli.dev_loop")
+    from auto_engineering.cli.status import _collect_status_json
+
+    monkeypatch.setattr(
+        dev_loop._dev_loop_paths, "ensure_event_db_path", lambda root: event_db,
+    )
+    dev_loop.run_tick_status(tmp_path)
+    pending_status = json.loads(capsys.readouterr().out)
+    assert pending_status["next_operation"]["argv"] == [
+        "dev-loop", "--resume", "thread-old",
+    ]
+    assert _collect_status_json(tmp_path)["next_operation"] == pending_status["next_operation"]
+    if recovery_entry == "resume":
+        dev_loop.run_tick_resume("thread-old", tmp_path)
+        assert json.loads(capsys.readouterr().out)["thread_id"] == target_id
+    else:
+        recovered = _process_state_reconciliation_result(
+            result_file=result_file, root=tmp_path, events=reopened,
+        )
+        assert recovered == first_action
+    assert set(reopened.thread_ids()) == {"thread-old", target_id}
+    assert reopened.load_protocol_result("thread-old", gate["message_id"]) == (
+        payload_digest(result), first_action,
+    )
+    assert sum(
+        event.event_type is LoopEventType.PROTOCOL_RESULT_RESPONSE_REBOUND
+        for event in reopened.load_stream("thread-old")
+    ) == 1
+
+
+def test_reinitialize_recovers_after_selection_before_new_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_engineering.loop import design_ledger_reinitialization
+
+    design = tmp_path / "design" / "current.md"
+    design.parent.mkdir()
+    design.write_text("## B1. 页面\n### B1.1 容器\n#### 初始化页面\n", encoding="utf-8")
+    events, _, gate = _seed(tmp_path)
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(_result(gate)), encoding="utf-8")
+    real_intake = design_ledger_reinitialization.reinitialize_design_intake
+
+    def interrupt_intake(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("CRASH_AFTER_SELECTION")
+
+    monkeypatch.setattr(design_ledger_reinitialization, "reinitialize_design_intake", interrupt_intake)
+    with pytest.raises(RuntimeError, match="CRASH_AFTER_SELECTION"):
+        _process_state_reconciliation_result(result_file=result_file, root=tmp_path, events=events)
+    old_state = events.load_projection("thread-old")
+    assert old_state is not None and old_state.state_reconciliation is not None
+    target_id = old_state.state_reconciliation["new_thread_id"]
+    assert events.load_stream(target_id) == []
+    events.close()
+
+    monkeypatch.setattr(design_ledger_reinitialization, "reinitialize_design_intake", real_intake)
+    reopened = SQLiteEventStore(tmp_path / "events.db")
+    recovered = _process_state_reconciliation_result(
+        result_file=result_file, root=tmp_path, events=reopened,
+    )
+    assert recovered is not None and recovered["thread_id"] == target_id
+    assert reopened.load_protocol_result("thread-old", gate["message_id"]) is not None
+
+
+@pytest.mark.parametrize(
+    ("target_collision", "error_code"),
+    [
+        (True, "STATE_REINITIALIZATION_TARGET_CONFLICT"),
+        (False, "STATE_REINITIALIZATION_ACTIVE_THREAD_CONFLICT"),
+    ],
+)
+def test_reinitialize_rejects_unrelated_active_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    target_collision: bool, error_code: str,
+) -> None:
+    from auto_engineering.loop import design_ledger_reinitialization
+
+    events, _, gate = _seed(tmp_path)
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(_result(gate)), encoding="utf-8")
+
+    def interrupt_intake(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("CRASH_AFTER_SELECTION")
+
+    monkeypatch.setattr(design_ledger_reinitialization, "reinitialize_design_intake", interrupt_intake)
+    with pytest.raises(RuntimeError, match="CRASH_AFTER_SELECTION"):
+        _process_state_reconciliation_result(result_file=result_file, root=tmp_path, events=events)
+    old_state = events.load_projection("thread-old")
+    assert old_state is not None and old_state.state_reconciliation is not None
+    target_id = old_state.state_reconciliation["new_thread_id"]
+    unrelated_id = target_id if target_collision else "other-active-thread"
+    unrelated = EngineState(requirement="另一项需求", thread_id=unrelated_id)
+    unrelated_action = action_envelope(
+        {"action": "gate", "gate": {"id": "unrelated", "type": "decision", "options": []}},
+        thread_id=unrelated_id, tick=0, stage="architect",
+    )
+    events.commit_tick(
+        events=[
+            LoopEvent.create(
+                thread_id=unrelated_id, sequence=0,
+                event_type=LoopEventType.LOOP_INITIALIZED,
+                payload={"state": unrelated.to_dict()}, correlation_id=unrelated_id,
+            ),
+            LoopEvent.create(
+                thread_id=unrelated_id, sequence=1,
+                event_type=LoopEventType.ACTION_ISSUED,
+                payload={"action": unrelated_action}, correlation_id=unrelated_id,
+            ),
+        ],
+        state=unrelated, action=unrelated_action,
+    )
+
+    with pytest.raises(ValueError, match=error_code):
+        _process_state_reconciliation_result(result_file=result_file, root=tmp_path, events=events)
+    assert not any(
+        event.event_type is LoopEventType.PROTOCOL_RESULT_RESPONSE_REBOUND
+        for event in events.load_stream("thread-old")
+    )
+
+
+def test_resume_finishes_selected_reinitialization_after_process_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib
+
+    dev_loop = importlib.import_module("auto_engineering.cli.dev_loop")
+    from auto_engineering.cli.status import _collect_status_json
+    from auto_engineering.loop import design_ledger_reinitialization
+
+    design = tmp_path / "design" / "current.md"
+    design.parent.mkdir()
+    design.write_text("## B1. 页面\n### B1.1 容器\n#### 初始化页面\n", encoding="utf-8")
+    event_db = tmp_path / ".ae-state" / "events.db"
+    event_db.parent.mkdir()
+    events, _, gate = _seed(tmp_path, event_db)
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps(_result(gate)), encoding="utf-8")
+    real_intake = design_ledger_reinitialization.reinitialize_design_intake
+
+    def interrupt_intake(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("CRASH_AFTER_SELECTION")
+
+    monkeypatch.setattr(design_ledger_reinitialization, "reinitialize_design_intake", interrupt_intake)
+    with pytest.raises(RuntimeError, match="CRASH_AFTER_SELECTION"):
+        _process_state_reconciliation_result(result_file=result_file, root=tmp_path, events=events)
+    old_state = events.load_projection("thread-old")
+    assert old_state is not None and old_state.state_reconciliation is not None
+    target_id = old_state.state_reconciliation["new_thread_id"]
+    events.close()
+    monkeypatch.setattr(design_ledger_reinitialization, "reinitialize_design_intake", real_intake)
+    monkeypatch.setattr(
+        dev_loop._dev_loop_paths, "ensure_event_db_path", lambda root: event_db,
+    )
+
+    dev_loop.run_tick_status(tmp_path)
+    pending_status = json.loads(capsys.readouterr().out)
+    assert pending_status["current_stage"] == "state_reconciliation"
+    assert pending_status["next_operation"]["argv"] == [
+        "dev-loop", "--resume", "thread-old",
+    ]
+    generic_status = _collect_status_json(tmp_path)
+    assert generic_status["next_operation"] == pending_status["next_operation"]
+
+    dev_loop.run_tick_resume("thread-old", tmp_path)
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["thread_id"] == target_id
+    with SQLiteEventStore(event_db) as reopened:
+        assert reopened.load_protocol_result("thread-old", gate["message_id"]) is not None

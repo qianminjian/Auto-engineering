@@ -79,6 +79,7 @@ def test_all_planned_event_types_are_explicit() -> None:
         "LoopInitialized",
         "ActionIssued",
         "ResultAccepted",
+        "ResultRejectionRecorded",
         "GateResolved",
         "GuardrailEvaluated",
         "GatesCompleted",
@@ -135,6 +136,7 @@ def test_all_planned_event_types_are_explicit() -> None:
         "ThreadSuperseded",
         "PlanReconciled",
         "TaskSuperseded",
+        "ProtocolResultResponseRebound",
     }
 
 

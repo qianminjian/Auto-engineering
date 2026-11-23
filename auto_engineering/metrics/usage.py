@@ -28,6 +28,8 @@ class UsageRecord:
     host_context_window_units: int | None = None
     estimator_version: str = ""
     action_message_id: str | None = None
+    host_context_id: str | None = None
+    round_trips: int | None = None
 
 
 __all__ = ["UsageRecord"]

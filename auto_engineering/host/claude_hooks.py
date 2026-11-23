@@ -1,25 +1,16 @@
-"""Claude Code Stop Hook 到共享 Host Runtime 门禁的适配。"""
+"""Claude Code 生命周期与 Worker 原生证据 Hook 适配。"""
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
-import tempfile
 from collections.abc import Mapping
-from contextlib import suppress
 from pathlib import Path
 from typing import TextIO
 
-from auto_engineering.host.runtime_driver import (
-    HostRunLeaseError,
-    HostRunLeaseStore,
-    StopGuardDecision,
-    continuation_recovery_contract,
-    evaluate_stop,
-)
-from auto_engineering.host.stop_report import handle_claude_session_end
+from auto_engineering.host.native_capture_diagnostic import record_post_tool_diagnostic
+from auto_engineering.host.runtime_driver import HostRunLeaseStore
 
 
 def _launch_contract(prompt: object) -> dict[str, object] | None:
@@ -87,31 +78,47 @@ def _resolve_task_output_worker(
     workers: list[Mapping[str, object]],
     task_id: str,
     project_root: Path,
+    action_message_id: str,
 ) -> Mapping[str, object] | None:
     """通过先前固化的 Agent handle 找到对应 Worker，禁止按顺序猜测。"""
 
+    from auto_engineering.host.subagent_stop_observation import (
+        worker_observation_matches_handle,
+    )
+
+    matches: list[Mapping[str, object]] = []
     for worker in workers:
         native_path = worker.get("native_result_path")
-        if not isinstance(native_path, str):
-            continue
-        target = (
-            (project_root / native_path).resolve()
-            if not Path(native_path).is_absolute()
-            else Path(native_path).resolve()
-        )
-        if project_root not in target.parents or not target.is_file():
-            continue
-        try:
-            metadata = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, TypeError, ValueError):
-            continue
-        if isinstance(metadata, Mapping) and (
-            metadata.get("agentId") == task_id
-            or metadata.get("task_id") == task_id
-            or worker.get("native_worker_handle") == task_id
+        matched = worker.get("native_worker_handle") == task_id
+        if isinstance(native_path, str):
+            target = (
+                (project_root / native_path).resolve()
+                if not Path(native_path).is_absolute()
+                else Path(native_path).resolve()
+            )
+            if project_root in target.parents and target.is_file():
+                try:
+                    metadata = json.loads(target.read_text(encoding="utf-8"))
+                except (OSError, TypeError, ValueError):
+                    metadata = None
+                if isinstance(metadata, Mapping) and (
+                    metadata.get("agentId") == task_id
+                    or metadata.get("task_id") == task_id
+                ):
+                    matched = True
+        if (
+            not matched
+            and worker_observation_matches_handle(
+                project_root,
+                action_message_id=action_message_id,
+                worker=worker,
+                native_worker_handle=task_id,
+            )
         ):
-            return worker
-    return None
+            matched = True
+        if matched:
+            matches.append(worker)
+    return matches[0] if len(matches) == 1 else None
 
 
 def _record_native_observation(
@@ -133,15 +140,14 @@ def _record_native_observation(
     generation = worker.get("execution_generation")
     fencing_token = worker.get("fencing_token")
     if (
-        lease is None
-        or not isinstance(generation, int)
-        or isinstance(generation, bool)
+        lease is None or lease.disposition != "CONTINUE" or lease.execution_generation != generation
+        or not isinstance(generation, int) or isinstance(generation, bool)
         or not isinstance(fencing_token, str)
     ):
         return False
     try:
         record = WorkerObservationRecord(
-            schema_version="1.0",
+            schema_version="1.1",
             action_message_id=lease.action_message_id,
             worker_id=str(worker["worker_id"]),
             execution_generation=generation,
@@ -151,6 +157,7 @@ def _record_native_observation(
             wait_attempt=0,
             owner_known=owner_known,
             native_worker_handle=native_worker_handle,
+            host_fencing_token=lease.fencing_token,
         )
         WorkerObservationStore(root).save(record)
     except (KeyError, OSError, TypeError, ValueError):
@@ -163,21 +170,18 @@ def _record_agent_post_tool_observation(
     root: Path,
     worker: Mapping[str, object],
     response: object,
+    native_worker_handle: str | None = None,
 ) -> None:
     status = response.get("status") if isinstance(response, Mapping) else None
-    native_status = (
-        "running"
-        if status in {"running", "pending", "async_launched"}
-        else status
-        if status in {"failed", "cancelled", "timed_out"}
-        else "unknown"
-    )
+    native_status = ("running" if status in {"running", "pending", "async_launched"}
+                     else status if status in {"failed", "cancelled", "timed_out"}
+                     else "unknown")
     _record_native_observation(
         root=root,
         worker=worker,
         native_status=native_status,
         owner_known=False,
-        native_worker_handle=None,
+        native_worker_handle=native_worker_handle,
     )
 
 
@@ -230,6 +234,13 @@ def _capture_claude_post_tool(payload: Mapping[str, object]) -> dict[str, object
     from auto_engineering.host.native_launch_guard import active_native_workers
 
     try:
+        lease = HostRunLeaseStore(root).load()
+        session_id = payload.get("session_id")
+        if lease is not None and (
+            not isinstance(session_id, str)
+            or session_id != lease.host_session_id
+        ):
+            return {"systemMessage": "Auto-Engineering Hook 已拒绝非当前会话事件"}
         workers = active_native_workers(
             project_root=root,
             platform=HostPlatform.CLAUDE_CODE,
@@ -254,6 +265,7 @@ def _capture_claude_post_tool(payload: Mapping[str, object]) -> dict[str, object
             workers=workers,
             task_id=task_id,
             project_root=root,
+            action_message_id=lease.action_message_id if lease is not None else "",
         )
         response = _task_output_payload(payload.get("tool_response"))
         if response is None:
@@ -267,37 +279,100 @@ def _capture_claude_post_tool(payload: Mapping[str, object]) -> dict[str, object
                 )
             return {"systemMessage": "Auto-Engineering Hook 已记录 Worker 仍在运行"}
     native_path = worker.get("native_result_path") if worker else None
+    if response is None and tool_name in {"Agent", "Task"} and worker is not None:
+        record_post_tool_diagnostic(root, lease, worker, payload, "POST_TOOL_RESPONSE_MISSING")
+        return {"systemMessage": "Claude Worker 原生回包缺失；保留终态观察，不自动重放"}
     if worker is None or not isinstance(native_path, str) or response is None:
         if tool_name in {"Agent", "Task"} and worker is not None:
-            _record_agent_post_tool_observation(
-                root=root,
-                worker=worker,
-                response=response,
-            )
+            _record_agent_post_tool_observation(root=root, worker=worker, response=response)
         return {"systemMessage": "Auto-Engineering 原生 Worker 证据未能固化"}
 
-    target = (root / native_path).resolve() if not Path(native_path).is_absolute() else Path(native_path).resolve()
-    if root not in target.parents or target.name == "":
-        return {"systemMessage": "Auto-Engineering 原生 Worker 路径无效"}
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent,
+    async_launch = (
+        tool_name in {"Agent", "Task"}
+        and isinstance(response, Mapping)
+        and response.get("status") in {"running", "pending", "async_launched"}
     )
+    native_handle_value = response.get("agentId", response.get("task_id")) if isinstance(
+        response, Mapping
+    ) else None
+    native_handle = native_handle_value if isinstance(native_handle_value, str) and native_handle_value else None
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(response, stream, ensure_ascii=False, separators=(",", ":"))
-            stream.write("\n")
-        os.replace(temporary, target)
+        if not async_launch:
+            from auto_engineering.host.native_result_capture import (
+                capture_bound_native_result,
+                capture_unbound_native_result,
+            )
+
+            generation = worker.get("execution_generation")
+            fencing_token = worker.get("fencing_token")
+            worker_id = worker.get("worker_id")
+            raw_envelope = (
+                json.dumps(response, ensure_ascii=False, separators=(",", ":"))
+                + "\n"
+            ).encode("utf-8")
+            if generation is None and fencing_token is None:
+                capture_unbound_native_result(
+                    root,
+                    native_result_ref=native_path,
+                    raw_envelope=raw_envelope,
+                )
+            else:
+                if (
+                    lease is None
+                    or not isinstance(generation, int)
+                    or isinstance(generation, bool)
+                    or not isinstance(fencing_token, str)
+                    or not isinstance(worker_id, str)
+                ):
+                    return {"systemMessage": "Auto-Engineering 原生 Worker 身份不完整"}
+                capture_bound_native_result(
+                    root,
+                    action_message_id=lease.action_message_id,
+                    worker_id=worker_id,
+                    execution_generation=generation,
+                    fencing_token=fencing_token,
+                    native_result_ref=native_path,
+                    raw_envelope=raw_envelope,
+                )
     except (OSError, TypeError, ValueError):
-        with suppress(OSError):
-            os.unlink(temporary)
+        record_post_tool_diagnostic(root, lease, worker, payload, "NATIVE_RESULT_CAPTURE_FAILED")
         return {"systemMessage": "Auto-Engineering 原生 Worker 证据未能固化"}
     if tool_name in {"Agent", "Task"}:
         _record_agent_post_tool_observation(
             root=root,
             worker=worker,
             response=response,
+            native_worker_handle=native_handle,
         )
+        if (
+            lease is not None
+            and isinstance(session_id, str)
+            and lease.host_session_id == session_id
+            and isinstance(native_handle, str)
+            and native_handle
+        ):
+            resolved_worker = _resolve_task_output_worker(
+                workers=workers,
+                task_id=native_handle,
+                project_root=root,
+                action_message_id=lease.action_message_id,
+            )
+            if resolved_worker is not None and resolved_worker.get("worker_id") == worker.get(
+                "worker_id"
+            ):
+                from auto_engineering.host.claude_subagent_stop import (
+                    reconcile_pending_subagent_stop,
+                )
+
+                reconcile_pending_subagent_stop(
+                    root,
+                    platform=HostPlatform.CLAUDE_CODE.value,
+                    session_id=session_id,
+                    action_message_id=lease.action_message_id,
+                    build_id=lease.build_id,
+                    worker=worker,
+                    native_worker_handle=native_handle,
+                )
     if tool_name == "TaskOutput":
         _record_native_observation(
             root=root,
@@ -306,93 +381,16 @@ def _capture_claude_post_tool(payload: Mapping[str, object]) -> dict[str, object
             owner_known=True,
             native_worker_handle=task_id,
         )
-    return {"systemMessage": "Auto-Engineering 原生 Worker 证据已固化"}
+    message = "Auto-Engineering 原生 Worker 启动事实已固化" if async_launch else (
+        "Auto-Engineering 原生 Worker 证据已固化"
+    )
+    return {"systemMessage": message}
 
 
-def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
-    try:
-        payload = json.load(stdin)
-        if not isinstance(payload, dict):
-            raise ValueError("Hook 输入必须是 JSON object")
-        event_name = payload.get("hook_event_name")
-        cwd = payload.get("cwd")
-        if event_name == "PostToolUse":
-            response = _capture_claude_post_tool(payload)
-            json.dump(response, stdout, ensure_ascii=False)
-            stdout.write("\n")
-            return 0
-        if event_name == "PreToolUse":
-            worker = _pre_tool_worker(payload)
-            if worker is not None and isinstance(cwd, str) and cwd:
-                recorded = _record_native_observation(
-                    root=Path(cwd).resolve(),
-                    worker=worker,
-                    native_status="running",
-                    owner_known=False,
-                    native_worker_handle=None,
-                )
-                message = (
-                    "Auto-Engineering 已记录原生 Worker 启动"
-                    if recorded
-                    else "Auto-Engineering 原生 Worker 启动观察未能固化"
-                )
-                json.dump({"systemMessage": message}, stdout, ensure_ascii=False)
-                stdout.write("\n")
-            return 0
-        if event_name not in {"Stop", "SessionEnd", "StopFailure"} or not isinstance(cwd, str) or not cwd:
-            return 0
-        if event_name in {"SessionEnd", "StopFailure"}:
-            # 普通外层适配器也必须延后：它拥有完整的 attempt 输出，Hook
-            # 只有有限的事件 payload，不能抢先把真实上游错误降级为 unknown。
-            if os.environ.get("AE_HOST_ADAPTER_ACTIVE") == "1":
-                response = {"systemMessage": "Auto-Engineering 退出事实交由外层宿主边界记录"}
-            else:
-                preserve_lease = os.environ.get("AE_HOST_ADAPTER_AUTO_RESUME") == "1"
-                response = handle_claude_session_end(Path(cwd), payload, clear_lease=not preserve_lease)
-            json.dump(response, stdout, ensure_ascii=False)
-            stdout.write("\n")
-            return 0
-        session_id = payload.get("session_id")
-        normalized_session = session_id if isinstance(session_id, str) else None
-        try:
-            lease = HostRunLeaseStore(Path(cwd)).load()
-        except HostRunLeaseError:
-            json.dump(
-                {
-                    "decision": "block",
-                    "reason_code": "AE_HOST_RUN_LEASE_CORRUPT",
-                    "systemMessage": "Auto-Engineering 运行租约损坏，已阻止不安全停止",
-                },
-                stdout,
-                ensure_ascii=False,
-            )
-            stdout.write("\n")
-            return 0
-        if evaluate_stop(
-            lease,
-            host_session_id=normalized_session,
-        ) is StopGuardDecision.BLOCK:
-            assert lease is not None
-            json.dump(
-                {
-                    "decision": "block",
-                    "reason_code": "AE_CONTINUATION_REQUIRED",
-                    "action_message_id": lease.action_message_id,
-                    "continuation": continuation_recovery_contract(lease),
-                    "systemMessage": "Auto-Engineering 仍有必须继续执行的 Action",
-                },
-                stdout,
-                ensure_ascii=False,
-            )
-            stdout.write("\n")
-    except (json.JSONDecodeError, OSError, TypeError, ValueError):
-        json.dump(
-            {"systemMessage": "Auto-Engineering Hook 输入无效，已安全跳过"},
-            stdout,
-            ensure_ascii=False,
-        )
-        stdout.write("\n")
-    return 0
+def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout, stderr: TextIO = sys.stderr) -> int:
+    from auto_engineering.host.claude_hook_dispatch import main as dispatch
+
+    return dispatch(stdin, stdout, stderr)
 
 
 if __name__ == "__main__":

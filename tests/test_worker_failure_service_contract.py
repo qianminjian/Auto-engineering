@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 from pathlib import Path
 
@@ -113,6 +114,35 @@ def test_native_wait_timeout_without_termination_proof_becomes_owner_lost(
     assert "WORKER_OBSERVATION_MISSING:critic-0" in result["spawn_error"]
 
 
+def test_unproven_timeout_takes_precedence_over_protocol_payload_error(
+    tmp_path: Path,
+) -> None:
+    outcome = NativeWorkerOutcome(
+        worker_id="critic-0",
+        native_worker_handle="native-timeout",
+        status="timed_out",
+        payload={"error_code": "HOST_PROTOCOL_FAILURE"},
+        summary="native worker timed out",
+        actual_model="deterministic-test",
+        execution_generation=1,
+        fencing_token="a" * 64,
+    )
+
+    result = WorkerFailureService(tmp_path).finalize_worker_failure(
+        action=_native_wait_timeout_action(tmp_path),
+        outcomes=[outcome],
+    )
+
+    assert result["spawn_error_code"] == "HOST_WORKER_OWNER_LOST"
+    journal = json.loads(
+        (tmp_path / ".ae-state/host-runtime/outcomes/action-1.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert journal["failure_kind"] == "ownership"
+    assert journal["status"] == "worker_failed"
+
+
 def test_native_wait_timeout_requires_matching_terminal_observation(
     tmp_path: Path,
 ) -> None:
@@ -136,6 +166,40 @@ def test_native_wait_timeout_requires_matching_terminal_observation(
     )
 
     assert result["spawn_error_code"] == "HOST_WORKER_TIMEOUT"
+
+
+def test_native_wait_timeout_rejects_duplicate_observation_status(
+    tmp_path: Path,
+) -> None:
+    action = _native_wait_timeout_action(tmp_path)
+    record = WorkerObservationRecord(
+        schema_version="1.0",
+        action_message_id="action-1",
+        worker_id="critic-0",
+        execution_generation=1,
+        fencing_token="a" * 64,
+        observed_at="2026-09-29T00:00:00+00:00",
+        native_status="timed_out",
+        wait_attempt=1,
+        owner_known=True,
+        native_worker_handle="native-timeout",
+    )
+    observation_path = WorkerObservationStore(tmp_path).save(record)
+    observation_bytes = observation_path.read_bytes()
+    ambiguous_observation = observation_bytes.replace(
+        b'"native_status":"timed_out"',
+        b'"native_status":"failed","native_status":"timed_out"',
+    )
+    assert ambiguous_observation != observation_bytes
+    observation_path.write_bytes(ambiguous_observation)
+
+    result = WorkerFailureService(tmp_path).finalize_worker_failure(
+        action=action,
+        outcomes=[_native_wait_timeout_outcome()],
+    )
+
+    assert result["spawn_error_code"] == "HOST_WORKER_OWNER_LOST"
+    assert "WORKER_OBSERVATION_INVALID:critic-0" in result["spawn_error"]
 
 
 @pytest.mark.parametrize(

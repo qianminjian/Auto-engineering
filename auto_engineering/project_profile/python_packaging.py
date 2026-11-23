@@ -6,9 +6,16 @@ Setup Gate 执行，避免把运行时副作用塞进 Provider。
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
+from auto_engineering.project_profile.hatchling_packaging import (
+    REQUIRED_SDIST_EXCLUDES,
+    hatch_sdist_excludes,
+    hatch_sdist_has_safe_include_allowlist,
+    hatch_wheel_packages,
+)
 from auto_engineering.utils.project_files import (
     PROJECT_SCAN_SKIP_DIRS,
     iter_project_files,
@@ -19,15 +26,19 @@ HATCHLING_SDIST_EXCLUDE_EXAMPLE = (
     'exclude = ["/.ae-state", "/.ae-runtime", "/.venv", "/dist", '
     '"/build", "/_scratch", "/**/__pycache__"]'
 )
-_REQUIRED_SDIST_EXCLUDES = frozenset({
-    "/.ae-state",
-    "/.ae-runtime",
-    "/.venv",
-    "/dist",
-    "/build",
-    "/_scratch",
-    "/**/__pycache__",
-})
+def _safe_resolve(path: Path) -> Path | None:
+    """解析路径前逐个核验已存在的前缀，拒绝循环或断裂 symlink。"""
+    for candidate in (path, *path.parents):
+        try:
+            if not candidate.exists() and not candidate.is_symlink():
+                continue
+            candidate.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return None
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _is_python_package(path: Path) -> bool:
@@ -46,14 +57,14 @@ def _is_python_package(path: Path) -> bool:
 
 
 def _has_packaged_source(project_root: Path, source_roots: Sequence[str]) -> bool:
-    project_root = project_root.resolve()
+    resolved_root = _safe_resolve(project_root)
+    if resolved_root is None:
+        return False
+    project_root = resolved_root
     for root in source_roots:
         candidate = project_root / root
-        try:
-            resolved = candidate.resolve()
-            if not resolved.is_relative_to(project_root):
-                continue
-        except OSError:
+        resolved = _safe_resolve(candidate)
+        if resolved is None or not resolved.is_relative_to(project_root):
             continue
         if _is_python_package(resolved):
             return True
@@ -78,73 +89,99 @@ def _safe_existing_package(project_root: Path, value: object) -> bool:
     ):
         return False
     candidate = project_root / relative.as_posix()
-    try:
-        resolved = candidate.resolve()
-        if not resolved.is_relative_to(project_root.resolve()):
-            return False
-    except OSError:
+    resolved_root = _safe_resolve(project_root)
+    resolved = _safe_resolve(candidate)
+    if (
+        resolved_root is None
+        or resolved is None
+        or not resolved.is_relative_to(resolved_root)
+    ):
         return False
     return resolved.is_dir() and _is_python_package(resolved)
 
 
-def _hatch_wheel_packages(pyproject: Mapping[str, object]) -> object:
-    tool = pyproject.get("tool")
-    if not isinstance(tool, Mapping):
+def _planned_package_dirs(
+    project_root: Path,
+    source_roots: Sequence[str],
+    file_targets: Sequence[str],
+) -> frozenset[Path] | None:
+    """只接受源码根内、未逃逸项目根的计划 package 标记。"""
+    root = _safe_resolve(project_root)
+    if root is None:
         return None
-    hatch = tool.get("hatch")
-    if not isinstance(hatch, Mapping):
-        return None
-    build = hatch.get("build")
-    if not isinstance(build, Mapping):
-        return None
-    targets = build.get("targets")
-    if not isinstance(targets, Mapping):
-        return None
-    wheel = targets.get("wheel")
-    if not isinstance(wheel, Mapping):
-        return None
-    return wheel.get("packages")
+    allowed_roots_list: list[Path] = []
+    for source_root in source_roots:
+        resolved = _safe_resolve(root / source_root)
+        if resolved is None:
+            return None
+        allowed_roots_list.append(resolved)
+    allowed_roots = tuple(allowed_roots_list)
+    planned: set[Path] = set()
+    for target in file_targets:
+        relative = PurePosixPath(target.replace("\\", "/"))
+        if (
+            relative.name != "__init__.py"
+            or relative.is_absolute()
+            or ".." in relative.parts
+        ):
+            continue
+        candidate = _safe_resolve(root / relative.as_posix())
+        if candidate is None:
+            return None
+        if candidate.is_relative_to(root) and any(
+            candidate.is_relative_to(source_root)
+            for source_root in allowed_roots
+            if source_root.is_relative_to(root)
+        ):
+            planned.add(candidate.parent)
+    return frozenset(planned)
 
 
-def _hatch_sdist_excludes(pyproject: Mapping[str, object]) -> object:
-    tool = pyproject.get("tool")
-    if not isinstance(tool, Mapping):
-        return None
-    hatch = tool.get("hatch")
-    if not isinstance(hatch, Mapping):
-        return None
-    build = hatch.get("build")
-    if not isinstance(build, Mapping):
-        return None
-    targets = build.get("targets")
-    if not isinstance(targets, Mapping):
-        return None
-    sdist = targets.get("sdist")
-    if not isinstance(sdist, Mapping):
-        return None
-    return sdist.get("exclude")
+def _safe_planned_package(
+    project_root: Path,
+    value: object,
+    planned_dirs: frozenset[Path],
+) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    relative = PurePosixPath(value.strip().replace("\\", "/"))
+    if relative.is_absolute() or ".." in relative.parts:
+        return False
+    root = _safe_resolve(project_root)
+    resolved = _safe_resolve(project_root / relative.as_posix())
+    return root is not None and resolved in planned_dirs
 
 
-def python_packaging_gaps(
+def _normalizes_to_hatchling_distribution(requirement: str) -> bool:
+    match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    if match is None:
+        return False
+    normalized = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+    return normalized == "hatchling"
+
+
+def python_packaging_gap_diagnostics(
     project_root: Path,
     pyproject: Mapping[str, object],
     source_roots: Sequence[str],
+    *,
+    planned_file_targets: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """返回需要在 Setup 阶段修复的 Python 包装能力缺口。
+    """说明 Python 包装检查失败的具体配置项，不返回项目文件内容。"""
 
-    只有确定存在 ``__init__.py`` 包源码时才要求可发布包装；纯脚本项目
-    仍使用 compileall。Hatchling 的 src layout 必须显式绑定 wheel package，
-    防止 ``uv sync`` 通过但 ``uv build`` 在业务阶段才崩溃。
-    """
-
-    if not _has_packaged_source(project_root, source_roots):
+    planned_dirs = _planned_package_dirs(
+        project_root, source_roots, planned_file_targets
+    )
+    if planned_dirs is None:
+        return ("源码包路径无法在项目目录内安全确认。",)
+    if not planned_dirs and not _has_packaged_source(project_root, source_roots):
         return ()
     build_system = pyproject.get("build-system")
     if not isinstance(build_system, Mapping):
-        return (PYTHON_PACKAGING_GAP,)
+        return ("缺少有效的 [build-system] 构建配置。",)
     backend = build_system.get("build-backend")
     if not isinstance(backend, str) or not backend.strip():
-        return (PYTHON_PACKAGING_GAP,)
+        return ("[build-system].build-backend 必须是非空字符串。",)
     requires = build_system.get("requires")
     if (
         isinstance(requires, (str, bytes))
@@ -152,29 +189,73 @@ def python_packaging_gaps(
         or not requires
         or any(not isinstance(item, str) or not item.strip() for item in requires)
     ):
-        return (PYTHON_PACKAGING_GAP,)
+        return ("[build-system].requires 必须是非空依赖列表。",)
     if backend.strip() != "hatchling.build":
         return ()
-    excludes = _hatch_sdist_excludes(pyproject)
-    if (
-        isinstance(excludes, (str, bytes))
-        or not isinstance(excludes, Sequence)
-        or not _REQUIRED_SDIST_EXCLUDES.issubset(
+
+    diagnostics: list[str] = []
+    if not any(_normalizes_to_hatchling_distribution(item) for item in requires):
+        diagnostics.append(
+            "[build-system].requires 必须包含 Hatchling 安装包；"
+            "`hatchling.build` 是构建后端模块路径，不是安装包名。"
+        )
+    excludes = hatch_sdist_excludes(pyproject)
+    has_required_excludes = (
+        not isinstance(excludes, (str, bytes))
+        and isinstance(excludes, Sequence)
+        and REQUIRED_SDIST_EXCLUDES.issubset(
             item for item in excludes if isinstance(item, str)
         )
+    )
+    if not has_required_excludes and not hatch_sdist_has_safe_include_allowlist(
+        project_root, pyproject, source_roots, _safe_resolve
     ):
-        return (PYTHON_PACKAGING_GAP,)
-    if "src" not in source_roots:
-        return ()
-    packages = _hatch_wheel_packages(pyproject)
-    if (
-        isinstance(packages, (str, bytes))
-        or not isinstance(packages, Sequence)
-        or not packages
-        or not all(_safe_existing_package(project_root, value) for value in packages)
-    ):
-        return (PYTHON_PACKAGING_GAP,)
-    return ()
+        diagnostics.append(
+            "Hatchling sdist 必须使用完整运行态排除项，或仅列源码根、测试根和 "
+            "pyproject.toml 的安全 include 白名单。"
+        )
+    if "src" in source_roots:
+        packages = hatch_wheel_packages(pyproject)
+        if (
+            isinstance(packages, (str, bytes))
+            or not isinstance(packages, Sequence)
+            or not packages
+            or not all(
+                _safe_existing_package(project_root, value)
+                or _safe_planned_package(project_root, value, planned_dirs)
+                for value in packages
+            )
+        ):
+            diagnostics.append(
+                "Hatchling src 布局必须在 "
+                "[tool.hatch.build.targets.wheel].packages 指向真实包目录。"
+            )
+    return tuple(diagnostics)
+
+
+def python_packaging_gaps(
+    project_root: Path,
+    pyproject: Mapping[str, object],
+    source_roots: Sequence[str],
+    *,
+    planned_file_targets: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """返回需要在 Setup 阶段修复的 Python 包装能力缺口。
+
+    只有确定存在 ``__init__.py`` 包源码时才要求可发布包装；纯脚本项目
+    仍使用 compileall。Hatchling 的 src layout 必须显式绑定 wheel package，
+    防止 ``uv sync`` 通过但 ``uv build`` 在业务阶段才崩溃。
+    """
+    return (
+        (PYTHON_PACKAGING_GAP,)
+        if python_packaging_gap_diagnostics(
+            project_root,
+            pyproject,
+            source_roots,
+            planned_file_targets=planned_file_targets,
+        )
+        else ()
+    )
 
 
 def python_build_command(
@@ -195,5 +276,6 @@ __all__ = [
     "PYTHON_PACKAGING_GAP",
     "has_packaged_python_source",
     "python_build_command",
+    "python_packaging_gap_diagnostics",
     "python_packaging_gaps",
 ]

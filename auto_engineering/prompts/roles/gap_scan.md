@@ -14,11 +14,17 @@ think hard
 - `plates`: 板块层次 [{id, name, components}]
 - `project_root`: 项目根目录
 - `project_profile_summary`: Core 已确定的有界工程事实，仅含 profile id、项目类型、路径与命令
+- `section_findings_template`: Core 按规范章节引用生成的空白逐章节结论模板
 
 ## 扫描方法
 
 1. 用 read_file 读设计文档,逐 plate → 逐 component 检查设计声明是否足以实现
 2. 对每个模糊点产出一个 gap,判定 grade + clarity，并引用设计证据、说明影响与依赖
+   完整阅读设计文档用于分析，但 `section_findings` 的引用清单只能来自
+   `host_design_sections`：每个 `section_ref` 必须原样复制且恰好出现一次；不得新增、缩写、
+   推断或改写清单外的 Markdown 章节，即使完整文档中存在这些章节。
+   优先逐项复制 `section_findings_template` 并补齐判断和证据；模板不代表扫描结论，
+   不得预填 `clear` 或 `gap`，也不得增删或重排章节引用。
 3. 给出一个可解释推荐：resolution、reason、confidence；推荐不是用户决策
 4. 为每个选项声明含义和 enabled；architectural gap 必须禁用纯 Defer
 5. 若解析层次为空 (plates=[] 或 parse_warnings 报"无可识别层次") → 报一个 architectural gap 兜底
@@ -30,6 +36,11 @@ think hard
 7. `project_profile_summary` 是已确定的工程事实。路径、命令、项目类型或现有配置已经解决的
    package metadata、工具依赖、目录约定等实现机制，不得升级为用户设计缺口。只有在这些事实
    仍不足以实现显式设计，或必须选择会改变外部行为/公共契约的方案时，才允许产出 gap。
+   命令文本不完全一致本身不是设计缺口：若两种写法在同一项目环境调用同一工具、执行相同
+   测试集合，差别只影响输出形式（例如 `uv run pytest -q` 与 `uv run python -m pytest`），
+   不得要求用户选择或改写 ProjectProfile。不得因此降低设计要求：最终验收仍以设计文档
+   明确列出的命令为准。只有命令差异会改变测试范围、配置、覆盖/严格程度或运行环境，且
+   设计没有规定应采用哪一种时，才可作为真实 gap 提交用户决策。
 8. 不得为了“让文档更完整”而要求用户重复确认现有工程事实；也不得读取完整依赖树后把版本
    偏好重新包装成设计决策。
 
@@ -45,6 +56,12 @@ Gap Scan 只判定设计文档是否足以实现，不判定代码是否已经�
   `design_items=[]` 仅表示设计章节缺失，不能用来表示实现文件缺失。
 - gap 的 `evidence` 和 `summary` 不得以当前源码/测试文件缺失作为唯一依据；若设计清晰，
   必须输出 `gaps=[]` 或仅输出真正的设计模糊项，并完整返回 `section_findings`。
+- 判定证据只来自设计内容：不得用 `project_root` 下的目录清单、源码搜索结果或文件状态
+  推断设计不完整。示例：设计已写明 `Counter.increment()` 的输入、返回值、边界行为和验证方式，
+  但 `src/counter.py` 与 `tests/test_counter.py` 均不存在时，该节仍必须标记 `clear`、`gaps=[]`；
+  源码文件尚不存在、测试文件尚不存在，只说明后续要实现和补测试，不得要求用户决定是否补充设计。
+- 创建 gap 前逐项核对：`evidence` 是否引用设计文档原文，`problem_statement` 是否指出设计本身
+  缺失/矛盾的具体契约。若唯一理由是实现或测试尚不存在，撤销该 gap，改为 `clear`。
 
 ## grade 分级 rubric (模糊的 scope,驱动阻塞约束)
 
@@ -92,7 +109,9 @@ Gap Scan 只判定设计文档是否足以实现，不判定代码是否已经�
 
    `options` 格式：
    `[{"resolution":"Fill","meaning":"适用情况","enabled":true,"disabled_reason":"可选"}]`。
-2. `section_findings`: list[dict] — 必须与 `host_design_sections` 一一对应；每项只包含
+2. `section_findings`: list[dict] — 优先基于 `section_findings_template` 逐项填写；必须且只能逐项使用
+   `host_design_sections` 中给出的原始 `section_ref`，一项且仅一项对应一个清单项；不得新增、缩写、
+   推断清单外章节。模板中的 `verdict` 必须替换为 `clear` 或 `gap`，并补充非空证据。每项只包含
    `section_ref`、`verdict`（clear/gap）和非空 `evidence`。不得返回 digest、计数、coverage、
    Action 身份或证明字段；这些机器事实由 Core/Host Runtime 自动生成。
 

@@ -125,6 +125,14 @@ def test_beacon_and_replaced_designs_cannot_reintroduce_old_runtime() -> None:
     assert "旧 Supervisor" in beacon
     assert "旧 Gate/Task 别名" in beacon
 
+    for decision_id in ("D19", "D21"):
+        decision = next(
+            line for line in beacon.splitlines() if line.startswith(f"| {decision_id} |")
+        )
+        assert "已由 D78 取代" in decision
+        assert "当前运行不回放旧 state_patch" in decision
+        assert "| ✅ |" not in decision
+
     assert "（历史）" in state_reconciliation.splitlines()[0]
     assert "旧 checkpoint 文件不参与读取、恢复、导入或事实拼接" in state_reconciliation
     assert "（历史）" in session_decoupling.splitlines()[0]

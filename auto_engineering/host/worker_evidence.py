@@ -1,13 +1,13 @@
 """Worker 业务产物与宿主原生证据的边界原语。
 
-本模块只负责 Worker evidence 的值对象、原生回包解析和 Action 代际绑定。
-它不推进 Tick、不创建 Action，也不负责最终 Result 组装；这些职责仍由
+本模块负责 Worker evidence 值对象和 Action 代际绑定；原生回包解析由
+``worker_native_result_parser`` 单独持有。它不推进 Tick、不创建 Action，
+也不负责最终 Result 组装；这些职责仍由
 ``HostExecutionAssembler`` 与 Core 持有。
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -32,25 +32,18 @@ from auto_engineering.host.worker_evidence_io import (
 from auto_engineering.host.worker_execution_binding import (
     resolve_worker_execution_binding as _resolve_worker_execution_binding,
 )
+from auto_engineering.host.worker_native_result_parser import (
+    canonical_worker_business_status as _canonical_worker_business_status,
+)
+from auto_engineering.host.worker_native_result_parser import (
+    parse_native_worker_result as _native_business_artifact,
+)
 
 
 def _native_handle_is_missing(value: str | None) -> bool:
     """识别宿主显式传入的缺失句柄哨兵，避免误当成真实句柄。"""
 
     return not value or value == "unreported" or value.startswith("unreported:")
-
-
-def _canonical_worker_business_status(value: object) -> str | None:
-    """在 Worker 与 Host 的唯一交接边界归一化业务状态。"""
-
-    if not isinstance(value, str):
-        return None
-    return {
-        "complete": "completed",
-        "success": "completed",
-        "ok": "completed",
-        "timeout": "timed_out",
-    }.get(value, value)
 
 
 def _business_payload_reports_test_failure(payload: Mapping[str, Any]) -> bool:
@@ -64,155 +57,10 @@ def _business_payload_reports_test_failure(payload: Mapping[str, Any]) -> bool:
     if not isinstance(test_results, Mapping):
         return False
     return any(
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and value > 0
+        isinstance(value, int) and not isinstance(value, bool) and value > 0
         for key in ("failed", "errors")
         for value in (test_results.get(key),)
     )
-
-
-def _json_object_candidates(text: str) -> list[Mapping[str, Any]]:
-    """提取文本中的完整 JSON 对象，保留嵌套结构并拒绝歧义。"""
-
-    decoder = json.JSONDecoder()
-    candidates: list[Mapping[str, Any]] = []
-    cursor = 0
-    while cursor < len(text):
-        start = text.find("{", cursor)
-        if start < 0:
-            break
-        try:
-            candidate, end = decoder.raw_decode(text, start)
-        except json.JSONDecodeError:
-            cursor = start + 1
-            continue
-        if isinstance(candidate, Mapping):
-            candidates.append(candidate)
-        # raw_decode 已经消费完整对象，跳过其内部嵌套对象；若正文中
-        # 还有第二个顶层对象，下一次循环会将其识别出来并让调用方拒绝。
-        cursor = end
-    return candidates
-
-
-def _native_business_artifact(
-    raw: object,
-    *,
-    worker_id: str,
-    status: str,
-) -> dict[str, Any]:
-    """从原生 Agent 返回中提取唯一业务对象，不采纳宿主事实字段。
-
-    Claude 的原生返回通常是 ``{"content": [{"type": "text", ...}]}``，
-    而 Worker 可能在文本中使用 JSON fenced block。这里仅接受一个对象；
-    结果若已经是四字段 Worker artifact 则原样校验，否则把纯业务对象放入
-    当前 Host 已知的 Worker envelope。句柄、模型和隔离事实永远不从文本读取。
-    """
-
-    required = {"worker_id", "status", "payload", "summary"}
-    envelope_identity = {"worker_id", "status", "payload"}
-    host_fields = {
-        "native_worker_handle", "actual_model", "isolation_evidence",
-        "attestation", "worker_attestations", "receipt", "outcomes",
-    }
-
-    # Codex 原生 Worker 的结构化返回在 Host 暂存时可能带一个单层
-    # ``result`` envelope。只接受精确的单键包装且只解一层；不能递归猜测
-    # 任意对象，否则会把 Worker 自己声明的协议字段误当成宿主事实。
-    if isinstance(raw, Mapping) and set(raw) == {"result"}:
-        wrapped = raw["result"]
-        if not isinstance(wrapped, Mapping):
-            raise HostEvidenceValidationError((
-                f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
-            ))
-        raw = wrapped
-
-    candidates: list[Mapping[str, Any]] = []
-    if isinstance(raw, Mapping) and set(raw) == required:
-        candidates = [raw]
-    elif isinstance(raw, Mapping) and isinstance(raw.get("content"), list):
-        content_blocks = raw["content"]
-        assert isinstance(content_blocks, list)
-        texts: list[str] = []
-        for block in content_blocks:
-            if not isinstance(block, Mapping) or block.get("type") != "text":
-                continue
-            text = block.get("text")
-            if isinstance(text, str):
-                texts.append(text)
-        for text in texts:
-            candidates.extend(_json_object_candidates(text))
-    elif isinstance(raw, list):
-        texts = []
-        for block in raw:
-            if not isinstance(block, Mapping) or block.get("type") != "text":
-                continue
-            text = block.get("text")
-            if isinstance(text, str):
-                texts.append(text)
-        for text in texts:
-            candidates.extend(_json_object_candidates(text))
-    elif isinstance(raw, Mapping):
-        # Codex 的结构化 Worker 返回也可能已经是裸业务对象。它仍然只
-        # 作为 payload 使用，宿主 envelope 继续由本次 record 调用绑定。
-        candidates = [raw]
-    if len(candidates) != 1:
-        raise HostEvidenceValidationError((
-            f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
-        ))
-
-    candidate = candidates[0]
-    if not candidate:
-        # 空对象没有任何可提交的业务事实。若把它当作裸 payload 接受，
-        # 跨会话恢复会错误复用旧 generation，并在后续边界反复卡住。
-        raise HostEvidenceValidationError((
-            f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
-        ))
-    if set(candidate) == {"result"}:
-        raise HostEvidenceValidationError((
-            f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
-        ))
-    if host_fields.intersection(candidate):
-        raise HostEvidenceValidationError((
-            f"WORKER_NATIVE_RESULT_HOST_FIELDS:{worker_id}",
-        ))
-    artifact_like = required.intersection(candidate)
-    if artifact_like:
-        candidate_keys = set(candidate)
-        if candidate_keys != required and candidate_keys != envelope_identity:
-            raise HostEvidenceValidationError((
-                f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
-            ))
-        if (
-            candidate.get("worker_id") != worker_id
-            or not isinstance(candidate.get("status"), str)
-            or _canonical_worker_business_status(candidate.get("status"))
-            != _canonical_worker_business_status(status)
-            or not isinstance(candidate.get("payload"), dict)
-            or (
-                candidate_keys == required
-                and not isinstance(candidate.get("summary"), str)
-            )
-        ):
-            raise HostEvidenceValidationError((
-                f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
-            ))
-        normalized = dict(candidate)
-        # summary is audit metadata, not Worker business output. Some native
-        # hosts return the strict identity/status/payload envelope without it;
-        # normalize that shape once here instead of making the Coordinator
-        # invent business facts or rejecting an otherwise valid result.
-        normalized.setdefault("summary", "native_worker_result")
-        return normalized
-
-    # Native Agent 的结构化业务 JSON 是 payload；envelope 字段由本次
-    # Host 调用的 Action/原生状态绑定，不能由文本自己声明。
-    return {
-        "worker_id": worker_id,
-        "status": status,
-        "payload": dict(candidate),
-        "summary": "native_worker_result",
-    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +116,10 @@ def can_replace_retryable_outcome(
         and previous.status in retryable_statuses
         and isinstance(previous.payload, Mapping)
         and previous.payload.get("error_code") in WORKER_PROTOCOL_ERROR_CODES
+        and not (
+            isinstance(previous.payload.get("detail"), str)
+            and "WORKER_NATIVE_RESULT_CONFLICT:" in previous.payload["detail"]
+        )
         and current.status == "completed"
     )
     return (
@@ -307,16 +159,16 @@ def _outcomes_are_ready(
     if len(outcome_items) != len(expected_workers) or not expected_workers:
         return False
     host_execution = action.get("host_execution")
-    raw_workers = (
-        host_execution.get("workers")
-        if isinstance(host_execution, Mapping)
-        else None
+    raw_workers = host_execution.get("workers") if isinstance(host_execution, Mapping) else None
+    templates = (
+        {
+            item.get("worker_id"): item
+            for item in raw_workers
+            if isinstance(item, Mapping) and isinstance(item.get("worker_id"), str)
+        }
+        if isinstance(raw_workers, list)
+        else {}
     )
-    templates = {
-        item.get("worker_id"): item
-        for item in raw_workers
-        if isinstance(item, Mapping) and isinstance(item.get("worker_id"), str)
-    } if isinstance(raw_workers, list) else {}
     parsed: dict[str, NativeWorkerOutcome] = {}
     for item in outcome_items:
         if not isinstance(item, Mapping):
@@ -346,10 +198,7 @@ def _outcomes_are_ready(
             )
         except HostEvidenceValidationError:
             return False
-        if (
-            outcome.execution_generation != expected_generation
-            or outcome.fencing_token != expected_fence
-        ):
+        if outcome.execution_generation != expected_generation or outcome.fencing_token != expected_fence:
             return False
         parsed[outcome.worker_id] = outcome
     return set(parsed) == expected_workers

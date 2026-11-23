@@ -49,6 +49,8 @@ def compact_host_action(action: Mapping[str, Any], root: Path) -> dict[str, Any]
         "reason_code",
         "retry_attempt",
         "retry_limit",
+        "setup_failure_streak",
+        "last_setup_failure_code",
         "reason",
         "result_rejection",
         "repair_operation",
@@ -70,6 +72,22 @@ def compact_host_action(action: Mapping[str, Any], root: Path) -> dict[str, Any]
         for key in compact_keys
         if key in action
     }
+    spawn = action.get("spawn")
+    if isinstance(spawn, Mapping):
+        projected_spawn = dict(spawn)
+        invocations = spawn.get("invocations")
+        if isinstance(invocations, list):
+            projected_spawn["invocations"] = [
+                {
+                    key: value
+                    for key, value in invocation.items()
+                    if key != "prompt_ref"
+                }
+                if isinstance(invocation, Mapping)
+                else invocation
+                for invocation in invocations
+            ]
+        compact["spawn"] = projected_spawn
     # 反馈是恢复当前 Action 所需的控制面事实，但不能把宿主历史或大段
     # 工具输出重新塞回 compact stdout。Core 侧的 setup/repair 反馈已经是
     # 有界摘要，这里再做一道展示层上限保护。
@@ -89,6 +107,22 @@ def compact_host_action(action: Mapping[str, Any], root: Path) -> dict[str, Any]
                 }
                 for item in sections
                 if isinstance(item, Mapping)
+            ]
+        template = (
+            context.get("section_findings_template")
+            if isinstance(context, Mapping)
+            else None
+        )
+        if isinstance(template, list):
+            compact["gap_scan_section_findings_template"] = [
+                {
+                    "section_ref": item["section_ref"],
+                    "verdict": "",
+                    "evidence": [],
+                }
+                for item in template
+                if isinstance(item, Mapping)
+                and isinstance(item.get("section_ref"), str)
             ]
     extensions = action.get("extensions")
     if isinstance(extensions, Mapping):
@@ -153,13 +187,18 @@ def compact_host_action(action: Mapping[str, Any], root: Path) -> dict[str, Any]
                 projected_workers.append({
                     key: worker[key]
                     for key in required_worker_contract
-                    if key in worker
+                    if key in worker and key != "prompt_ref"
                 })
             projected_host["workers"] = projected_workers
         compact["host_execution"] = projected_host
     compact["view"] = "compact"
+    rejection = action.get("result_rejection")
+    is_result_repair = (
+        isinstance(rejection, Mapping)
+        and rejection.get("repair_required") is True
+    )
     coordinator_reference = action.get("coordinator_prompt_ref")
-    if isinstance(coordinator_reference, Mapping):
+    if isinstance(coordinator_reference, Mapping) and not is_result_repair:
         reference = dict(coordinator_reference)
         raw_path = reference.get("path")
         raw_hash = reference.get("sha256")
@@ -188,7 +227,7 @@ def compact_host_action(action: Mapping[str, Any], root: Path) -> dict[str, Any]
         compact["coordinator_prompt_ref"] = reference
     instruction = action.get("instruction")
     if (
-        "coordinator_prompt_ref" not in compact
+        ("coordinator_prompt_ref" not in compact or is_result_repair)
         and not isinstance(action.get("spawn"), Mapping)
         and isinstance(instruction, str)
         and instruction

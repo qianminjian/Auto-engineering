@@ -21,7 +21,7 @@ class AuditRevisionService:
             try:
                 return f"{stage}:{batch_state.current_plate().name}"
             except (AssertionError, IndexError):
-                pass
+                return f"{stage}:invalid-batch-state:{batch_state.current_plate_idx}"
         return stage
 
     def fingerprint(

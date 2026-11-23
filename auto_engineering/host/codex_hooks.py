@@ -1,95 +1,54 @@
-"""Codex Hook stdin 事件到平台无关 HostEvent 的适配。"""
+"""Codex Hook 原始 Worker 回包固化与有界观察。"""
 
 from __future__ import annotations
 
-import json
-import os
 import sys
-import tempfile
 from collections.abc import Mapping
-from contextlib import suppress
 from pathlib import Path
 from typing import TextIO
 
-from auto_engineering.host import HostEvent, HostPlatform
+from auto_engineering.host import HostEvent
+from auto_engineering.host.codex_event_adapter import (
+    normalize_codex_event as _normalize_codex_event,
+)
+from auto_engineering.host.codex_native_result import (
+    completed_body as _completed_body,
+)
+from auto_engineering.host.codex_native_result import json_mapping as _json_mapping
+from auto_engineering.host.codex_native_result import (
+    native_ids as _native_ids,
+)
+from auto_engineering.host.codex_native_result import (
+    native_wait_status as _native_wait_status,
+)
+from auto_engineering.host.codex_native_result import (
+    raw_tool_response as _raw_tool_response,
+)
+from auto_engineering.host.codex_wait_observation import (
+    record_codex_spawn_observation as _record_codex_spawn_observation,
+)
 from auto_engineering.host.codex_wait_observation import (
     record_codex_wait_observation as _record_codex_wait_observation,
 )
+from auto_engineering.host.codex_wait_observation import (
+    reserve_codex_wait_intents as _reserve_codex_wait_intents,
+)
 
-_EVENT_NAMES = {
-    "SessionStart": "session_start",
-    "PreToolUse": "pre_tool",
-    "PostToolUse": "post_tool",
-    "Stop": "stop",
-}
 _CODEX_SPAWN_TOOLS = {
     "collaboration.spawn_agent",
     "multi_agent_v1__spawn_agent",
+    "spawn_agent",
 }
 _CODEX_WAIT_TOOLS = {
     "collaboration.wait_agent",
     "multi_agent_v1__wait_agent",
+    "wait_agent",
+    "wait",
 }
-_RAW_RESPONSE_FIELDS = (
-    "tool_response_raw",
-    "tool_output_raw",
-    "tool_result_raw",
-    "tool_response",
-    "tool_output",
-    "tool_result",
-)
-
-
 def normalize_codex_event(raw: Mapping[str, object]) -> HostEvent:
-    """把 Codex Hook wire event 归一化，不把 wire 字段泄漏到 Core。"""
-    event_name = raw.get("hook_event_name")
-    if not isinstance(event_name, str) or event_name not in _EVENT_NAMES:
-        raise ValueError("缺少或不支持 hook_event_name")
+    """兼容导出；wire schema 的唯一实现位于 codex_event_adapter。"""
 
-    cwd = raw.get("cwd")
-    if not isinstance(cwd, str) or not cwd:
-        raise ValueError("缺少 cwd")
-
-    tool = raw.get("tool_name")
-    normalized_tool = tool if isinstance(tool, str) and tool else None
-
-    file_path: str | None = None
-    tool_input = raw.get("tool_input")
-    if isinstance(tool_input, Mapping):
-        for key in ("file_path", "filepath", "path"):
-            value = tool_input.get(key)
-            if isinstance(value, str) and value:
-                file_path = value
-                break
-
-    return HostEvent(
-        event=_EVENT_NAMES[event_name],
-        platform=HostPlatform.CODEX,
-        tool=normalized_tool,
-        file_path=file_path,
-        project_root=Path(cwd).resolve(),
-        raw=dict(raw),
-    )
-
-
-def _raw_tool_response(payload: Mapping[str, object]) -> bytes | None:
-    """只接收宿主提供的原始文本，禁止把解析后的对象重新序列化。"""
-
-    for field in _RAW_RESPONSE_FIELDS:
-        value = payload.get(field)
-        if isinstance(value, str):
-            return value.encode("utf-8")
-        if isinstance(value, bytes):
-            return value
-    return None
-
-
-def _json_mapping(raw: bytes) -> Mapping[str, object] | None:
-    try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, TypeError, ValueError):
-        return None
-    return value if isinstance(value, Mapping) else None
+    return _normalize_codex_event(raw)
 
 
 def _resolve_path(project_root: Path, relative_or_absolute: object) -> Path | None:
@@ -105,21 +64,43 @@ def _resolve_path(project_root: Path, relative_or_absolute: object) -> Path | No
     return resolved
 
 
-def _write_native_bytes(project_root: Path, native_path: object, raw: bytes) -> bool:
-    target = _resolve_path(project_root, native_path)
-    if target is None:
+def _write_native_bytes(
+    project_root: Path,
+    worker: Mapping[str, object] | None,
+    raw: bytes,
+) -> bool:
+    if worker is None:
         return False
-    target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent,
-    )
     try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(raw)
-        os.replace(temporary, target)
-    except OSError:
-        with suppress(OSError):
-            os.unlink(temporary)
+        from auto_engineering.host.native_result_capture import (
+            capture_bound_native_result,
+        )
+        from auto_engineering.host.runtime_driver import HostRunLeaseStore
+
+        lease = HostRunLeaseStore(project_root).load()
+        generation = worker.get("execution_generation")
+        fencing_token = worker.get("fencing_token")
+        worker_id = worker.get("worker_id")
+        native_path = worker.get("native_result_path")
+        if (
+            lease is None
+            or not isinstance(generation, int)
+            or isinstance(generation, bool)
+            or not isinstance(fencing_token, str)
+            or not isinstance(worker_id, str)
+            or not isinstance(native_path, str)
+        ):
+            return False
+        capture_bound_native_result(
+            project_root,
+            action_message_id=lease.action_message_id,
+            worker_id=worker_id,
+            execution_generation=generation,
+            fencing_token=fencing_token,
+            native_result_ref=native_path,
+            raw_envelope=raw,
+        )
+    except (OSError, TypeError, ValueError):
         return False
     return True
 
@@ -142,9 +123,10 @@ def _worker_for_prompt(
 
 
 def _target_ids(tool_input: Mapping[str, object]) -> list[str]:
-    targets = tool_input.get("targets")
-    if isinstance(targets, list):
-        return [item for item in targets if isinstance(item, str) and item]
+    for field in ("targets", "receiver_thread_ids", "agent_ids", "thread_ids"):
+        targets = tool_input.get(field)
+        if isinstance(targets, list):
+            return [item for item in targets if isinstance(item, str) and item]
     for field in ("target", "agent_id", "thread_id"):
         value = tool_input.get(field)
         if isinstance(value, str) and value:
@@ -152,122 +134,56 @@ def _target_ids(tool_input: Mapping[str, object]) -> list[str]:
     return []
 
 
-def _native_ids(raw: bytes) -> set[str]:
-    value = _json_mapping(raw)
-    if value is None:
-        return set()
-    ids: set[str] = set()
-    for field in ("receiver_thread_ids", "agent_ids", "thread_ids"):
-        candidates = value.get(field)
-        if isinstance(candidates, list):
-            ids.update(item for item in candidates if isinstance(item, str))
-    states = value.get("agents_states")
-    if isinstance(states, Mapping):
-        ids.update(item for item in states if isinstance(item, str))
-    status = value.get("status")
-    if isinstance(status, Mapping):
-        ids.update(item for item in status if isinstance(item, str))
-    return ids
-
-
 def _worker_for_target(
-    workers: list[Mapping[str, object]], project_root: Path, target_id: str,
+    workers: list[Mapping[str, object]],
+    project_root: Path,
+    target_id: str,
+    *,
+    action_message_id: str | None = None,
 ) -> Mapping[str, object] | None:
+    from auto_engineering.host.runtime_driver import HostRunLeaseStore
+    from auto_engineering.host.subagent_stop_observation import (
+        worker_observation_matches_handle,
+    )
+
+    if action_message_id is None:
+        try:
+            lease = HostRunLeaseStore(project_root).load()
+        except (OSError, TypeError, ValueError):
+            lease = None
+        action_message_id = lease.action_message_id if lease is not None else None
+    matches: list[Mapping[str, object]] = []
     for worker in workers:
         native_path = _resolve_path(project_root, worker.get("native_result_path"))
+        matched = worker.get("native_worker_handle") == target_id
         if native_path is None or not native_path.is_file():
-            continue
-        try:
-            raw = native_path.read_bytes()
-        except OSError:
-            continue
-        if target_id in _native_ids(raw):
-            return worker
-        handle = worker.get("native_worker_handle")
-        if handle == target_id:
-            return worker
-    return None
+            raw = b""
+        else:
+            try:
+                raw = native_path.read_bytes()
+            except OSError:
+                raw = b""
+        matched = matched or target_id in _native_ids(raw)
+        if (
+            not matched
+            and action_message_id is not None
+            and worker_observation_matches_handle(
+                project_root,
+                action_message_id=action_message_id,
+                worker=worker,
+                native_worker_handle=target_id,
+            )
+        ):
+            matched = True
+        if matched:
+            matches.append(worker)
+    return matches[0] if len(matches) == 1 else None
 
 
-def _completed_body(raw: bytes, target_id: str) -> str | None:
-    """提取当前 target 的完成正文，不返回 wait 外层包装。"""
+def _capture_codex_subagent_stop(payload: Mapping[str, object]) -> str:
+    from auto_engineering.host.codex_subagent_stop import capture_codex_subagent_stop
 
-    value = _json_mapping(raw)
-    if value is None:
-        return None
-    for field in ("agents_states", "status"):
-        states = value.get(field)
-        if not isinstance(states, Mapping):
-            continue
-        state = states.get(target_id)
-        if isinstance(state, Mapping):
-            completed = state.get("completed")
-            if isinstance(completed, str) and completed:
-                return completed
-            # Codex 的真实 collaboration.wait_agent 回包把 Worker 完成正文
-            # 放在 agents_states[target].message 中；message 本身是宿主返回的
-            # 原始 JSON 字符串。只接受可验证的 completed Worker envelope，
-            # 返回原字符串，禁止重新序列化或从字段重建证据。
-            message = state.get("message")
-            if (
-                isinstance(message, str)
-                and message.strip()
-                and message.strip().lower() != "completed"
-            ):
-                message_mapping = _json_mapping(message.encode("utf-8"))
-                if (
-                    message_mapping is not None
-                    and message_mapping.get("status") in {
-                        "completed", "failed", "cancelled", "timed_out",
-                    }
-                ):
-                    return message
-        if isinstance(state, str) and state:
-            return state
-    return None
-
-
-def _wait_status(completed: str | None) -> str:
-    if completed is None:
-        return "running"
-    mapping = _json_mapping(completed.encode("utf-8"))
-    status = mapping.get("status") if mapping is not None else None
-    return status if status in {
-        "completed", "failed", "cancelled", "timed_out",
-    } else "running"
-
-
-def _native_wait_status(raw: bytes, target_id: str, completed: str | None) -> str:
-    """读取 wait target 的终态，即使宿主不返回完成正文。
-
-    Codex 的真实 wait 回包可能是 ``{status: {target: {status:
-    "completed", message: null}}}``。正文缺失不等于 Worker 仍在运行；
-    但只有 status observation，不足以生成业务 payload，后续必须消费
-    Worker 私有 outcome 的 status-only record 合同。
-    """
-
-    if completed is not None:
-        return _wait_status(completed)
-    value = _json_mapping(raw)
-    if value is None:
-        return "running"
-    for field in ("agents_states", "status"):
-        states = value.get(field)
-        if not isinstance(states, Mapping):
-            continue
-        state = states.get(target_id)
-        if isinstance(state, Mapping):
-            status = state.get("status")
-            if status in {"completed", "failed", "cancelled", "timed_out"}:
-                return status
-            completed_value = state.get("completed")
-            if isinstance(completed_value, str):
-                return _wait_status(completed_value)
-        elif isinstance(state, str) and state in {
-            "completed", "failed", "cancelled", "timed_out",
-        }:
-            return state
-    return "running"
+    return capture_codex_subagent_stop(payload)
 
 
 def _capture_codex_post_tool(payload: Mapping[str, object]) -> str | None:
@@ -283,6 +199,8 @@ def _capture_codex_post_tool(payload: Mapping[str, object]) -> str | None:
     raw = _raw_tool_response(payload)
     if raw is None:
         return "Auto-Engineering 原生 Worker 证据未能固化：宿主未提供原始返回"
+    if _json_mapping(raw) is None:
+        return "Auto-Engineering 原生 Worker 回包无效，未写入结果或观察；保留当前 Action"
     from auto_engineering.host import HostPlatform
     from auto_engineering.host.native_launch_guard import (
         NativeLaunchGuardError,
@@ -301,53 +219,84 @@ def _capture_codex_post_tool(payload: Mapping[str, object]) -> str | None:
 
     if tool_name in _CODEX_SPAWN_TOOLS:
         worker = _worker_for_prompt(workers, tool_input)
-        if worker is None or not _write_native_bytes(
-            project_root, worker.get("native_result_path"), raw,
+        native_ids = _native_ids(raw)
+        if (
+            len(native_ids) != 1
+            or not _record_codex_spawn_observation(
+                project_root, worker,
+                native_worker_handle=next(iter(native_ids), ""),
+            )
         ):
             return "Auto-Engineering 原生 Worker 证据未能固化：spawn 无法绑定 Worker"
         return "Auto-Engineering 原生 Worker 启动事实已固化"
 
     targets = _target_ids(tool_input)
-    if len(targets) != 1:
-        return "Auto-Engineering 原生 Worker 证据未能固化：wait target 不唯一"
-    target_id = targets[0]
-    worker = _worker_for_target(workers, project_root, target_id)
-    completed = _completed_body(raw, target_id)
-    observed_native_status = _native_wait_status(raw, target_id, completed)
-    observed, observed_status = _record_codex_wait_observation(
-        project_root,
-        worker,
-        target_id=target_id,
-        native_status=observed_native_status,
-    )
-    if completed is None:
-        if observed_status in {"completed", "failed", "cancelled"}:
-            return (
-                "Auto-Engineering Hook 已记录 Worker 的原生终态 "
-                f"{observed_status}；若正文为空，必须使用当前私有 outcome "
-                "并按固定模板调用 --native-status-only，禁止把 wait 外层包装当业务结果"
+    if not targets or len(set(targets)) != len(targets):
+        return "Auto-Engineering 原生 Worker 证据未能固化：wait target 缺失或重复；禁止继续 wait"
+    messages: list[str] = []
+    for target_id in targets:
+        worker = _worker_for_target(workers, project_root, target_id)
+        completed = _completed_body(raw, target_id)
+        observed_native_status = _native_wait_status(raw, target_id, completed)
+        native_saved = completed is None
+        if completed is not None and worker is not None:
+            native_saved = _write_native_bytes(
+                project_root, worker, completed.encode("utf-8"),
             )
-        if observed_status == "timed_out":
-            return (
-                "Auto-Engineering 三次长等待已耗尽：必须先查询并确认 Worker owner，"
-                "正常取消或进入 WAIT_RESOURCE；禁止直接 finalize、重启 Worker 或让出 CONTINUE"
+        observed, observed_status = (False, "")
+        if native_saved:
+            observed, observed_status = _record_codex_wait_observation(
+                project_root, worker, target_id=target_id,
+                native_status=observed_native_status,
             )
-        if observed_status == "unknown":
-            return (
-                "Auto-Engineering 等待预算已耗尽但 Worker 仍未返回终态；"
-                "所有权不确定，必须先查询并确认 Worker owner，禁止写入 timed_out、"
-                "重启 Worker 或让出 CONTINUE"
+        if completed is not None:
+            if not native_saved:
+                messages.append(f"{target_id} 完成回包无法固化；禁止再次 wait，保留当前 Action")
+            elif not observed:
+                messages.append(
+                    f"{target_id} 原生完成正文已保留，但 wait 观察未能固化；"
+                    "禁止再次 wait 或重新启动，保留当前 Action 并先恢复 Worker 所有权"
+                )
+            else:
+                messages.append(f"{target_id} 原生完成证据已固化")
+        elif not observed:
+            messages.append(
+                f"{target_id} 的 wait 观察未能固化；禁止再次 wait 或重新启动，"
+                "保留当前 Action 并先恢复 Worker 所有权"
             )
-        suffix = "" if observed else "；观察事实未能固化"
-        return (
-            "Auto-Engineering Hook 已记录 Worker 仍在运行；必须继续当前 Action 的 wait"
-            + suffix
+        elif observed_status == "unknown":
+            messages.append(f"{target_id} 等待预算耗尽且所有权不确定；禁止再次 wait 或重启")
+        elif observed_status in {"completed", "failed", "cancelled", "timed_out"}:
+            messages.append(
+                f"{target_id} 原生终态为 {observed_status}；正文缺失时只能使用私有 outcome "
+                "和 --native-status-only，禁止把 wait 外层包装当业务结果"
+            )
+        else:
+            messages.append(f"{target_id} 仍在运行；仅可继续当前 Action 的有界 wait")
+    return "Auto-Engineering Worker wait 观察：" + "；".join(messages)
+
+
+def _reserve_codex_pre_wait(payload: Mapping[str, object], project_root: Path) -> tuple[bool, str]:
+    tool_name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if tool_name not in _CODEX_WAIT_TOOLS or not isinstance(tool_input, Mapping):
+        return True, ""
+    targets = _target_ids(tool_input)
+    if not targets or len(set(targets)) != len(targets):
+        return False, "wait target 缺失或重复"
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import active_native_workers
+    from auto_engineering.host.runtime_driver import HostRunLeaseStore
+    try:
+        lease = HostRunLeaseStore(project_root).load()
+        workers = active_native_workers(project_root=project_root, platform=HostPlatform.CODEX)
+        if lease is None or not workers:
+            return False, "当前 Action/Worker 不可用"
+        return _reserve_codex_wait_intents(
+            project_root, workers, targets=targets, action_id=lease.action_message_id,
         )
-    if worker is None or not _write_native_bytes(
-        project_root, worker.get("native_result_path"), completed.encode("utf-8"),
-    ):
-        return "Auto-Engineering 原生 Worker 证据未能固化：wait 无法绑定 Worker"
-    return "Auto-Engineering 原生 Worker 完成证据已固化"
+    except (OSError, TypeError, ValueError):
+        return False, "wait 预算未能固化"
 
 
 def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:

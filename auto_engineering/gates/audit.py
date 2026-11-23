@@ -2,7 +2,7 @@
 
 直接复用 /audit 技能的 Phase 1 扫描模式, 5 维度审计:
   1. 代码质量 — 静默吞异常 / 空 catch / 硬编码密钥
-  2. 工程化规范 — TODO/FIXME/HACK 遗留 / 注释掉的代码
+  2. 工程化规范 — 未完成事项标记 / 注释掉的代码
   3. 架构合理性 — 大文件 (>400 行) / 目录文件数过多
   4. 代码逻辑虚化度 — 注释声称借鉴但实现不同 / dead code 标记
   5. 团队协作友好度 — 公开 API 命名一致性 / 错误消息可操作性
@@ -25,8 +25,10 @@ from pathlib import Path
 
 from auto_engineering.gates._scan_utils import (
     DEFAULT_SKIP_DIRS,
+    find_python_comment_markers,
     find_silent_except_lines,
     iter_scan_files,
+    read_file_with_status,
 )
 from auto_engineering.gates.base import Gate, GateVerdict
 
@@ -112,19 +114,29 @@ _HARDCODED_SECRET = re.compile(
     r"[a-z0-9_]+['\"])[A-Za-z0-9_\-]{16,}['\"]",
 )
 
-# P1: TODO/FIXME/HACK/XXX
+# P1: 未完成事项标记
 _TODO_FIXME = re.compile(r"(?:TODO|FIXME|HACK|XXX)\b")
 
 # P1: 注释掉的代码 (Python — # def / # class)
-_COMMENTED_CODE_PY = re.compile(r"^\s*#\s*(?:def |class |import |from |return |if |for |while )", re.MULTILINE)
+_COMMENTED_CODE_PY = re.compile(
+    r"^\s*#\s*(?:"
+    r"def\s+[A-Za-z_]\w*\s*\(|"
+    r"class\s+[A-Za-z_]\w*(?:\s*[:(]|\s*$)|"
+    r"import\s+[A-Za-z_]\w*(?:[.,\s]|$)|"
+    r"from\s+[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s+import\s+|"
+    r"return\b|if\b.+:\s*$|for\b.+:\s*$|while\b.+:\s*$"
+    r")",
+    re.MULTILINE,
+)
 
 # P1: 注释掉的代码 (TS/JS — // function / // const / // let)
 _COMMENTED_CODE_JS = re.compile(r"^\s*//\s*(?:function |const |let |var |import |export |class )", re.MULTILINE)
 
+
 # P2: 过长的行 (>120 字符)
 _LONG_LINE = re.compile(r"^.{121,}$", re.MULTILINE)
 
-# P2: 裸 print / console.log (调试残留)
+# P2: 裸 print / console.log 是启发式信号，不能仅凭调用形式断定为调试代码。
 _DEBUG_PRINT_PY = re.compile(r"^\s*print\(", re.MULTILINE)
 _DEBUG_PRINT_JS = re.compile(r"^\s*console\.(?:log|debug|warn)\(", re.MULTILINE)
 
@@ -200,6 +212,7 @@ class AuditGate(Gate):
 
         findings: list[AuditFinding] = []
         files_scanned = 0
+        unscanned_files: list[dict[str, str]] = []
 
         scanned_files = iter_scan_files(
             project_root,
@@ -211,34 +224,30 @@ class AuditGate(Gate):
             if target_files is not None and rel not in target_files:
                 continue
 
-            # 跳过大文件
-            try:
-                size_mb = path.stat().st_size / (1024 * 1024)
-                if size_mb > _MAX_FILE_MB:
-                    continue
-            except OSError:
-                _logger.warning("audit scan: stat 失败 %s", path)
+            content, scan_error = read_file_with_status(path, _MAX_FILE_MB)
+            if scan_error is not None:
+                unscanned_files.append({"file": rel, "reason": scan_error})
                 continue
-
-            findings.extend(self._scan_file(path, rel))
+            findings.extend(self._scan_file(path, rel, content))
             files_scanned += 1
 
         # 大文件检查 (架构维度) — 增量模式下跳过 (需全量 rglob)
         if self.include_large_files and target_files is None:
             findings.extend(self._scan_large_files(project_root))
 
-        return self._build_verdict(findings, files_scanned, accepted)
+        return self._build_verdict(
+            findings,
+            files_scanned,
+            accepted,
+            unscanned_files=unscanned_files,
+        )
 
     # ── 文件级扫描 ──
 
-    def _scan_file(self, path: Path, rel: str) -> list[AuditFinding]:
-        """扫描单个文件, 返回 AuditFinding 列表."""
-        from auto_engineering.gates._scan_utils import read_file_safe
-
-        content = read_file_safe(path, max_size_mb=_MAX_FILE_MB)
+    def _scan_file(self, path: Path, rel: str, content: str | None) -> list[AuditFinding]:
+        """扫描单个已读取文件."""
         if content is None:
             return []
-
         findings: list[AuditFinding] = []
         is_py = path.suffix in _PY_EXTS
         is_js = path.suffix in _JS_EXTS
@@ -250,7 +259,7 @@ class AuditGate(Gate):
                 severity="P0", dimension="代码质量",
                 file=rel, line=line_no,
                 description="硬编码密钥/token",
-                evidence=m.group()[:60] + ("..." if len(m.group()) > 60 else ""),
+                evidence="敏感值已隐藏",
             ))
 
         if is_py:
@@ -272,15 +281,16 @@ class AuditGate(Gate):
                 evidence=content.splitlines()[line_no - 1].strip()[:80],
             ))
 
-        # P1: TODO/FIXME/HACK/XXX
-        for m in _TODO_FIXME.finditer(content):
-            line = content[: m.start()].count("\n")
-            line_no = line + 1
-            line_text = content.splitlines()[line] if line < len(content.splitlines()) else ""
+        # P1: 仅扫描注释 token，避免把字符串和规则说明误判为待办。
+        lines = content.splitlines()
+        for line_no, marker in find_python_comment_markers(
+            content, _TODO_FIXME
+        ):
+            line_text = lines[line_no - 1] if line_no <= len(lines) else ""
             findings.append(AuditFinding(
                 severity="P1", dimension="工程化规范",
                 file=rel, line=line_no,
-                description=f"遗留标记: {m.group()}",
+                description=f"遗留标记: {marker}",
                 evidence=line_text.strip()[:80],
             ))
 
@@ -294,7 +304,7 @@ class AuditGate(Gate):
                 evidence=m.group().strip()[:80],
             ))
 
-        # P2: 调试残留
+        # P2: 启发式提示；裸 print 也可能是正常 CLI 输出。
         for m in _DEBUG_PRINT_PY.finditer(content):
             line = content[: m.start()].count("\n")
             line_no = line + 1
@@ -305,7 +315,7 @@ class AuditGate(Gate):
             findings.append(AuditFinding(
                 severity="P2", dimension="工程化规范",
                 file=rel, line=line_no,
-                description="调试残留: print()",
+                description="疑似调试输出: print()",
                 evidence=line_text.strip()[:80],
             ))
 
@@ -324,7 +334,7 @@ class AuditGate(Gate):
     def _scan_js(self, content: str, rel: str) -> list[AuditFinding]:
         findings: list[AuditFinding] = []
 
-        # P1: TODO/FIXME/HACK/XXX
+        # P1: 未完成事项标记
         for m in _TODO_FIXME.finditer(content):
             line = content[: m.start()].count("\n")
             line_no = line + 1
@@ -346,7 +356,7 @@ class AuditGate(Gate):
                 evidence=m.group().strip()[:80],
             ))
 
-        # P2: 调试残留
+        # P2: 启发式提示；裸 console 调用也可能承担正常交互输出。
         for m in _DEBUG_PRINT_JS.finditer(content):
             line = content[: m.start()].count("\n")
             line_no = line + 1
@@ -357,7 +367,7 @@ class AuditGate(Gate):
             findings.append(AuditFinding(
                 severity="P2", dimension="工程化规范",
                 file=rel, line=line_no,
-                description="调试残留: console.log/debug/warn",
+                description="疑似调试输出: console.log/debug/warn",
                 evidence=line_text.strip()[:80],
             ))
 
@@ -423,6 +433,8 @@ class AuditGate(Gate):
     def _build_verdict(
         self, findings: list[AuditFinding], files_scanned: int,
         accepted: set[str] | None = None,
+        *,
+        unscanned_files: list[dict[str, str]] | None = None,
     ) -> GateVerdict:
         # B15.3 #9: 分离 known-and-accepted — 仅 active findings 参与阈值判定,
         # accepted 命中不计数但记入 details (不静默丢弃).
@@ -438,6 +450,7 @@ class AuditGate(Gate):
             len(p0) > self.max_p0
             or len(p1) > self.max_p1
             or (self.max_p2 >= 0 and len(p2) > self.max_p2)
+            or bool(unscanned_files)
         )
 
         suppressed_note = f", 已接受抑制={suppressed}" if suppressed else ""
@@ -446,9 +459,11 @@ class AuditGate(Gate):
             f"P0={len(p0)} (max={self.max_p0}), "
             f"P1={len(p1)} (max={self.max_p1}), "
             f"P2={len(p2)} (max={'warn-only' if self.max_p2 < 0 else self.max_p2})"
-            + suppressed_note
-            + (" ⚠ 零文件扫描 — 无可审计文件(全被排除/过大/空目录)" if files_scanned == 0 else ""),
+            + suppressed_note,
         ]
+
+        if unscanned_files:
+            msg_lines.append(f"\n审计不完整: {len(unscanned_files)} 个文件未扫描，详情见结构化结果")
 
         if p0:
             msg_lines.append(f"\n  P0 ({len(p0)}):")
@@ -469,7 +484,7 @@ class AuditGate(Gate):
             if len(p2) > 5:
                 msg_lines.append(f"    ... (还有 {len(p2) - 5} 个, 完整列表见 details.findings)")
 
-        if not active:
+        if not active and not unscanned_files:
             msg_lines.append("\n  无审计发现")
 
         message = "\n".join(msg_lines)
@@ -482,19 +497,14 @@ class AuditGate(Gate):
                     "file": f.file,
                     "line": f.line,
                     "description": f.description,
-                    "evidence": f.evidence,
+                    "evidence": _HARDCODED_SECRET.sub("敏感值已隐藏", f.evidence),
                 }
                 for f in active
             ],
             "files_scanned": files_scanned,
+            "unscanned_files": unscanned_files or [],
             "accepted_suppressed": suppressed,
         }
-        if failed:
-            return GateVerdict(
-                gate_name=self.name, passed=False, message=message,
-                details=details,
-            )
         return GateVerdict(
-            gate_name=self.name, passed=True, message=message,
-            details=details,
+            gate_name=self.name, passed=not failed, message=message, details=details,
         )

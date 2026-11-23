@@ -34,6 +34,13 @@ class PIIBlockedError(AEError):
         )
 
 
+class PIIRedactionKeyCollision(ValueError):
+    """不同字段名脱敏成同一键时，拒绝丢失其中任一值。"""
+
+    def __init__(self) -> None:
+        super().__init__("PII_REDACTION_KEY_COLLISION")
+
+
 class PIIRedactor:
     """PII detection and redaction engine.
 
@@ -127,6 +134,8 @@ class PIIRedactor:
         if isinstance(data, dict):
             for key, value in data.items():
                 current_path = f"{path}.{key}" if path else key
+                if isinstance(key, str):
+                    findings.extend(self._scan_string(key, f"{current_path}.<key>"))
                 if isinstance(value, str):
                     findings.extend(self._scan_string(value, current_path))
                 elif isinstance(value, (dict, list)):
@@ -149,12 +158,15 @@ class PIIRedactor:
         if isinstance(data, dict):
             result: dict = {}
             for key, value in data.items():
+                redacted_key = self.scan_text(key) if isinstance(key, str) else key
+                if redacted_key in result:
+                    raise PIIRedactionKeyCollision()
                 if isinstance(value, str):
-                    result[key] = self.scan_text(value)
+                    result[redacted_key] = self.scan_text(value)
                 elif isinstance(value, (dict, list)):
-                    result[key] = self.redact_dict(value)
+                    result[redacted_key] = self.redact_dict(value)
                 else:
-                    result[key] = value
+                    result[redacted_key] = value
             return result
         elif isinstance(data, list):
             result_list: list = []

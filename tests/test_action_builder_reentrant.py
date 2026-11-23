@@ -105,6 +105,42 @@ def test_gap_scan_summary_has_one_canonical_projection_helper() -> None:
     assert "return _gap_scan_summary_impl(self)" in inspect.getsource(action_builder.ActionBuilder)
 
 
+def test_project_setup_capability_hints_have_one_canonical_policy_module() -> None:
+    import auto_engineering.loop.action_builder as action_builder
+    from auto_engineering.loop import project_setup_capability_hints
+
+    assert (
+        action_builder._project_setup_capability_hints_impl
+        is project_setup_capability_hints.build_project_setup_capability_hints
+    )
+    assert (
+        "_project_setup_capability_hints_impl(missing_capabilities)"
+        in inspect.getsource(action_builder.ActionBuilder._build_action_project_setup)
+    )
+    hints = project_setup_capability_hints.build_project_setup_capability_hints(
+        ["python_packaging", "setup_gate:test"]
+    )
+    assert any("uv build" in hint for hint in hints)
+    assert any("uv sync --dev --project ." in hint for hint in hints)
+    assert any("sdist include 必须逐字使用已声明的源码根" in hint for hint in hints)
+
+
+def test_project_setup_capability_hints_include_optional_tool_guidance() -> None:
+    from auto_engineering.loop.project_setup_capability_hints import (
+        build_project_setup_capability_hints,
+    )
+
+    hints = build_project_setup_capability_hints([
+        "eslint_flat_config",
+        "eslint_effective_config",
+        "jsdom_dependency",
+    ])
+
+    assert "为 ESLint 9 创建 flat config。" in hints
+    assert any("至少一条实际启用的规则" in hint for hint in hints)
+    assert "补齐测试环境的直接 jsdom 开发依赖。" in hints
+
+
 def _state(thread_id: str, refine_source: str) -> EngineState:
     return EngineState(
         thread_id=thread_id,
@@ -415,7 +451,8 @@ def test_critic_assurance_format_is_copyable_and_names_nested_findings(
         "tasks": [{"id": "T1", "file_targets": ["src/counter.py"]}],
     }])
     batch_state.advance_batch()
-    action = ActionBuilder(tmp_path).build_action(
+    action, prompt = _build_action_with_worker_prompt(
+        ActionBuilder(tmp_path),
         EngineState(thread_id="critic-assurance-contract", current_stage="critic"),
         design_doc=design_doc,
         batch_state=batch_state,
@@ -427,6 +464,11 @@ def test_critic_assurance_format_is_copyable_and_names_nested_findings(
     assert '"system_audit":{"dimensions"' in assurance_format
     assert '"findings":[]' in assurance_format
     assert "system_audit.findings" in assurance_format
+    assert "audit_scope_files" in prompt
+    assert "src/counter.py" in prompt
+    assert "assurance_scope.audit_scope_files" in prompt
+    assert "去重后的路径数" in prompt
+    assert "只数该清单" in prompt
 
     contract = action["result_contract"]
     assert contract["properties"]["findings"] == {"type": "array"}
@@ -630,6 +672,11 @@ def test_refine_action_exposes_core_owned_repair_contract(tmp_path) -> None:
     assert contract["task_template"]["kind"] == "implementation|test|contract_test"
     assert contract["required_source_refs"] == ["F-001", "F-002"]
     assert "逐项映射" in prompt
+    assert "必须逐字复制原值" in prompt
+    assert '"implementation_targets": ["<新增实现 task id>"]' in prompt
+    assert '"verification_targets": ["<新增 test/contract_test task id>"]' in prompt
+    assert "测试与它会导入的实现必须放在同一个 batch" in prompt
+    assert "B<n>-T2(implementation, depends_on=[B<n>-T1])" in prompt
     assert action["batch_id_policy"] == {
         "reserved_batch_ids": ["B1", "B2", "B3"],
         "next_numeric_id": 4,

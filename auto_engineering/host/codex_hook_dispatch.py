@@ -3,29 +3,88 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import TextIO
 
 from auto_engineering.host import HostPlatform
 
 
-def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
+def main(
+    stdin: TextIO = sys.stdin,
+    stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
+) -> int:
     """验证 Hook；同一会话仍有 CONTINUE Action 时拒绝误停。"""
 
     from auto_engineering.host import codex_hooks
 
     response_written = False
+    payload: object = None
+    expected_event = os.environ.get("AE_CODEX_HOOK_EVENT")
     try:
         payload = json.load(stdin)
         if not isinstance(payload, dict):
             raise ValueError("Hook 输入必须是 JSON object")
+        if expected_event and payload.get("hook_event_name") != expected_event:
+            stderr.write("Auto-Engineering Hook 事件类型不匹配，已拒绝执行。\n")
+            return 2
         event = codex_hooks.normalize_codex_event(payload)
+        if event.event == "session_start":
+            binding_message = "Auto-Engineering Hook 已安全跳过"
+            if os.environ.get("AE_HOST_ADAPTER_ACTIVE") == "1":
+                from auto_engineering.host.codex_session_binding import (
+                    CodexAdapterSessionBindingStore,
+                    CodexSessionBindingError,
+                )
+
+                run_id = os.environ.get("AE_HOST_ADAPTER_SESSION_RUN_ID", "")
+                session_id = payload.get("session_id")
+                try:
+                    if not isinstance(session_id, str):
+                        raise CodexSessionBindingError(
+                            "SESSION_BINDING_MISSING: SessionStart 缺少会话编号"
+                        )
+                    CodexAdapterSessionBindingStore(
+                        event.project_root, run_id
+                    ).bind(session_id)
+                except CodexSessionBindingError:
+                    binding_message = "Auto-Engineering 无法绑定本次 Codex 会话身份"
+                else:
+                    binding_message = "Auto-Engineering 已绑定本次 Codex 会话身份"
+            json.dump({"systemMessage": binding_message}, stdout, ensure_ascii=False)
+            stdout.write("\n")
+            return 0
         if event.event == "post_tool":
             message = codex_hooks._capture_codex_post_tool(payload)
             if message is not None:
                 json.dump({"systemMessage": message}, stdout, ensure_ascii=False)
                 stdout.write("\n")
                 response_written = True
+        if event.event == "subagent_stop":
+            message = codex_hooks._capture_codex_subagent_stop(payload)
+            json.dump({"systemMessage": message}, stdout, ensure_ascii=False)
+            stdout.write("\n")
+            return 0
+        if event.event == "session_end":
+            if os.environ.get("AE_HOST_ADAPTER_ACTIVE") == "1":
+                response: dict[str, object] = {
+                    "systemMessage": "Auto-Engineering 退出事实交由外层宿主边界记录"
+                }
+            else:
+                from auto_engineering.host.stop_report import handle_host_session_end
+
+                preserve_lease = (
+                    os.environ.get("AE_HOST_ADAPTER_AUTO_RESUME") == "1"
+                )
+                response = handle_host_session_end(
+                    event.project_root,
+                    payload,
+                    clear_lease=not preserve_lease,
+                )
+            json.dump(response, stdout, ensure_ascii=False)
+            stdout.write("\n")
+            return 0
         if event.event == "pre_tool":
             from auto_engineering.host.native_launch_guard import (
                 NativeLaunchGuardError,
@@ -39,6 +98,28 @@ def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
                     project_root=event.project_root,
                     platform=HostPlatform.CODEX,
                 )
+                reserved, reserve_reason = codex_hooks._reserve_codex_pre_wait(
+                    payload, event.project_root,
+                )
+                if not reserved:
+                    message = (
+                        "已阻止 Codex Worker wait："
+                        f"{reserve_reason}；不得继续等待或重新启动 Worker，"
+                        "保留当前 Action 并先恢复 Worker 所有权。"
+                    )
+                    json.dump(
+                        {
+                            "systemMessage": message,
+                            "hookSpecificOutput": {
+                                "hookEventName": "PreToolUse",
+                                "permissionDecision": "deny",
+                                "permissionDecisionReason": message,
+                            },
+                        }, stdout, ensure_ascii=False,
+                    )
+                    stdout.write("\n")
+                    response_written = True
+                    return 0
             except NativeLaunchGuardError as exc:
                 message = guard_system_message(exc.code)
                 json.dump(
@@ -75,9 +156,10 @@ def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
             except HostRunLeaseError:
                 json.dump(
                     {
-                        "continue": False,
-                        "stopReason": "AE_HOST_RUN_LEASE_CORRUPT",
-                        "systemMessage": "Auto-Engineering 运行租约损坏，已阻止不安全停止",
+                        "systemMessage": (
+                            "Auto-Engineering 运行租约损坏，无法确认是否仍有未完成任务；"
+                            "已停止自动续跑，请检查项目状态。"
+                        ),
                     },
                     stdout,
                     ensure_ascii=False,
@@ -92,8 +174,11 @@ def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
                 assert lease is not None
                 json.dump(
                     {
-                        "continue": False,
-                        "stopReason": "AE_CONTINUATION_REQUIRED",
+                        "decision": "block",
+                        "reason": (
+                            "Auto-Engineering 仍有必须继续执行的 Action；"
+                            "请按当前 Action 继续，不要重新启动已完成的 Worker。"
+                        ),
                         "systemMessage": "Auto-Engineering 仍有必须继续执行的 Action",
                     },
                     stdout,
@@ -109,6 +194,14 @@ def main(stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> int:
             )
             stdout.write("\n")
     except (json.JSONDecodeError, OSError, TypeError, ValueError):
+        if expected_event == "PreToolUse" or (
+            isinstance(payload, dict)
+            and payload.get("hook_event_name") == "PreToolUse"
+        ):
+            stderr.write(
+                "Auto-Engineering Hook 无法验证 PreToolUse 输入，已拒绝执行。\n"
+            )
+            return 2
         json.dump(
             {"systemMessage": "Auto-Engineering Hook 输入无效，已安全跳过"},
             stdout,

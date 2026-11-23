@@ -122,14 +122,19 @@ class TestEvidenceIntegrityGuardrail(Guardrail):
             if isinstance(item, str)
         }
         weakened: list[str] = []
+        unverifiable: list[str] = []
         for raw_path, expected in baseline.items():
             if raw_path not in changed or not isinstance(expected, Mapping):
                 continue
             expected_count = expected.get("assertion_count")
             if not isinstance(expected_count, int) or isinstance(expected_count, bool):
                 continue
-            resolved_item = _resolve_relative_file(raw_path, root)
+            try:
+                resolved_item = _resolve_relative_file(raw_path, root)
+            except (OSError, RuntimeError):
+                resolved_item = None
             if resolved_item is None:
+                unverifiable.append(f"{raw_path}（路径无效或越界）")
                 continue
             _, resolved = resolved_item
             try:
@@ -137,10 +142,20 @@ class TestEvidenceIntegrityGuardrail(Guardrail):
                     resolved.read_text(encoding="utf-8")
                 )
             except (OSError, UnicodeError):
+                unverifiable.append(f"{raw_path}（文件缺失或无法读取）")
                 continue
             if current_count < expected_count:
                 weakened.append(f"{raw_path} ({expected_count}→{current_count})")
 
+        if unverifiable:
+            return GuardrailResult(
+                action="retry",
+                message=(
+                    "测试证据完整性检查失败：无法核实改动文件："
+                    + ", ".join(unverifiable[:5])
+                    + "。请恢复文件并确保其位于项目目录内且可按 UTF-8 读取。"
+                ),
+            )
         if weakened:
             return GuardrailResult(
                 action="retry",

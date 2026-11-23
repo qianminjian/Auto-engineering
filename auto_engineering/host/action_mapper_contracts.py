@@ -72,7 +72,7 @@ def native_worker_launch_prompt(
         "stage_fields_only;no_expected_fields"
         "status=completed|failed|cancelled|timed_out"
         "aliases host;no host fields/shared outcomesread prompt_ref exactly"
-        "no summary/reconstructionwrite exactly one JSON object; "
+        "native JSON=outcome_path.payload exactly; "
         "host metadata is read-only; never write generation/fence to outcome_path;\n"
         + json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 
 import pytest
 
@@ -28,6 +29,8 @@ from auto_engineering.loop.protocol import (
     ProtocolValidationError,
     action_envelope,
 )
+
+pytestmark = pytest.mark.usefixtures("codex_host_context")
 
 
 def test_continue_control_forbids_yield() -> None:
@@ -384,6 +387,78 @@ def test_finished_supervision_clears_active_continue_lease(tmp_path) -> None:
     assert store.load() is None
 
 
+def test_conditional_lease_clear_cannot_delete_a_concurrent_new_lease(
+    tmp_path, monkeypatch,
+) -> None:
+    """旧会话清理与新会话续租并发时，新 lease 必须保留。"""
+
+    store = HostRunLeaseStore(tmp_path)
+    old_lease = HostRunLease(
+        schema_version="1.0",
+        thread_id="thread-race",
+        action_message_id="action-race",
+        platform="codex",
+        host_session_id="session-old",
+        build_id="build-race",
+        disposition="CONTINUE",
+        continuation_required=True,
+        yield_allowed=False,
+        fencing_token=fencing_token_for("action-race", "session-old", 1),
+    )
+    new_lease = HostRunLease(
+        schema_version="1.0",
+        thread_id="thread-race",
+        action_message_id="action-race",
+        platform="codex",
+        host_session_id="session-new",
+        build_id="build-race",
+        disposition="CONTINUE",
+        continuation_required=True,
+        yield_allowed=False,
+        execution_generation=2,
+        fencing_token=fencing_token_for("action-race", "session-new", 2),
+    )
+    store.save(old_lease)
+
+    original_load = store.load
+    old_lease_read = threading.Event()
+    allow_clear_to_continue = threading.Event()
+    writer_finished = threading.Event()
+    clear_result: list[bool] = []
+
+    def pause_after_old_lease_read():
+        current = original_load()
+        if threading.current_thread().name == "old-session-clear":
+            old_lease_read.set()
+            assert allow_clear_to_continue.wait(timeout=2)
+        return current
+
+    monkeypatch.setattr(store, "load", pause_after_old_lease_read)
+
+    def clear_old_lease() -> None:
+        clear_result.append(store.clear_if_matches(old_lease))
+
+    def write_new_lease() -> None:
+        store.save(new_lease)
+        writer_finished.set()
+
+    clearer = threading.Thread(target=clear_old_lease, name="old-session-clear")
+    clearer.start()
+    assert old_lease_read.wait(timeout=2)
+
+    writer = threading.Thread(target=write_new_lease, name="new-session-save")
+    writer.start()
+    writer_finished.wait(timeout=0.2)
+    allow_clear_to_continue.set()
+    clearer.join(timeout=2)
+    writer.join(timeout=2)
+
+    assert not clearer.is_alive()
+    assert not writer.is_alive()
+    assert clear_result == [True]
+    assert store.load() == new_lease
+
+
 def test_lease_store_persists_canonical_fencing_token_for_legacy_lease(
     tmp_path,
 ) -> None:
@@ -591,6 +666,7 @@ def test_stop_guard_does_not_block_other_session_or_terminal_action() -> None:
 def test_host_session_id_uses_detected_platform_not_outer_host() -> None:
     environ = {
         "CODEX_THREAD_ID": "outer-codex",
+        "CODEX_SESSION_ID": "current-codex-session",
         "CLAUDE_CODE_SESSION_ID": "current-claude",
     }
 
@@ -601,7 +677,11 @@ def test_host_session_id_uses_detected_platform_not_outer_host() -> None:
     assert host_session_id_from_environ(
         HostPlatform.CODEX,
         environ,
-    ) == "outer-codex"
+    ) == "current-codex-session"
+    assert host_session_id_from_environ(
+        HostPlatform.CODEX,
+        {"CODEX_THREAD_ID": "thread-only"},
+    ) is None
 
 
 def test_cli_host_mapping_persists_lease_for_current_session(
@@ -610,7 +690,8 @@ def test_cli_host_mapping_persists_lease_for_current_session(
 ) -> None:
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
 
-    monkeypatch.setenv("CODEX_THREAD_ID", "session-1")
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    monkeypatch.setenv("CODEX_SESSION_ID", "session-1")
     action = {
         "action": "developer",
         "message_id": "action-1",
@@ -638,6 +719,43 @@ def test_cli_host_mapping_persists_lease_for_current_session(
     assert lease.host_session_id == "session-1"
 
 
+def test_cli_host_mapping_preserves_wait_resource_lease_until_session_exit(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from auto_engineering.cli.dev_loop import _prepare_action_for_host
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-resource")
+    monkeypatch.setenv("CODEX_SESSION_ID", "session-resource")
+    action = {
+        "action": "resource_wait",
+        "message_id": "action-resource-wait",
+        "thread_id": "thread-resource",
+        "extensions": {
+            "ae": {
+                "execution_control": ExecutionControl(
+                    schema_version="1.0",
+                    disposition=ExecutionDisposition.WAIT_RESOURCE,
+                    continuation_required=False,
+                    yield_allowed=True,
+                    allowed_stop_reasons=("resource_wait",),
+                    reason_code="OWNER_SESSION_OWNERSHIP_UNCERTAIN",
+                ).to_dict(),
+                "runtime": {"build_id": "test-build"},
+            }
+        },
+    }
+
+    _prepare_action_for_host(action, tmp_path)
+
+    lease = HostRunLeaseStore(tmp_path).load()
+    assert lease is not None
+    assert lease.action_message_id == "action-resource-wait"
+    assert lease.host_session_id == "session-resource"
+    assert lease.disposition == "WAIT_RESOURCE"
+    assert evaluate_stop(lease, host_session_id="session-resource") is StopGuardDecision.ALLOW
+
+
 def test_cli_host_mapping_clears_lease_when_action_allows_yield(
     tmp_path,
     monkeypatch,
@@ -645,6 +763,7 @@ def test_cli_host_mapping_clears_lease_when_action_allows_yield(
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
 
     monkeypatch.setenv("CODEX_THREAD_ID", "session-1")
+    monkeypatch.setenv("CODEX_SESSION_ID", "session-1")
     continue_action = {
         "action": "developer",
         "message_id": "action-continue",
@@ -689,6 +808,201 @@ def test_cli_host_mapping_clears_lease_when_action_allows_yield(
     assert HostRunLeaseStore(tmp_path).load() is None
 
 
+@pytest.mark.parametrize(
+    ("error_thread_id", "error_code", "lease_mutation", "lease_retained"),
+    [
+        ("thread-1", "HOST_PROTOCOL_RETRY_EXHAUSTED", None, True),
+        ("other-thread", "HOST_PROTOCOL_RETRY_EXHAUSTED", None, False),
+        ("thread-1", "OTHER_ERROR", None, True),
+        ("thread-1", "HOST_PROTOCOL_RETRY_EXHAUSTED", "action", False),
+        ("thread-1", "HOST_PROTOCOL_RETRY_EXHAUSTED", "build", False),
+        ("thread-1", "HOST_PROTOCOL_RETRY_EXHAUSTED", "generation", False),
+        ("thread-1", "HOST_PROTOCOL_RETRY_EXHAUSTED", "platform", False),
+    ],
+)
+def test_cli_host_mapping_preserves_matching_lease_for_same_continue_action(
+    tmp_path,
+    monkeypatch,
+    error_thread_id: str,
+    error_code: str,
+    lease_mutation: str | None,
+    lease_retained: bool,
+) -> None:
+    from dataclasses import replace
+
+    from auto_engineering.cli.dev_loop import _prepare_action_for_host
+    from auto_engineering.engine.state import EngineState
+    from auto_engineering.loop.event_store import SQLiteEventStore
+    from auto_engineering.loop.events import LoopEvent, LoopEventType
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    monkeypatch.setenv("CODEX_SESSION_ID", "session-1")
+    control = ExecutionControl(
+        schema_version="1.0",
+        disposition=ExecutionDisposition.CONTINUE,
+        continuation_required=True,
+        yield_allowed=False,
+        allowed_stop_reasons=(),
+    ).to_dict()
+    active_action = {
+        "schema_version": "1.1",
+        "message_type": "action",
+        "action": "developer",
+        "message_id": "active-action",
+        "thread_id": "thread-1",
+        "correlation_id": "thread-1",
+        "tick": 1,
+        "stage": "developer",
+        "extensions": {"ae": {
+            "execution_control": control,
+            "runtime": {"build_id": "test-build"},
+        }},
+    }
+    state = EngineState(
+        thread_id="thread-1",
+        requirement="协议失败后保留原 Action 租约",
+        current_stage="developer",
+    )
+    (tmp_path / ".ae-state").mkdir()
+    with SQLiteEventStore(tmp_path / ".ae-state" / "events.db") as events:
+        events.commit_tick(
+            events=[
+                LoopEvent.create(
+                    thread_id="thread-1",
+                    sequence=0,
+                    event_type=LoopEventType.LOOP_INITIALIZED,
+                    payload={"state": state.to_dict()},
+                    correlation_id="thread-1",
+                ),
+                LoopEvent.create(
+                    thread_id="thread-1",
+                    sequence=1,
+                    event_type=LoopEventType.ACTION_ISSUED,
+                    payload={"action": active_action},
+                    correlation_id="thread-1",
+                ),
+            ],
+            state=state,
+            action=active_action,
+        )
+    _prepare_action_for_host(active_action, tmp_path)
+    original_lease = HostRunLeaseStore(tmp_path).load()
+    assert original_lease is not None
+    if lease_mutation is not None:
+        updates = {
+            "action": {"action_message_id": "other-action"},
+            "build": {"build_id": "other-build"},
+            "generation": {"execution_generation": 2},
+            "platform": {"platform": "claude-code"},
+        }[lease_mutation]
+        if lease_mutation in {"action", "generation"}:
+            action_message_id = str(
+                updates.get("action_message_id", original_lease.action_message_id)
+            )
+            generation = int(
+                updates.get("execution_generation", original_lease.execution_generation)
+            )
+            updates["fencing_token"] = fencing_token_for(
+                action_message_id,
+                original_lease.host_session_id,
+                generation,
+            )
+        original_lease = replace(original_lease, **updates)
+        HostRunLeaseStore(tmp_path).save(original_lease)
+
+    error_view = {
+        **active_action,
+        "action": "error",
+        "message_id": "protocol-error-view",
+        "error_code": error_code,
+        "thread_id": error_thread_id,
+        "extensions": {"ae": {
+            "execution_control": ExecutionControl(
+                schema_version="1.0",
+                disposition=ExecutionDisposition.ERROR,
+                continuation_required=False,
+                yield_allowed=True,
+                allowed_stop_reasons=(),
+            ).to_dict(),
+            "runtime": {"build_id": "test-build"},
+        }},
+    }
+
+    _prepare_action_for_host(error_view, tmp_path)
+
+    assert (HostRunLeaseStore(tmp_path).load() == original_lease) is lease_retained
+    if lease_retained:
+        from io import StringIO
+
+        from auto_engineering.host import process_exit
+        from auto_engineering.host.stop_report import HostStopReportStore
+
+        host_output = tmp_path / "host-output.jsonl"
+        host_output.write_text(
+            json.dumps({"type": "result", "session_id": "session-1"}) + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            process_exit,
+            "_adapter_observed_host_exit",
+            lambda _root: True,
+        )
+        assert process_exit.main([
+            "--project-root", str(tmp_path),
+            "--host-output", str(host_output),
+            "--exit-code", "75",
+            "--reason-code", "HOST_PROTOCOL_RETRY_EXHAUSTED",
+        ], stdout=StringIO()) == 0
+        report_files = list(HostStopReportStore(tmp_path).root.glob("*.json"))
+        assert len(report_files) == 1
+        report = json.loads(report_files[0].read_text(encoding="utf-8"))
+        assert report["action_message_id"] == "active-action"
+        assert report["last_host_observation"]["event"] == "HostProcessExit"
+
+
+def test_cli_host_mapping_preserves_lease_when_event_store_cannot_confirm_clear(
+    tmp_path, monkeypatch
+) -> None:
+    import sqlite3
+
+    from auto_engineering.cli.host_action_lease_recovery import (
+        should_preserve_active_continue_lease,
+    )
+
+    class UnreadableEventStore:
+        def __init__(self, *_args, **_kwargs):
+            raise sqlite3.DatabaseError("unreadable test store")
+
+    monkeypatch.setattr(
+        "auto_engineering.cli.host_action_lease_recovery.SQLiteEventStore",
+        UnreadableEventStore,
+    )
+    lease = HostRunLease.from_action(
+        {
+            "thread_id": "thread-1",
+            "message_id": "action-1",
+            "extensions": {
+                "ae": {
+                    "execution_control": control_for_action(
+                        {"action": "developer"}
+                    ).to_dict(),
+                    "runtime": {"build_id": "test-build"},
+                }
+            },
+        },
+        platform="codex",
+        host_session_id="session-1",
+    )
+
+    assert should_preserve_active_continue_lease(
+        {"action": "error", "thread_id": "thread-1"},
+        tmp_path,
+        lease,
+        session_id="session-1",
+        platform="codex",
+    ) is True
+
+
 def test_cli_host_mapping_fails_closed_without_session_identity(
     tmp_path, monkeypatch
 ) -> None:
@@ -696,6 +1010,7 @@ def test_cli_host_mapping_fails_closed_without_session_identity(
     from auto_engineering.host import HostDetection
 
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
     monkeypatch.setattr(
@@ -719,6 +1034,46 @@ def test_cli_host_mapping_fails_closed_without_session_identity(
         _prepare_action_for_host(action, tmp_path)
 
 
+def test_cli_host_mapping_uses_current_codex_adapter_session_binding(
+    tmp_path, monkeypatch
+) -> None:
+    from auto_engineering.cli.dev_loop import _prepare_action_for_host
+    from auto_engineering.host import HostDetection
+    from auto_engineering.host.codex_session_binding import (
+        CodexAdapterSessionBindingStore,
+    )
+    from auto_engineering.host.runtime_driver import HostRunLeaseStore
+
+    run_id = "7" * 32
+    CodexAdapterSessionBindingStore(tmp_path, run_id).bind("real-cli-session")
+    monkeypatch.setenv("AE_HOST_ADAPTER_ACTIVE", "1")
+    monkeypatch.setenv("AE_HOST_ADAPTER_SESSION_RUN_ID", run_id)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    monkeypatch.setattr(
+        "auto_engineering.host.detect_host",
+        lambda: HostDetection(HostPlatform.CODEX, "test"),
+    )
+    action = {
+        "action": "developer",
+        "message_id": "action-adapter-session",
+        "thread_id": "thread-adapter-session",
+        "extensions": {
+            "ae": {
+                "execution_control": control_for_action(
+                    {"action": "developer"}
+                ).to_dict(),
+                "runtime": {"build_id": "test-build"},
+            }
+        },
+    }
+
+    _prepare_action_for_host(action, tmp_path)
+
+    lease = HostRunLeaseStore(tmp_path).load()
+    assert lease is not None
+    assert lease.host_session_id == "real-cli-session"
+
+
 def test_cli_host_mapping_returns_structured_error_without_session_identity(
     tmp_path, monkeypatch
 ) -> None:
@@ -726,6 +1081,7 @@ def test_cli_host_mapping_returns_structured_error_without_session_identity(
     from auto_engineering.host import HostDetection
 
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
     monkeypatch.setattr(
@@ -758,6 +1114,34 @@ def test_cli_host_mapping_returns_structured_error_without_session_identity(
     assert "Traceback" not in str(prepared)
 
 
+def test_cli_host_mapping_explains_lock_timeout_without_claiming_lease_corruption(
+    tmp_path,
+) -> None:
+    from auto_engineering.cli.host_action_errors import prepare_action_for_cli
+    from auto_engineering.host.runtime_driver import HostRunLeaseError
+
+    action = {
+        "thread_id": "thread-lock-timeout",
+        "tick": 4,
+        "stage": "developer",
+    }
+
+    def timeout(*_args, **_kwargs):
+        raise HostRunLeaseError("HOST_RUNTIME_LOCK_TIMEOUT")
+
+    prepared = prepare_action_for_cli(
+        action,
+        tmp_path,
+        prepare_action=timeout,
+    )
+
+    assert prepared["action"] == "error"
+    assert prepared["error_code"] == "HOST_RUNTIME_LOCK_TIMEOUT"
+    assert "超时" in prepared["message"]
+    assert "保持不变" in prepared["message"]
+    assert "Traceback" not in str(prepared)
+
+
 def test_compact_host_view_uses_prompt_ref_without_inlining_action_context(
     tmp_path,
     monkeypatch,
@@ -765,6 +1149,7 @@ def test_compact_host_view_uses_prompt_ref_without_inlining_action_context(
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
 
     monkeypatch.setenv("CODEX_THREAD_ID", "compact-session")
+    monkeypatch.setenv("CODEX_SESSION_ID", "compact-session")
     monkeypatch.setenv("AE_HOST_ACTION_VIEW", "compact")
     instruction = "developer instruction with bounded current context"
     action = {
@@ -983,7 +1368,6 @@ def test_compact_host_view_projects_only_runtime_control_and_native_launcher(
     }}
     assert compact["host_execution"]["workers"] == [{
             "worker_id": "architect-0",
-            "prompt_ref": "prompt.txt",
             "prompt_sha256": "a" * 64,
             "native_launch_prompt": "bounded-launcher",
             "expected_isolation_evidence": "fork_turns=none",
@@ -1006,6 +1390,48 @@ def test_compact_host_view_projects_only_runtime_control_and_native_launcher(
     assert compact["host_execution"]["work_files"] == {"outcomes": "outcomes.json"}
     assert compact["host_execution"]["operations"] == action["host_execution"]["operations"]
     assert compact["valid_plate_keys"] == ["counter"]
+
+
+def test_compact_coordinator_view_hides_direct_worker_prompt_refs(tmp_path) -> None:
+    from auto_engineering.cli.compact_action_view import compact_host_action
+
+    invocation = {
+        "worker_id": "developer-0",
+        "prompt_ref": ".ae-state/effects/prompt/developer.txt",
+        "prompt_sha256": "a" * 64,
+    }
+    worker = {
+        **invocation,
+        "native_launch_prompt": "exact-native-launch-prompt",
+        "expected_isolation_evidence": "fork_turns=none",
+        "host_fact_mapping": {"native_worker_handle": "agent_id"},
+        "outcome_path": ".ae-state/worker-outcomes/developer.json",
+        "native_result_path": ".ae-state/native-results/developer.json",
+        "observation_path": ".ae-state/worker-observations/developer.json",
+        "execution_generation": 1,
+        "fencing_token": "fence-1",
+        "receipt_path": ".ae-state/receipts/developer.json",
+        "record_worker_outcome": {"argv_template": ["runner", "--record"]},
+    }
+    action = {
+        "action": "developer",
+        "message_id": "action-hide-worker-prompt-ref",
+        "spawn": {"count": 1, "invocations": [invocation]},
+        "host_execution": {"workers": [worker]},
+    }
+
+    compact = compact_host_action(action, tmp_path)
+
+    assert compact["spawn"]["invocations"] == [{
+        "worker_id": "developer-0",
+        "prompt_sha256": "a" * 64,
+    }]
+    assert compact["host_execution"]["workers"][0]["native_launch_prompt"] == (
+        "exact-native-launch-prompt"
+    )
+    assert "prompt_ref" not in compact["host_execution"]["workers"][0]
+    assert action["spawn"]["invocations"][0] == invocation
+    assert action["host_execution"]["workers"][0] == worker
 
 
 def test_compact_gap_scan_preserves_canonical_section_refs(tmp_path) -> None:
@@ -1088,6 +1514,7 @@ def test_cli_lease_uses_inner_claude_identity_when_launched_from_codex(
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
 
     monkeypatch.setenv("CODEX_THREAD_ID", "outer-codex")
+    monkeypatch.setenv("CODEX_SESSION_ID", "outer-codex-session")
     monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", "/current/claude/plugin")
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "inner-claude")
     action = {
@@ -1122,6 +1549,7 @@ def test_cli_recovery_projection_forbids_duplicate_worker_spawn(
 ) -> None:
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
     monkeypatch.setenv("CODEX_THREAD_ID", "recovery-session")
+    monkeypatch.setenv("CODEX_SESSION_ID", "recovery-session")
     action = {
         "schema_version": "1.1",
         "action": "architect",
@@ -1170,11 +1598,22 @@ def test_cli_recovery_projection_forbids_duplicate_worker_spawn(
     }
     journal = tmp_path / ".ae-state/host-runtime/outcomes/recovery-action.json"
     journal.parent.mkdir(parents=True)
+    outcomes: list[dict[str, object]] = []
+    outcomes_fingerprint = hashlib.sha256(
+        json.dumps(
+            {"action_message_id": "recovery-action", "outcomes": outcomes},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     journal.write_text(json.dumps({
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "status": "committed",
         "action_message_id": "recovery-action",
         "result": expected,
+        "outcomes": outcomes,
+        "outcomes_fingerprint": outcomes_fingerprint,
     }))
 
     mapped = _prepare_action_for_host(action, tmp_path)
@@ -1202,6 +1641,7 @@ def test_cli_result_repair_restores_rejected_outcomes_and_keeps_repair_mode(
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
 
     monkeypatch.setenv("CODEX_THREAD_ID", "result-repair-session")
+    monkeypatch.setenv("CODEX_SESSION_ID", "result-repair-session")
     action = {
         "schema_version": "1.1",
         "action": "architect",
@@ -1260,11 +1700,24 @@ def test_cli_result_repair_restores_rejected_outcomes_and_keeps_repair_mode(
     )
     journal = tmp_path / ".ae-state/host-runtime/outcomes" / f"{action['message_id']}.json"
     journal.parent.mkdir(parents=True)
+    outcomes = [original]
+    outcomes_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "action_message_id": action["message_id"],
+                "outcomes": outcomes,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     journal.write_text(json.dumps({
         "schema_version": "1.1",
         "status": "rejected",
         "action_message_id": action["message_id"],
-        "outcomes": [original],
+        "outcomes": outcomes,
+        "outcomes_fingerprint": outcomes_fingerprint,
     }))
 
     mapped = _prepare_action_for_host(action, tmp_path)
@@ -1289,6 +1742,7 @@ def test_cli_recovery_finalizes_complete_native_files_before_respawn(
     from auto_engineering.host.action_mapper_contracts import worker_fencing_token
 
     monkeypatch.setenv("CODEX_THREAD_ID", "native-ready-session")
+    monkeypatch.setenv("CODEX_SESSION_ID", "native-ready-session")
     action = {
         "schema_version": "1.1",
         "action": "component_verifier",
@@ -1418,6 +1872,7 @@ def test_cli_recovery_does_not_promote_host_only_outcomes_to_native_ready(
     from auto_engineering.cli.dev_loop import _prepare_action_for_host
 
     monkeypatch.setenv("CODEX_THREAD_ID", "host-only-outcome-session")
+    monkeypatch.setenv("CODEX_SESSION_ID", "host-only-outcome-session")
     action = {
         "schema_version": "1.1",
         "action": "component_verifier",

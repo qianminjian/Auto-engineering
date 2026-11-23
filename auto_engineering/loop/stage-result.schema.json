@@ -405,7 +405,12 @@
             "type": "array",
             "items": {
               "type": "object",
-              "properties": {"severity": {"enum": ["P0", "P1", "P2"]}},
+              "properties": {
+                "severity": {"enum": ["P0", "P1", "P2"]},
+                "authority_class": {
+                  "enum": ["binding_violation", "objective_defect", "advisory", "out_of_scope"]
+                }
+              },
               "required": ["severity"]
             }
           }

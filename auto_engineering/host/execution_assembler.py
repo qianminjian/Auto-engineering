@@ -10,11 +10,18 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from auto_engineering.host.execution_assembler_result import ResultFinalizationMixin
+from auto_engineering.host.native_result_capture import (
+    NativeResultCaptureError,
+    capture_bound_native_result,
+    verify_bound_native_result,
+)
 from auto_engineering.host.outcome_file import (
     OutcomeFileError,
     parse_outcomes_document,
 )
-from auto_engineering.host.outcome_journal import OutcomeJournal
+from auto_engineering.host.outcome_journal import (
+    OutcomeJournal,
+)
 from auto_engineering.host.outcome_recovery import OutcomeRecoveryService
 from auto_engineering.host.recovery_contract import HOST_PROTOCOL_FAILURE
 from auto_engineering.host.result_contract import ResultContractService
@@ -23,6 +30,8 @@ from auto_engineering.host.worker_artifact_inspector import (
     inspect_private_worker_artifacts,
 )
 from auto_engineering.host.worker_artifact_repair import (
+    bound_native_result_path_is_valid,
+    path_has_symlink_component,
     quarantine_private_artifact,
 )
 from auto_engineering.host.worker_attestation import (
@@ -45,6 +54,7 @@ from auto_engineering.host.worker_evidence import (
     parse_private_worker_artifact,
 )
 from auto_engineering.host.worker_failure import WorkerFailureService
+from auto_engineering.host.worker_native_result_parser import load_native_worker_json
 from auto_engineering.host.worker_observation import (
     WorkerObservationContractError,
     WorkerObservationRecord,
@@ -143,6 +153,44 @@ class HostExecutionAssembler(ResultFinalizationMixin):
             raise HostEvidenceValidationError((
                 f"WORKER_NATIVE_RESULT_PATH_INVALID:{worker_id}",
             ))
+        action_message_id = action.get("message_id")
+        generation, fencing_token = _resolve_worker_execution_binding(
+            action,
+            template if isinstance(template, Mapping) else None,
+            worker_id,
+        )
+        if (
+            isinstance(action_message_id, str)
+            and isinstance(generation, int)
+            and isinstance(fencing_token, str)
+        ):
+            try:
+                capture_bound_native_result(
+                    self.project_root,
+                    action_message_id=action_message_id,
+                    worker_id=worker_id,
+                    execution_generation=generation,
+                    fencing_token=fencing_token,
+                    native_result_ref=native_ref,
+                    raw_envelope=raw_envelope,
+                )
+            except NativeResultCaptureError as exc:
+                raise HostEvidenceValidationError((str(exc),)) from exc
+            return
+        try:
+            existing_envelope = native_path.read_bytes()
+        except FileNotFoundError:
+            existing_envelope = None
+        except OSError as exc:
+            raise HostEvidenceValidationError((
+                f"WORKER_NATIVE_RESULT_READ_FAILED:{worker_id}",
+            )) from exc
+        if existing_envelope is not None:
+            if existing_envelope != raw_envelope:
+                raise HostEvidenceValidationError((
+                    f"WORKER_NATIVE_RESULT_CONFLICT:{worker_id}",
+                ))
+            return
         _atomic_write_bytes(native_path, raw_envelope)
 
     def record_worker_outcome(
@@ -199,6 +247,11 @@ class HostExecutionAssembler(ResultFinalizationMixin):
         )
         if not isinstance(outcome_ref, str) or not outcome_ref:
             raise HostEvidenceValidationError((f"WORKER_OUTCOME_PATH_MISSING:{worker_id}",))
+        if path_has_symlink_component(self.project_root, outcome_ref):
+            raise HostEvidenceValidationError((
+                f"WORKER_OUTCOME_PATH_SYMLINK:{worker_id}",
+            ))
+        outcome_source_path = self.project_root / outcome_ref
         outcome_path = (self.project_root / outcome_ref).resolve()
         if outcome_path == self.project_root or self.project_root not in outcome_path.parents:
             raise HostEvidenceValidationError((f"WORKER_OUTCOME_PATH_INVALID:{worker_id}",))
@@ -216,6 +269,12 @@ class HostExecutionAssembler(ResultFinalizationMixin):
             if (
                 not isinstance(native_ref, str)
                 or native_ref != native_relative
+                or not bound_native_result_path_is_valid(
+                    action=action,
+                    template=template if isinstance(template, Mapping) else None,
+                    worker_id=worker_id,
+                    native_ref=native_ref,
+                )
                 or native_path == self.project_root
                 or self.project_root not in native_path.parents
                 or native_path == outcome_path
@@ -224,7 +283,23 @@ class HostExecutionAssembler(ResultFinalizationMixin):
                     f"WORKER_NATIVE_RESULT_PATH_INVALID:{worker_id}",
                 ))
             try:
-                native_raw = json.loads(native_path.read_text(encoding="utf-8"))
+                native_bytes = native_path.read_bytes()
+                generation, fencing_token = _resolve_worker_execution_binding(
+                    action,
+                    template if isinstance(template, Mapping) else None,
+                    worker_id,
+                )
+                if isinstance(generation, int) and isinstance(fencing_token, str):
+                    verify_bound_native_result(
+                        self.project_root,
+                        action_message_id=str(action.get("message_id", "")),
+                        worker_id=worker_id,
+                        execution_generation=generation,
+                        fencing_token=fencing_token,
+                        native_result_ref=native_ref,
+                        raw_envelope=native_bytes,
+                    )
+                native_raw = load_native_worker_json(native_bytes.decode("utf-8"))
                 return _native_business_artifact(
                     native_raw,
                     worker_id=worker_id,
@@ -233,9 +308,14 @@ class HostExecutionAssembler(ResultFinalizationMixin):
             except (
                 OSError,
                 UnicodeDecodeError,
-                json.JSONDecodeError,
+                ValueError,
+                NativeResultCaptureError,
                 HostEvidenceValidationError,
             ) as exc:
+                if isinstance(exc, NativeResultCaptureError):
+                    raise HostEvidenceValidationError((
+                        f"{exc}:{worker_id}",
+                    )) from exc
                 raise HostEvidenceValidationError((
                     f"WORKER_NATIVE_RESULT_INVALID:{worker_id}",
                 )) from exc
@@ -267,11 +347,9 @@ class HostExecutionAssembler(ResultFinalizationMixin):
                 else None
             )
             if not isinstance(observation_ref, str) or not observation_ref:
-                # Status-only 是原生 wait 已返回 completed、但宿主没有正文
-                # envelope 的显式交接分支；观察文件是诊断增强，不是业务
-                # payload。没有启用 Hook 时允许直接使用当前命令携带的
-                # native handle/status/isolation 事实继续回写。
-                return
+                raise HostEvidenceValidationError((
+                    f"WORKER_OBSERVATION_PATH_MISSING:{worker_id}",
+                ))
             observation_path = (self.project_root / observation_ref).resolve()
             if (
                 observation_path == self.project_root
@@ -281,15 +359,19 @@ class HostExecutionAssembler(ResultFinalizationMixin):
                     f"WORKER_OBSERVATION_PATH_INVALID:{worker_id}",
                 ))
             try:
-                record = WorkerObservationRecord.from_dict(
-                    json.loads(observation_path.read_text(encoding="utf-8"))
+                raw_observation = load_native_worker_json(
+                    observation_path.read_text(encoding="utf-8")
                 )
+                if not isinstance(raw_observation, Mapping):
+                    raise TypeError("worker observation must be a JSON object")
+                record = WorkerObservationRecord.from_dict(raw_observation)
             except FileNotFoundError:
-                return
+                raise HostEvidenceValidationError((
+                    f"WORKER_OBSERVATION_MISSING:{worker_id}",
+                )) from None
             except (
                 OSError,
                 UnicodeDecodeError,
-                json.JSONDecodeError,
                 WorkerObservationContractError,
                 TypeError,
                 ValueError,
@@ -329,8 +411,13 @@ class HostExecutionAssembler(ResultFinalizationMixin):
         else:
             try:
                 private_artifact_bytes = outcome_path.read_bytes()
-                raw_business = json.loads(private_artifact_bytes.decode("utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                decoded_private_artifact = load_native_worker_json(
+                    private_artifact_bytes.decode("utf-8")
+                )
+                if not isinstance(decoded_private_artifact, Mapping):
+                    raise ValueError("private Worker artifact must be a JSON object")
+                raw_business = dict(decoded_private_artifact)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raw_business = None
                 private_artifact_violations = (
                     f"WORKER_BUSINESS_ARTIFACT_INVALID:{worker_id}",
@@ -457,7 +544,7 @@ class HostExecutionAssembler(ResultFinalizationMixin):
                 violations=private_artifact_violations,
                 execution_generation=generation,
                 fencing_token=fence,
-                source_path=outcome_path,
+                source_path=outcome_source_path,
             )
         outcome = NativeWorkerOutcome(
             worker_id=worker_id,
@@ -839,11 +926,7 @@ class HostExecutionAssembler(ResultFinalizationMixin):
         fingerprint = hashlib.sha256(
             _canonical_bytes(fingerprint_payload)
         ).hexdigest()
-        journal_path = (
-            self.project_root
-            / ".ae-state/host-runtime/outcomes"
-            / f"{message_id}.json"
-        )
+        journal_path = OutcomeJournal(self.project_root).path_for(message_id)
         existing = OutcomeRecoveryService.read_json(journal_path)
         if existing is not None:
             committed_result = existing.get("result")

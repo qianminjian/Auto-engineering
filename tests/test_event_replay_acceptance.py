@@ -34,15 +34,24 @@ def test_payload_tampering_is_detected_before_replay(tmp_path: Path) -> None:
     db_path = tmp_path / "events.db"
     state = EngineState(thread_id="thread-1")
     with SQLiteEventStore(db_path) as store:
-        event = LoopEvent.create(
-            thread_id="thread-1",
-            sequence=0,
-            event_type=LoopEventType.LOOP_INITIALIZED,
-            payload={"state": state.to_dict()},
-            correlation_id="thread-1",
-        )
+        events = [
+            LoopEvent.create(
+                thread_id="thread-1",
+                sequence=0,
+                event_type=LoopEventType.LOOP_INITIALIZED,
+                payload={"state": state.to_dict()},
+                correlation_id="thread-1",
+            ),
+            LoopEvent.create(
+                thread_id="thread-1",
+                sequence=1,
+                event_type=LoopEventType.ACTION_ISSUED,
+                payload={"action": _action("seed-action", 1, "architect")},
+                correlation_id="thread-1",
+            ),
+        ]
         store.commit_tick(
-            events=[event],
+            events=events,
             state=state,
             action=_action("seed-action", 1, "architect"),
         )

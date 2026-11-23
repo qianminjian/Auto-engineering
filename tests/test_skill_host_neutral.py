@@ -18,7 +18,10 @@ def test_skill_declares_codex_entry_and_current_cli_surface() -> None:
     assert "ae-run dev-loop --status --format json" in content
     assert "| 查看循环状态 | `ae-run status --format json` |" not in content
     assert "scripts/ae-run" not in content
-    assert "AE_HOST_PLATFORM=codex" in content
+    assert "AE_HOST_PLATFORM=<host-platform>" in content
+    assert "Codex 使用 `codex`" in content
+    assert "Claude Code 使用 `claude-code`" in content
+    assert "AE_HOST_PLATFORM=codex AE_HOST_ACTION_VIEW=compact" not in content
     for removed_command in (
         "/checkpoint",
         "/project-tdd",
@@ -41,6 +44,13 @@ def test_skill_is_host_and_model_neutral() -> None:
     ):
         assert platform_detail not in content
 
+
+def test_loop_entry_requires_executing_init_not_printing_a_command() -> None:
+    for path in (SKILL, DEV_LOOP):
+        content = path.read_text()
+        assert "必须真实调用宿主工具" in content
+        assert "不得只输出命令示例" in content
+
     assert "HostCapabilities" in content
     assert "宿主原生子代理能力" in content
 
@@ -53,6 +63,16 @@ def test_skill_handles_unavailable_subagent_capability_explicitly() -> None:
     assert "action.spawn.count" in content
     assert "action.spawn.parallel" in content
     assert "action.spawn.effort" in content
+
+
+def test_native_worker_tool_gets_launch_prompt_not_prompt_reference() -> None:
+    for content in (SKILL.read_text(), DEV_LOOP.read_text()):
+        normalized = " ".join(content.split())
+        assert "不得把 `spawn.invocations[i].prompt_ref` 当作原生 Worker 工具输入" in normalized
+        assert "fresh Worker 在自己的隔离上下文内读取 Prompt Artifact" in normalized
+        assert "native_launch_prompt" in normalized
+        assert "禁止指定 `isolation=worktree`" in normalized
+        assert "spawn.invocations[i].prompt_ref` 交给对应 fresh Worker" not in normalized
 
 
 def test_codex_skill_binds_native_spawn_tool_before_reporting_unavailable() -> None:
@@ -74,6 +94,18 @@ def test_host_contract_recovers_transient_agent_capacity_without_forgery() -> No
         assert "resource_wait" in content
         assert "重试一次" in content
         assert "原 active Action" in content
+
+
+def test_owner_termination_wait_yields_host_session_without_retrying() -> None:
+    """Owner-session recovery must hand control to the outer process boundary."""
+
+    for content in (SKILL.read_text(), DEV_LOOP.read_text()):
+        normalized = " ".join(content.split())
+        assert "wait_for_owner_termination_proof" in normalized
+        assert "立即结束当前宿主会话" in normalized
+        assert "由外层适配器在确认进程真实退出后" in normalized
+        assert "记录匹配的 `HostProcessExit`" in normalized
+        assert "不得等待 Worker、重复 resume、重启 Worker 或自行调用 `process_exit`" in normalized
 
 
 def test_skill_reclaims_every_completed_worker_before_next_action() -> None:
@@ -173,6 +205,15 @@ def test_host_contract_has_explicit_project_setup_driver_branch() -> None:
         assert "capability_only" in content
         assert "不得实现用户业务功能" in content
         assert "不得创建业务测试" in content
+
+
+def test_project_setup_creates_only_empty_source_roots() -> None:
+    """缺源码根时不能用业务占位文件冒充工程能力。"""
+
+    for content in (SKILL.read_text(), DEV_LOOP.read_text()):
+        assert "source_roots 缺失时只创建空源码目录" in content
+        assert "不得创建 `src/index.ts`" in content
+        assert "业务模块、占位/桩文件" in content
         assert "PEP 735" in content
         assert "src_paths" in content
         assert "路径数组" in content or "path array" in content
@@ -308,13 +349,13 @@ def test_python_cli_is_single_tick_boundary_not_long_running_coordinator() -> No
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "run_tick_step"
     )
-    tick_calls = [
+    tick_operations = [
         node for node in ast.walk(tick_step)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "tick"
+        and node.func.attr in {"tick", "tick_dict"}
     ]
-    assert len(tick_calls) == 1
+    assert len(tick_operations) == 1
 
 
 def test_plan_models_have_one_canonical_runtime_module() -> None:

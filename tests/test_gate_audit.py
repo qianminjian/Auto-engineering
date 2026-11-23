@@ -5,7 +5,7 @@
   - 空项目 → passed
   - P0 硬编码密钥 → failed
   - P1 TODO/FIXME → threshold-based fail
-  - P2 超长行/调试残留 → threshold-based fail
+  - P2 超长行/疑似调试输出 → threshold-based fail
   - 大文件检测
   - 跳过目录 (venv/.git/node_modules)
   - 自定义阈值
@@ -15,7 +15,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from auto_engineering.gates import audit as audit_module
 from auto_engineering.gates.audit import AuditFinding, AuditGate, finding_fingerprint
+from scripts import audit_static
 
 
 class TestAuditGateConstruction:
@@ -69,6 +71,24 @@ class TestAuditGateEmptyProject:
 
 
 class TestAuditGateP0Findings:
+    def test_static_silent_except_gate_detects_exception_tuple(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        source = tmp_path / "src"
+        source.mkdir()
+        (source / "bad.py").write_text(
+            "def foo():\n"
+            "    try:\n"
+            "        work()\n"
+            "    except (Exception, ValueError):\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(audit_static, "ROOT", tmp_path)
+        monkeypatch.setattr(audit_static, "SOURCE", source)
+
+        assert audit_static.audit_silent_except() == ["src/bad.py:4 静默吞异常"]
+
     def test_hardcoded_secret_in_py_file_fails(self, tmp_path: Path) -> None:
         """P0: 硬编码 API key → failed (max_p0=0)."""
         (tmp_path / "config.py").write_text(
@@ -79,6 +99,34 @@ class TestAuditGateP0Findings:
         assert verdict.passed is False
         assert "P0=" in verdict.message
         assert "硬编码密钥" in verdict.message
+
+    def test_hardcoded_secret_value_is_redacted_from_structured_evidence(
+        self, tmp_path: Path,
+    ) -> None:
+        secret_value = "f" * 32
+        (tmp_path / "config.py").write_text(
+            'API_KEY = "' + secret_value + '"\n', encoding="utf-8",
+        )
+
+        verdict = AuditGate().run(tmp_path)
+
+        assert verdict.details is not None
+        finding = verdict.details["findings"][0]
+        assert finding["evidence"] == "敏感值已隐藏"
+        assert secret_value not in repr((verdict.message, verdict.details))
+
+    def test_secret_is_redacted_from_other_findings_on_the_same_line(
+        self, tmp_path: Path,
+    ) -> None:
+        secret_value = "g" * 32
+        (tmp_path / "config.py").write_text(
+            '# TODO: API_KEY = "' + secret_value + '"\n', encoding="utf-8",
+        )
+
+        verdict = AuditGate().run(tmp_path)
+
+        assert verdict.details is not None
+        assert secret_value not in repr((verdict.message, verdict.details))
 
     def test_silent_except_fails(self, tmp_path: Path) -> None:
         """P0: 静默吞异常 (except 无 logger/raise) → failed."""
@@ -126,6 +174,40 @@ class TestAuditGateP1Findings:
         assert verdict.passed is True
         assert "P1=1" in verdict.message
 
+    def test_todo_in_string_literal_is_not_technical_debt(self, tmp_path: Path) -> None:
+        (tmp_path / "module.py").write_text(
+            'MESSAGE = "TODO: this is user-facing text, not a code comment"\n',
+            encoding="utf-8",
+        )
+
+        verdict = AuditGate().run(tmp_path)
+
+        assert verdict.passed is True
+        assert "P1=0" in verdict.message
+
+    def test_ordinary_prose_is_not_misclassified_as_commented_code(
+        self, tmp_path: Path,
+    ) -> None:
+        (tmp_path / "module.py").write_text(
+            "# from a project outside the repository, Python loads scripts.\n",
+            encoding="utf-8",
+        )
+
+        verdict = AuditGate().run(tmp_path)
+
+        assert verdict.passed is True
+        assert "注释掉的代码" not in verdict.message
+
+    def test_commented_import_remains_a_p1_finding(self, tmp_path: Path) -> None:
+        (tmp_path / "module.py").write_text(
+            "# from legacy.module import run\n", encoding="utf-8"
+        )
+
+        verdict = AuditGate(max_p1=1).run(tmp_path)
+
+        assert verdict.passed is True
+        assert "注释掉的代码" in verdict.message
+
     def test_multiple_todos_fail_at_threshold(self, tmp_path: Path) -> None:
         """>3 P1 → failed (default max_p1=3, 4 TODOs → fail)."""
         content = ""
@@ -148,13 +230,14 @@ class TestAuditGateP1Findings:
 
 class TestAuditGateP2Findings:
     def test_debug_print_is_p2(self, tmp_path: Path) -> None:
-        """P2: print() 残留."""
+        """裸 print 命中启发式时，告警应标明只是疑似调试输出。"""
         (tmp_path / "debug.py").write_text('print("hello")\n')
         gate = AuditGate()
         verdict = gate.run(tmp_path)
         # print 是 P2, 默认 max_p2=10 → 1 个 → passed
         assert verdict.passed is True
         assert "P2=" in verdict.message
+        assert "疑似调试输出: print()" in verdict.message
 
     def test_long_line_is_p2(self, tmp_path: Path) -> None:
         """P2: 超长行 (>120 字符)."""
@@ -164,6 +247,15 @@ class TestAuditGateP2Findings:
         verdict = gate.run(tmp_path)
         assert verdict.passed is True
         assert "超长行" in verdict.message
+
+    def test_console_log_finding_is_labeled_as_heuristic(self, tmp_path: Path) -> None:
+        (tmp_path / "app.js").write_text("console.log('hello')\n")
+        verdict = AuditGate().run(tmp_path)
+        assert verdict.details is not None
+        assert any(
+            finding["description"] == "疑似调试输出: console.log/debug/warn"
+            for finding in verdict.details["findings"]
+        )
 
 
 class TestAuditGateSkipDirs:
@@ -247,6 +339,38 @@ class TestAuditGateLargeFiles:
         gate = AuditGate(include_large_files=False)
         verdict = gate.run(tmp_path)
         assert "大文件" not in verdict.message
+
+    def test_unreadable_source_fails_and_is_not_counted_as_scanned(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+    ) -> None:
+        (tmp_path / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+        monkeypatch.setattr(
+            audit_module,
+            "read_file_with_status",
+            lambda *_args, **_kwargs: (None, "read_failed"),
+        )
+
+        verdict = AuditGate().run(tmp_path)
+
+        assert verdict.passed is False
+        assert verdict.details["files_scanned"] == 0
+        assert verdict.details["unscanned_files"] == [
+            {"file": "module.py", "reason": "read_failed"},
+        ]
+
+    def test_oversized_source_fails_closed(self, tmp_path: Path, monkeypatch) -> None:
+        (tmp_path / "module.py").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(audit_module, "_MAX_FILE_MB", 0)
+
+        verdict = AuditGate().run(tmp_path)
+
+        assert verdict.passed is False
+        assert verdict.details["files_scanned"] == 0
+        assert verdict.details["unscanned_files"] == [
+            {"file": "module.py", "reason": "size_limit_exceeded"},
+        ]
 
 
 class TestAuditGateMessageFormat:
@@ -385,6 +509,10 @@ class TestAuditRegexSelfTest:
         from auto_engineering.gates.audit import _COMMENTED_CODE_PY
         assert _COMMENTED_CODE_PY.search("# def old_func():\n")  # 正例: 注释掉的 def
         assert _COMMENTED_CODE_PY.search("    # return None\n")
+        assert _COMMENTED_CODE_PY.search("# from legacy.module import run\n")
+        assert not _COMMENTED_CODE_PY.search(
+            "# from a project outside the repository, Python loads scripts.\n"
+        )
         assert not _COMMENTED_CODE_PY.search("# 这是一段正常的中文说明注释\n")  # 反例
 
     def test_commented_code_js(self) -> None:

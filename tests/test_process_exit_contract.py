@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from hashlib import sha256
 from io import StringIO
 from pathlib import Path
@@ -11,12 +14,14 @@ import pytest
 
 from auto_engineering.host.outcome_recovery import OutcomeRecoveryService
 from auto_engineering.host.process_exit import (
+    _adapter_owned_before_host_start,
     _last_json_object,
     _stream_termination_reason,
     _termination_reason,
     _termination_reason_from_value,
     main,
 )
+from auto_engineering.host.process_identity import process_start_identity
 from auto_engineering.host.runtime_driver import (
     HostRunLease,
     HostRunLeaseStore,
@@ -43,6 +48,19 @@ def _save_lease(root: Path, *, session_id: str = "session-1") -> None:
             fencing_token=fencing_token_for("action-1", session_id, 1),
         )
     )
+
+
+def _prove_adapter_observed_exit(project_root: Path) -> None:
+    lock_dir = project_root / ".ae-state/host-runtime/.adapter-lock"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    host = subprocess.Popen([sys.executable, "-c", "pass"])
+    host.wait(timeout=5)
+    owner_pid = os.getpid()
+    owner_identity = process_start_identity(owner_pid)
+    assert owner_identity is not None
+    (lock_dir / "owner.pid").write_text(str(owner_pid), encoding="ascii")
+    (lock_dir / "owner.identity").write_text(owner_identity, encoding="ascii")
+    (lock_dir / "host.pid").write_text(str(host.pid), encoding="ascii")
 
 
 def test_last_json_object_chooses_last_object_and_fails_closed(tmp_path: Path) -> None:
@@ -116,6 +134,58 @@ def test_process_exit_without_lease_is_a_noop_response(tmp_path: Path) -> None:
     }
 
 
+def test_pre_host_interrupt_requires_current_adapter_lock_and_no_host_pid(
+    tmp_path: Path,
+) -> None:
+    lock_dir = tmp_path / ".ae-state/host-runtime/.adapter-lock"
+    lock_dir.mkdir(parents=True)
+    adapter_pid = os.getpid()
+    (lock_dir / "owner.pid").write_text(str(adapter_pid), encoding="ascii")
+    adapter_identity = process_start_identity(adapter_pid)
+    assert adapter_identity is not None
+    (lock_dir / "owner.identity").write_text(adapter_identity, encoding="ascii")
+    assert _adapter_owned_before_host_start(tmp_path)
+
+    (lock_dir / "host.pid").write_text("12345", encoding="ascii")
+    assert not _adapter_owned_before_host_start(tmp_path)
+
+    (lock_dir / "host.pid").unlink()
+    (lock_dir / "owner.pid").unlink()
+    assert not _adapter_owned_before_host_start(tmp_path)
+
+
+def test_process_exit_records_interruption_before_host_start(
+    tmp_path: Path,
+) -> None:
+    _save_lease(tmp_path)
+    lock_dir = tmp_path / ".ae-state/host-runtime/.adapter-lock"
+    lock_dir.mkdir(parents=True)
+    (lock_dir / "owner.pid").write_text(str(os.getpid()), encoding="ascii")
+    owner_identity = process_start_identity(os.getpid())
+    assert owner_identity is not None
+    (lock_dir / "owner.identity").write_text(owner_identity, encoding="ascii")
+    host_output = tmp_path / "host.jsonl"
+    host_output.write_text("", encoding="utf-8")
+    output = StringIO()
+
+    assert main(
+        [
+            "--project-root", str(tmp_path),
+            "--host-output", str(host_output),
+            "--exit-code", "130",
+            "--reason-code", "HOST_PROCESS_INTERRUPTED",
+            "--before-host-start",
+        ],
+        stdout=output,
+    ) == 0
+
+    assert HostRunLeaseStore(tmp_path).load() is None
+    report = next(
+        (tmp_path / ".ae-state/host-runtime/stop-reports").glob("*.json")
+    )
+    assert json.loads(report.read_text(encoding="utf-8"))["reason_code"] == "HOST_PROCESS_INTERRUPTED"
+
+
 def test_process_exit_preserves_lease_only_when_explicitly_requested(
     tmp_path: Path,
 ) -> None:
@@ -125,6 +195,7 @@ def test_process_exit_preserves_lease_only_when_explicitly_requested(
         json.dumps({"type": "result", "session_id": "session-1"}) + "\n",
         encoding="utf-8",
     )
+    _prove_adapter_observed_exit(tmp_path)
     output = StringIO()
 
     assert main(
@@ -183,6 +254,13 @@ def _write_journal(tmp_path: Path, message_id: str, journal: dict[str, object]) 
 
 def test_outcome_recovery_restores_committed_result_and_outcomes(tmp_path: Path) -> None:
     action = _recovery_action()
+    outcomes = [{"worker_id": "developer-0"}]
+    outcomes_fingerprint = sha256(
+        _canonical_bytes({
+            "action_message_id": "action-recovery",
+            "outcomes": outcomes,
+        })
+    ).hexdigest()
     result = {
         "message_type": "result",
         "causation_id": "action-recovery",
@@ -199,7 +277,8 @@ def test_outcome_recovery_restores_committed_result_and_outcomes(tmp_path: Path)
             "status": "committed",
             "action_message_id": "action-recovery",
             "result": result,
-            "outcomes": [{"worker_id": "developer-0"}],
+            "outcomes": outcomes,
+            "outcomes_fingerprint": outcomes_fingerprint,
         },
     )
 
@@ -212,8 +291,45 @@ def test_outcome_recovery_restores_committed_result_and_outcomes(tmp_path: Path)
     assert restored == result
     assert json.loads((tmp_path / "result.json").read_text()) == result
     assert json.loads((tmp_path / "outcomes.json").read_text()) == {
-        "outcomes": [{"worker_id": "developer-0"}]
+        "outcomes": outcomes
     }
+
+
+@pytest.mark.parametrize("fingerprint", [None, "0" * 64])
+def test_outcome_recovery_rejects_committed_outcomes_without_matching_fingerprint(
+    tmp_path: Path,
+    fingerprint: str | None,
+) -> None:
+    action = _recovery_action("action-corrupt-fingerprint")
+    outcomes = [{"worker_id": "developer-0"}]
+    result = {
+        "message_type": "result",
+        "causation_id": "action-corrupt-fingerprint",
+        "thread_id": "thread-recovery",
+        "stage": "developer",
+        "tick": 3,
+        "spawned": True,
+    }
+    journal: dict[str, object] = {
+        "schema_version": "1.1",
+        "status": "committed",
+        "action_message_id": "action-corrupt-fingerprint",
+        "result": result,
+        "outcomes": outcomes,
+    }
+    if fingerprint is not None:
+        journal["outcomes_fingerprint"] = fingerprint
+    _write_journal(tmp_path, "action-corrupt-fingerprint", journal)
+
+    with pytest.raises(HostEvidenceValidationError, match="OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT"):
+        _recovery_service(tmp_path).restore_committed_result_to_file(
+            action=action,
+            result_path=Path("result.json"),
+            outcomes_path=Path("outcomes.json"),
+        )
+
+    assert not (tmp_path / "result.json").exists()
+    assert not (tmp_path / "outcomes.json").exists()
 
 
 def test_outcome_recovery_handles_prepared_rejected_and_missing_journal_states(
@@ -245,6 +361,7 @@ def test_outcome_recovery_handles_prepared_rejected_and_missing_journal_states(
         "action-prepared",
         {
             "status": "assembly_rejected",
+            "schema_version": "1.0",
             "action_message_id": "action-prepared",
             "outcomes": [{"worker_id": "worker-1"}],
         },
@@ -259,6 +376,7 @@ def test_outcome_recovery_handles_prepared_rejected_and_missing_journal_states(
         "action-prepared",
         {
             "status": "rejected",
+            "schema_version": "1.0",
             "action_message_id": "action-prepared",
             "outcomes": [{"worker_id": "worker-2"}],
         },
@@ -287,6 +405,27 @@ def test_outcome_recovery_rejects_malformed_journal_identity(
         _recovery_service(tmp_path).restore_committed_result_to_file(
             action=action, result_path=Path("result.json")
         )
+
+
+@pytest.mark.parametrize("status", ["future_state", None])
+def test_outcome_recovery_rejects_unknown_journal_status(
+    tmp_path: Path, status: str | None
+) -> None:
+    action = _recovery_action("action-unknown-status")
+    journal: dict[str, object] = {"action_message_id": "action-unknown-status"}
+    if status is not None:
+        journal["status"] = status
+    _write_journal(tmp_path, "action-unknown-status", journal)
+
+    with pytest.raises(HostEvidenceValidationError, match="OUTCOME_JOURNAL_STATUS_INVALID"):
+        _recovery_service(tmp_path).restore_committed_result_to_file(
+            action=action,
+            result_path=Path("result.json"),
+            outcomes_path=Path("outcomes.json"),
+        )
+
+    assert not (tmp_path / "result.json").exists()
+    assert not (tmp_path / "outcomes.json").exists()
 
 
 def test_outcome_recovery_authoritative_outcomes_checks_identity_and_fingerprint() -> None:
@@ -367,7 +506,6 @@ def test_outcome_recovery_rejects_missing_action_identity_and_rejected_without_o
         {
             "status": "rejected",
             "action_message_id": "action-rejected-missing",
-            "outcomes": "invalid",
         },
     )
     with pytest.raises(HostEvidenceValidationError, match="OUTCOME_JOURNAL_OUTCOMES_MISSING"):
@@ -430,6 +568,71 @@ def test_outcome_recovery_rejects_result_and_output_path_escapes(
             result_path=Path("result.json"),
             outcomes_path=Path("../outside-outcomes.json"),
         )
+
+
+@pytest.mark.parametrize(
+    ("linked_output", "error_code"),
+    [
+        ("result.json", "RESULT_OUTPUT_PATH_SYMLINK"),
+        ("outcomes.json", "OUTCOMES_OUTPUT_PATH_SYMLINK"),
+    ],
+)
+def test_outcome_recovery_does_not_overwrite_a_business_file_through_symlink(
+    tmp_path: Path, linked_output: str, error_code: str
+) -> None:
+    message_id = "action-linked-output"
+    action = _recovery_action(message_id)
+    result = {
+        "message_type": "result",
+        "causation_id": message_id,
+        "thread_id": "thread-recovery",
+        "stage": "developer",
+        "tick": 3,
+        "spawned": True,
+    }
+    _write_journal(
+        tmp_path,
+        message_id,
+        {
+            "status": "committed",
+            "schema_version": "1.0",
+            "action_message_id": message_id,
+            "result": result,
+            "outcomes": [],
+        },
+    )
+    business_file = tmp_path / "business.py"
+    business_file.write_text("BUSINESS_SENTINEL", encoding="utf-8")
+    (tmp_path / linked_output).symlink_to(business_file.name)
+
+    with pytest.raises(HostEvidenceValidationError, match=error_code):
+        _recovery_service(tmp_path).restore_committed_result_to_file(
+            action=action,
+            result_path=Path("result.json"),
+            outcomes_path=Path("outcomes.json"),
+        )
+
+    assert business_file.read_text(encoding="utf-8") == "BUSINESS_SENTINEL"
+    assert not (tmp_path / ("outcomes.json" if linked_output == "result.json" else "result.json")).exists()
+
+
+def test_outcome_recovery_rejects_symlinked_parent_for_outcomes_write(
+    tmp_path: Path,
+) -> None:
+    business_dir = tmp_path / "src"
+    business_dir.mkdir()
+    business_file = business_dir / "outcomes.json"
+    business_file.write_text("BUSINESS_SENTINEL", encoding="utf-8")
+    (tmp_path / "host-work").symlink_to(business_dir.name, target_is_directory=True)
+
+    with pytest.raises(
+        HostEvidenceValidationError, match="OUTCOMES_OUTPUT_PATH_SYMLINK"
+    ):
+        _recovery_service(tmp_path).write_outcomes_file(
+            Path("host-work/outcomes.json"), []
+        )
+
+    assert business_file.read_text(encoding="utf-8") == "BUSINESS_SENTINEL"
 
 
 def test_outcome_recovery_authoritative_outcomes_rejects_bad_shapes() -> None:

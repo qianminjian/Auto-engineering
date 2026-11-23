@@ -39,7 +39,9 @@ class TestSafetyGateNewPatterns:
             'OPENAI_KEY = "sk-1234567890abcdef1234567890abcdef"\n',
             encoding="utf-8",
         )
-        assert _scan_dir(tmp_path) == []
+        findings, unscanned = _scan_dir(tmp_path)
+        assert findings == []
+        assert unscanned == []
 
     def test_skips_installed_plugin_runtime(self, tmp_path: Path) -> None:
         plugin_dir = tmp_path / ".ae-plugin" / "auto_engineering"
@@ -48,7 +50,9 @@ class TestSafetyGateNewPatterns:
             'OPENAI_KEY = "sk-1234567890abcdef1234567890abcdef"\n',
             encoding="utf-8",
         )
-        assert _scan_dir(tmp_path) == []
+        findings, unscanned = _scan_dir(tmp_path)
+        assert findings == []
+        assert unscanned == []
 
     # ============================================================
     # 1. Anthropic-style API Key (sk-...)

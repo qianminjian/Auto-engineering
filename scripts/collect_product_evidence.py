@@ -5,11 +5,18 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from auto_engineering.host.attempt_manifest import attempt_manifest_path
+from auto_engineering.host.outcome_journal import (
+    OutcomeJournal,
+    OutcomeJournalTransitionError,
+)
+from auto_engineering.host.outcome_repair_metrics import manual_reopen_count
 from auto_engineering.host.path_contract import (
     action_key_for,
     worker_native_result_path,
@@ -25,13 +32,42 @@ from auto_engineering.host.usage_attestation import (
 from auto_engineering.host.worker_artifact_repair import (
     bound_native_result_path_is_valid,
 )
+from auto_engineering.host.worker_observation import (
+    WorkerObservationContract,
+    WorkerObservationContractError,
+    WorkerObservationRecord,
+    observation_relative_path,
+)
 from auto_engineering.loop.event_store import SQLiteEventStore
 from auto_engineering.metrics.event_projection import usage_records_from_events
 from auto_engineering.metrics.usage import UsageRecord
+from scripts.business_gate_contract import (
+    BusinessGateContractError,
+    validate_business_gate_commands,
+)
+from scripts.canary_recovery import (
+    CanaryRecoveryError,
+    journal_recovery_candidates,
+    validate_terminal_event_order,
+)
+from scripts.event_store_paths import (
+    EventStorePathError,
+    project_event_store_path,
+)
+from scripts.evidence_outputs import (
+    prepare_evidence_output_paths,
+    write_json_output,
+)
+from scripts.installation_registry import (
+    InstallationRegistryError,
+    probe_installed_plugin,
+)
 from scripts.product_acceptance import (
-    _RECOVERY_METHOD_STATUS,
     DEFAULT_CLAUDE_COST_LIMIT_USD,
+    ProductAcceptanceError,
+    _event_stream_digest,
     _read_candidate_build_info,
+    _read_design_decision_evidence,
     _validate_cost_limit,
 )
 
@@ -41,10 +77,6 @@ class EvidenceCollectionError(ValueError):
 
 
 _REQUIRED_BUSINESS_GATES = ("typecheck", "unit_test", "build")
-_RECOVERY_STATUSES = {
-    "worker_outcomes_committed",
-    "native_outcomes_ready",
-}
 
 
 def _read_business_evidence(
@@ -52,6 +84,7 @@ def _read_business_evidence(
     *,
     project_root: Path,
     build_id: str,
+    content_sha256: str,
 ) -> dict[str, Any]:
     """读取并绑定独立业务验收报告；裸布尔值不再是验收事实。"""
 
@@ -75,6 +108,26 @@ def _read_business_evidence(
     gates = payload.get("gates")
     if not isinstance(gates, dict) or not set(_REQUIRED_BUSINESS_GATES).issubset(gates):
         raise EvidenceCollectionError("BUSINESS_GATE_INCOMPLETE")
+    commands: dict[str, list[str]] = {}
+    for name, item in gates.items():
+        command = item.get("command") if isinstance(item, dict) else None
+        if (
+            name in _REQUIRED_BUSINESS_GATES
+            and isinstance(command, list)
+            and all(isinstance(part, str) for part in command)
+        ):
+            commands[name] = command
+    try:
+        validate_business_gate_commands(commands)
+    except BusinessGateContractError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+    gate_source = payload.get("gate_source")
+    if gate_source != {
+        "project": "auto-engineering",
+        "build_id": build_id,
+        "content_sha256": content_sha256,
+    }:
+        raise EvidenceCollectionError("BUSINESS_GATE_SOURCE_INVALID")
     normalized_gates: dict[str, dict[str, Any]] = {}
     for gate in _REQUIRED_BUSINESS_GATES:
         item = gates.get(gate)
@@ -118,6 +171,7 @@ def _read_business_evidence(
         "schema_version": "1.0",
         "scenario_id": payload.get("scenario_id"),
         "build_id": build_id,
+        "gate_source": gate_source,
         "gates": normalized_gates,
         "final_verdict": "pass",
         "source": {
@@ -129,9 +183,12 @@ def _read_business_evidence(
 
 
 def _read_loop_facts(project_root: Path) -> tuple[str, list[dict[str, Any]]]:
-    database = project_root / ".ae-state" / "events.db"
     try:
-        with SQLiteEventStore(database) as event_store:
+        database = project_event_store_path(project_root)
+    except EventStorePathError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+    try:
+        with SQLiteEventStore(database, read_only=True) as event_store:
             threads = event_store.thread_ids()
             if len(threads) != 1:
                 raise EvidenceCollectionError("EVENT_THREAD_INVALID")
@@ -142,6 +199,7 @@ def _read_loop_facts(project_root: Path) -> tuple[str, list[dict[str, Any]]]:
         raise EvidenceCollectionError("EVENT_STORE_UNREADABLE") from exc
     return threads[0], [
         {
+            "sequence": event.sequence,
             "thread_id": event.thread_id,
             "event_type": event.event_type.value,
             "causation_id": event.causation_id,
@@ -186,6 +244,97 @@ def _read_runtime_preflight(
             "path": preflight_path.relative_to(root).as_posix(),
             "sha256": hashlib.sha256(raw).hexdigest(),
             "bytes": len(raw),
+        },
+    }
+
+
+def _read_project_start_evidence(
+    project_root: Path,
+    *,
+    runtime_preflight: dict[str, Any],
+) -> dict[str, Any]:
+    """读取适配器在首次 runner bootstrap 前捕获的新项目证明。"""
+
+    root = project_root.resolve()
+    relative_path = ".ae-state/product-evidence/project-start.json"
+    state_root = root / ".ae-state"
+    evidence_root = state_root / "product-evidence"
+    path = root / relative_path
+    if (
+        state_root.is_symlink()
+        or evidence_root.is_symlink()
+        or path.is_symlink()
+        or not path.is_file()
+        or not path.resolve().is_relative_to(root)
+    ):
+        raise EvidenceCollectionError("PROJECT_START_EVIDENCE_MISSING")
+    try:
+        raw = path.read_bytes()
+        payload = json.loads(raw.decode("utf-8"))
+        identity_path = root / runtime_preflight["source"]["path"]
+        identity_mtime = identity_path.stat().st_mtime
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise EvidenceCollectionError("PROJECT_START_EVIDENCE_INVALID") from exc
+    captured_at = payload.get("captured_at_epoch") if isinstance(payload, dict) else None
+    run_nonce = payload.get("run_nonce") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {
+            "schema_version", "state_root_preexisting", "captured_at_epoch",
+            "run_nonce",
+        }
+        or payload.get("schema_version") != "2.0"
+        or payload.get("state_root_preexisting") is not False
+        or isinstance(captured_at, bool)
+        or not isinstance(captured_at, int)
+        or captured_at <= 0
+        or captured_at > identity_mtime + 1
+        or not isinstance(run_nonce, str)
+        or re.fullmatch(r"[0-9a-f]{32}", run_nonce) is None
+    ):
+        raise EvidenceCollectionError("PROJECT_START_EVIDENCE_INVALID")
+    receipt_relative_path = ".ae-state/product-evidence/adapter-run.json"
+    receipt_path = root / receipt_relative_path
+    if (
+        receipt_path.is_symlink()
+        or not receipt_path.is_file()
+        or not receipt_path.resolve().is_relative_to(root)
+    ):
+        raise EvidenceCollectionError("ADAPTER_RUN_RECEIPT_MISSING")
+    try:
+        receipt_raw = receipt_path.read_bytes()
+        receipt = json.loads(receipt_raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EvidenceCollectionError("ADAPTER_RUN_RECEIPT_INVALID") from exc
+    finished_at = receipt.get("finished_at_epoch") if isinstance(receipt, dict) else None
+    receipt_started_at = receipt.get("started_at_epoch") if isinstance(receipt, dict) else None
+    exit_code = receipt.get("exit_code") if isinstance(receipt, dict) else None
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != {
+            "schema_version", "run_nonce", "started_at_epoch",
+            "finished_at_epoch", "exit_code",
+        }
+        or receipt.get("schema_version") != "1.0"
+        or receipt.get("run_nonce") != run_nonce
+        or isinstance(receipt_started_at, bool)
+        or receipt_started_at != captured_at
+        or isinstance(finished_at, bool)
+        or not isinstance(finished_at, int)
+        or finished_at < captured_at
+        or isinstance(exit_code, bool)
+        or not isinstance(exit_code, int)
+        or exit_code != 0
+    ):
+        raise EvidenceCollectionError("ADAPTER_RUN_RECEIPT_INVALID")
+    return {
+        "path": relative_path,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+        "run_receipt": {
+            "path": receipt_relative_path,
+            "sha256": hashlib.sha256(receipt_raw).hexdigest(),
+            "bytes": len(receipt_raw),
         },
     }
 
@@ -318,6 +467,24 @@ def _native_result_manifest(
     return manifest
 
 
+def _manual_protocol_repair_count(
+    project_root: Path,
+    actions: Sequence[dict[str, Any]],
+) -> int:
+    """统计 OutcomeJournal 明确记录的人工 assembly repair reopen。"""
+
+    message_ids: list[str] = []
+    for action in actions:
+        message_id = action.get("message_id")
+        if not isinstance(message_id, str) or not message_id:
+            raise EvidenceCollectionError("OUTCOME_JOURNAL_ACTION_ID_INVALID")
+        message_ids.append(message_id)
+    try:
+        return manual_reopen_count(OutcomeJournal(project_root), message_ids)
+    except OutcomeJournalTransitionError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+
+
 def _discover_native_result_path(
     project_root: Path,
     *,
@@ -363,65 +530,84 @@ def _runtime_build_id(action: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _validate_action_build_ids(
+    actions: list[dict[str, Any]],
+    expected_build_id: str,
+    *,
+    error_prefix: str,
+) -> None:
+    """Every Action must identify the candidate; matching peers cannot hide gaps."""
+    for action in actions:
+        action_build_id = _runtime_build_id(action)
+        if action_build_id is None:
+            raise EvidenceCollectionError(f"{error_prefix}_MISSING")
+        if action_build_id != expected_build_id:
+            raise EvidenceCollectionError(f"{error_prefix}_MISMATCH")
+
+
 def _journal_recovery_candidates(
     root: Path,
     actions: list[dict[str, Any]],
+    accepted_results: dict[str, tuple[str, int]],
+    rejection_facts: dict[str, list[dict[str, Any]]],
 ) -> list[tuple[str, str, str]]:
-    """读取宿主无关 Action 对应的 Outcome Journal 修复事实。
-
-    EventStore 只保存 canonical Action，不应嵌入宿主投影的
-    ``host_execution.recovery``。同 Action 的 Coordinator 修复则由
-    Outcome Journal 的 accepted + rejection_history 事实证明。
-    """
-
-    outcome_root = root / ".ae-state" / "host-runtime" / "outcomes"
-    candidates: list[tuple[str, str, str]] = []
-    for action in actions:
-        action_id = action.get("message_id")
-        if not isinstance(action_id, str) or not action_id:
-            continue
-        if not isinstance(action.get("spawn"), dict):
-            continue
-        journal_path = outcome_root / f"{action_id}.json"
-        try:
-            journal = json.loads(journal_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        history = journal.get("rejection_history") if isinstance(journal, dict) else None
-        if (
-            isinstance(journal, dict)
-            and journal.get("status") == "accepted"
-            and isinstance(history, list)
-            and history
-            and all(isinstance(item, dict) for item in history)
-        ):
-            candidates.append((action_id, "coordinator_repair", "worker_outcomes_committed"))
-    return candidates
+    try:
+        return journal_recovery_candidates(
+            root, actions, accepted_results, rejection_facts,
+        )
+    except CanaryRecoveryError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
 
 
 def _read_canary_evidence(
     project_root: Path,
     *,
     build_id: str,
+    host: str,
+    reject_unexpected_stops: bool = False,
 ) -> dict[str, Any]:
-    """从独立 L3 项目事实推导阶段和一次恢复，不读取 L4 业务报告。"""
+    """从 Loop 事实推导阶段、恢复和真实宿主 Worker 观察，不读取 L4 报告。"""
 
     root = project_root.resolve()
     thread_id, facts = _read_loop_facts(root)
+    try:
+        validate_terminal_event_order([fact["event_type"] for fact in facts])
+    except CanaryRecoveryError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+    if reject_unexpected_stops and (
+        any(fact["event_type"] == "LoopFailed" for fact in facts)
+        or _unexpected_stop_report_count(root) > 0
+    ):
+        raise EvidenceCollectionError("CANARY_UNEXPECTED_STOP")
     actions = _action_facts(facts)
-    accepted_action_ids = {
-        fact["causation_id"]
-        for fact in facts
-        if fact["event_type"] == "ResultAccepted"
-        and isinstance(fact.get("causation_id"), str)
-    }
-    build_ids = {
-        action_build_id
-        for action in actions
-        if (action_build_id := _runtime_build_id(action))
-    }
-    if build_ids != {build_id}:
-        raise EvidenceCollectionError("CANARY_BUILD_ID_MISMATCH")
+    accepted_results: dict[str, tuple[str, int]] = {}
+    conflicting_result_ids: set[str] = set()
+    rejection_facts: dict[str, list[dict[str, Any]]] = {}
+    for fact in facts:
+        if fact["event_type"] == "ResultRejectionRecorded":
+            action_id = fact.get("causation_id")
+            if isinstance(action_id, str):
+                rejection_facts.setdefault(action_id, []).append(fact)
+            continue
+        if fact["event_type"] != "ResultAccepted":
+            continue
+        action_id = fact.get("causation_id")
+        payload = fact.get("payload")
+        result_id = payload.get("result_message_id") if isinstance(payload, dict) else None
+        if not isinstance(action_id, str) or not action_id or not isinstance(result_id, str) or not result_id:
+            continue
+        sequence = fact.get("sequence")
+        if not isinstance(sequence, int) or isinstance(sequence, bool):
+            continue
+        previous_result = accepted_results.get(action_id)
+        if previous_result is not None and previous_result[0] != result_id:
+            conflicting_result_ids.add(action_id)
+        accepted_results[action_id] = (result_id, sequence)
+    for action_id in conflicting_result_ids:
+        accepted_results.pop(action_id, None)
+    _validate_action_build_ids(
+        actions, build_id, error_prefix="CANARY_BUILD_ID",
+    )
     stages = sorted({
         stage
         for action in actions
@@ -430,56 +616,167 @@ def _read_canary_evidence(
     if not {"architect", "developer", "critic"}.issubset(stages):
         raise EvidenceCollectionError("CANARY_STAGES_INCOMPLETE")
 
-    candidates: list[tuple[str, str, str]] = []
+    try:
+        expected_contract = WorkerObservationContract.for_platform(host)
+    except WorkerObservationContractError as exc:
+        raise EvidenceCollectionError("CANARY_HOST_INVALID") from exc
+    canary_native_result_manifest = _native_result_manifest(root, actions)
+    native_results_by_identity = {
+        (item.get("action_message_id"), item.get("worker_id")): item
+        for item in canary_native_result_manifest
+        if isinstance(item, dict)
+    }
+    worker_observations: list[dict[str, Any]] = []
     for action in actions:
-        host_execution = action.get("host_execution")
-        recovery = (
-            host_execution.get("recovery")
-            if isinstance(host_execution, dict)
-            else None
-        )
-        if not isinstance(recovery, dict):
+        spawn = action.get("spawn")
+        if not isinstance(spawn, dict):
             continue
-        status = recovery.get("status")
         action_id = action.get("message_id")
-        method = next(
-            (
-                key
-                for key, value in _RECOVERY_METHOD_STATUS.items()
-                if value == status
-            ),
-            None,
-        )
+        if not isinstance(action_id, str) or not action_id:
+            raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_BINDING_INVALID")
+        invocations = spawn.get("invocations")
+        if not isinstance(invocations, list) or not invocations:
+            raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_BINDING_INVALID")
+        invocation_ids = [
+            item.get("worker_id") for item in invocations if isinstance(item, dict)
+        ]
+        journal_path = root / ".ae-state" / "host-runtime" / "outcomes" / f"{action_id}.json"
+        try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise EvidenceCollectionError("CANARY_WORKER_OUTCOME_BINDING_INVALID") from exc
+        outcomes = journal.get("outcomes") if isinstance(journal, dict) else None
         if (
-            isinstance(action_id, str)
-            and action_id
-            and action_id in accepted_action_ids
-            and isinstance(method, str)
-            and recovery.get("spawn_permitted") is False
-            and status in _RECOVERY_STATUSES
+            not isinstance(journal, dict)
+            or journal.get("status") != "accepted"
+            or not isinstance(outcomes, list)
         ):
-            candidates.append((action_id, method, status))
+            raise EvidenceCollectionError("CANARY_WORKER_OUTCOME_BINDING_INVALID")
+        worker_ids = [
+            item.get("worker_id") for item in outcomes if isinstance(item, dict)
+        ]
+        if (
+            len(invocation_ids) != len(invocations)
+            or any(not isinstance(item, str) or not item for item in invocation_ids)
+            or len(set(invocation_ids)) != len(invocation_ids)
+            or len(worker_ids) != len(outcomes)
+            or any(not isinstance(item, str) or not item for item in worker_ids)
+            or len(set(worker_ids)) != len(worker_ids)
+            or set(invocation_ids) != set(worker_ids)
+            or len(outcomes) != len(invocation_ids)
+        ):
+            raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_BINDING_INVALID")
+        for outcome in outcomes:
+            worker_id = outcome.get("worker_id")
+            generation = outcome.get("execution_generation")
+            fence = outcome.get("fencing_token")
+            native_handle = outcome.get("native_worker_handle")
+            if (
+                not isinstance(worker_id, str)
+                or not isinstance(generation, int)
+                or isinstance(generation, bool)
+                or generation < 1
+                or not isinstance(fence, str)
+                or not fence
+                or not isinstance(native_handle, str)
+                or not native_handle
+                or outcome.get("status") != "completed"
+            ):
+                raise EvidenceCollectionError("CANARY_WORKER_OUTCOME_BINDING_INVALID")
+            try:
+                expected_path = observation_relative_path(
+                    action_id, worker_id, generation,
+                ).as_posix()
+            except (TypeError, WorkerObservationContractError) as exc:
+                raise EvidenceCollectionError(
+                    "CANARY_WORKER_OBSERVATION_BINDING_INVALID"
+                ) from exc
+            observation_file = (root / expected_path).resolve()
+            if not observation_file.is_relative_to(root) or not observation_file.is_file():
+                raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_MISSING")
+            try:
+                raw_observation = observation_file.read_bytes()
+                parsed = json.loads(raw_observation.decode("utf-8"))
+                record = WorkerObservationRecord.from_dict(parsed)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                    WorkerObservationContractError) as exc:
+                raise EvidenceCollectionError(
+                    "CANARY_WORKER_OBSERVATION_INVALID"
+                ) from exc
+            if (
+                record.action_message_id != action_id
+                or record.worker_id != worker_id
+                or record.execution_generation != generation
+                or record.fencing_token != fence
+                or record.native_worker_handle != native_handle
+                or record.native_status != "completed"
+                or not record.owner_known
+                or (host == "claude-code" and record.wait_attempt != 0)
+            ):
+                raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_BINDING_INVALID")
+            native_manifest_item = native_results_by_identity.get((action_id, worker_id))
+            if native_manifest_item is not None and native_manifest_item.get("path") != (
+                worker_native_result_path(action_id, worker_id, generation)
+            ):
+                raise EvidenceCollectionError("CANARY_WORKER_NATIVE_RESULT_BINDING_INVALID")
+            worker_observations.append({
+                "action_message_id": action_id,
+                "worker_id": worker_id,
+                "execution_generation": generation,
+                "fencing_token": fence,
+                "path": expected_path,
+                "sha256": hashlib.sha256(raw_observation).hexdigest(),
+                "bytes": len(raw_observation),
+                "native_status": record.native_status,
+                "wait_attempt": record.wait_attempt,
+            })
+    if not worker_observations:
+        raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_MISSING")
+    wait_verified = host != "codex" or any(
+        item["native_status"] == "completed" and item["wait_attempt"] >= 2
+        for item in worker_observations
+    )
+    if not wait_verified:
+        raise EvidenceCollectionError("CANARY_WAIT_NOT_OBSERVED")
+
+    candidates = _journal_recovery_candidates(
+        root, actions, accepted_results, rejection_facts,
+    )
     if not candidates:
-        candidates = _journal_recovery_candidates(root, actions)
-    if len(candidates) != 1:
-        raise EvidenceCollectionError("CANARY_RECOVERY_NOT_UNIQUE")
-    action_id, method, projection_status = candidates[0]
-    with SQLiteEventStore(root / ".ae-state" / "events.db") as event_store:
+        raise EvidenceCollectionError("CANARY_RECOVERY_MISSING")
+    if len({item[0] for item in candidates}) != len(candidates):
+        raise EvidenceCollectionError("CANARY_RECOVERY_EVENT_BINDING_INVALID")
+    recovery_actions = [
+        {
+            "status": "verified",
+            "method": method,
+            "action_message_id": action_id,
+            "result_causation_id": action_id,
+            "projection_status": projection_status,
+        }
+        for action_id, method, projection_status in candidates
+    ]
+    try:
+        database = project_event_store_path(root)
+    except EventStorePathError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+    with SQLiteEventStore(database, read_only=True) as event_store:
         signature = event_store.semantic_signature(thread_id)
     if signature is None:
         raise EvidenceCollectionError("CANARY_EVENT_STORE_SIGNATURE_MISSING")
     return {
         "schema_version": "1.0",
         "status": "pass",
+        "manual_protocol_repairs": _manual_protocol_repair_count(root, actions),
         "build_id": build_id,
         "stages": stages,
-        "recovery": {
-            "status": "verified",
-            "method": method,
-            "action_message_id": action_id,
-            "result_causation_id": action_id,
-            "projection_status": projection_status,
+        "recovery_actions": recovery_actions,
+        "worker_observations": {
+            "mode": expected_contract.mode,
+            "wait_verified": wait_verified,
+            "records": worker_observations,
         },
+        "native_result_manifest": canary_native_result_manifest,
         "source": {
             "kind": "event_store",
             "root": str(root),
@@ -500,57 +797,84 @@ def _usage_receipts(
     cost_usd: float | None,
 ) -> tuple[list[dict[str, Any]], dict[str, int | float | None]]:
     action_by_id = {action["message_id"]: action for action in actions}
-    grouped: dict[str, list[UsageRecord]] = {}
+    grouped: dict[tuple[str, str], list[UsageRecord]] = {}
     for record in usage_records:
         if record.thread_id == thread_id:
-            grouped.setdefault(record.action_message_id or "", []).append(record)
-    if "" in grouped:
+            if not record.action_message_id:
+                grouped.setdefault(("", ""), []).append(record)
+                continue
+            if not record.host_context_id:
+                raise EvidenceCollectionError("USAGE_CONTEXT_BINDING_MISSING")
+            grouped.setdefault(
+                (record.action_message_id, record.host_context_id), []
+            ).append(record)
+    if any(not action_id for action_id, _ in grouped):
         raise EvidenceCollectionError("USAGE_ACTION_BINDING_MISSING")
     if not grouped:
         raise EvidenceCollectionError("USAGE_MISSING")
+    unknown_action_ids = {
+        action_id for action_id, _ in grouped
+        if action_id not in action_by_id
+    }
+    if unknown_action_ids:
+        raise EvidenceCollectionError("USAGE_ACTION_UNKNOWN")
+    required_action_ids = {
+        action["message_id"] for action in actions
+        if isinstance(action.get("spawn"), dict)
+    }
+    recorded_action_ids = {action_id for action_id, _ in grouped}
+    if not required_action_ids.issubset(recorded_action_ids):
+        raise EvidenceCollectionError("USAGE_ACTION_COVERAGE_INCOMPLETE")
     receipts: list[dict[str, Any]] = []
     input_total = 0
     cache_total = 0
     output_total = 0
+    round_trip_total = 0
+    context_total = 0
     for action in actions:
         action_id = action["message_id"]
-        records = grouped.get(action_id)
-        if not records:
-            continue
-        if any(
-            record.input_units is None
-            or record.cache_read_units is None
-            or record.output_units is None
-            or record.estimated
-            or record.usage_source in {"", "unsupported"}
-            for record in records
-        ):
-            raise EvidenceCollectionError("USAGE_MEASUREMENT_INCOMPLETE")
-        if action_id not in action_by_id:
-            raise EvidenceCollectionError("USAGE_ACTION_UNKNOWN")
         stage = action.get("stage")
         if not isinstance(stage, str) or not stage:
             raise EvidenceCollectionError("ACTION_STAGE_INVALID")
-        input_units = sum(int(record.input_units or 0) for record in records)
-        cache_units = sum(int(record.cache_read_units or 0) for record in records)
-        output_units = sum(int(record.output_units or 0) for record in records)
-        input_total += input_units
-        cache_total += cache_units
-        output_total += output_units
-        session_ids = {record.session_id for record in records}
-        session_id = next(iter(session_ids)) if len(session_ids) == 1 else action_id
-        receipts.append({
-            "action_message_id": action_id,
-            "host_context_id": f"{session_id}:{action_id}",
-            "stage": stage,
-            "build_id": build_id,
-            "status": "completed",
-            "usage": {
-                "input_tokens": input_units,
-                "cached_input_tokens": cache_units,
-                "output_tokens": output_units,
-            },
-        })
+        context_records = [
+            (context_id, records)
+            for (record_action_id, context_id), records in grouped.items()
+            if record_action_id == action_id
+        ]
+        for context_id, records in context_records:
+            if any(
+                record.input_units is None
+                or record.cache_read_units is None
+                or record.output_units is None
+                or record.round_trips is None
+                or record.estimated
+                or record.usage_source in {"", "unsupported"}
+                for record in records
+            ):
+                raise EvidenceCollectionError("USAGE_MEASUREMENT_INCOMPLETE")
+            input_units = sum(int(record.input_units or 0) for record in records)
+            cache_units = sum(int(record.cache_read_units or 0) for record in records)
+            output_units = sum(int(record.output_units or 0) for record in records)
+            round_trips = sum(int(record.round_trips or 0) for record in records)
+            input_total += input_units
+            cache_total += cache_units
+            output_total += output_units
+            round_trip_total += round_trips
+            context_total += 1
+            receipts.append({
+                "action_message_id": action_id,
+                "host_context_id": f"{context_id}:{action_id}",
+                "provider_context_id": context_id,
+                "stage": stage,
+                "build_id": build_id,
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_units,
+                    "cached_input_tokens": cache_units,
+                    "output_tokens": output_units,
+                    "round_trips": round_trips,
+                },
+            })
     stages = {receipt["stage"] for receipt in receipts}
     if not {"architect", "developer", "critic"}.issubset(stages):
         raise EvidenceCollectionError("USAGE_STAGE_BINDING_INCOMPLETE")
@@ -562,6 +886,8 @@ def _usage_receipts(
         "input_tokens": input_total,
         "cached_input_tokens": cache_total,
         "output_tokens": output_total,
+        "host_context_count": context_total,
+        "round_trips": round_trip_total,
         "cost_usd": cost_usd,
     }
     return receipts, totals
@@ -575,24 +901,61 @@ def collect_product_evidence(
     runtime_root: Path,
     development_root: Path,
     canary_project_root: Path,
-    source_ref: str,
+    source_ref: str | None = None,
     output: Path,
     evidence_output: Path,
-    business_evidence: Path,
+    business_evidence: Path | None = None,
+    validation_level: str = "L4",
     runtime_identity: Path | None = None,
     host_output: Path | None = None,
     max_claude_cost_usd: float = DEFAULT_CLAUDE_COST_LIMIT_USD,
 ) -> dict[str, Any]:
+    try:
+        output, evidence_output = prepare_evidence_output_paths(
+            output, evidence_output
+        )
+    except FileExistsError as exc:
+        raise EvidenceCollectionError("EVIDENCE_OUTPUT_ALREADY_EXISTS") from exc
+    except ValueError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+    if validation_level not in {"L3", "L4"}:
+        raise EvidenceCollectionError("VALIDATION_LEVEL_INVALID")
     max_claude_cost_usd = _validate_cost_limit(max_claude_cost_usd)
     candidate = _read_candidate_build_info(archive)
+    try:
+        installation_registry = probe_installed_plugin(
+            host,
+            expected_build_id=candidate["build_id"],
+            expected_content_sha256=candidate["content_sha256"],
+        )
+    except InstallationRegistryError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
     project_root = project_root.resolve()
+    if (
+        validation_level == "L3"
+        and canary_project_root.resolve() != project_root
+    ):
+        raise EvidenceCollectionError("L3_PROJECT_ROOT_MISMATCH")
     runtime_preflight = _read_runtime_preflight(
         runtime_identity or project_root / ".ae-state/product-evidence/build-identity.json",
         project_root=project_root,
         candidate=candidate,
     )
+    project_start_evidence = _read_project_start_evidence(
+        project_root,
+        runtime_preflight=runtime_preflight,
+    )
     thread_id, facts = _read_loop_facts(project_root)
     actions = _action_facts(facts)
+    event_types = [fact["event_type"] for fact in facts]
+    terminal = next(
+        (action for action in reversed(actions) if action.get("action") == "done"),
+        None,
+    )
+    if terminal is None:
+        raise EvidenceCollectionError("TERMINAL_ACTION_MISSING")
+    if "LoopCompleted" not in event_types or "ResultAccepted" not in event_types:
+        raise EvidenceCollectionError("LOOP_COMPLETION_FACTS_INCOMPLETE")
     native_result_manifest = _native_result_manifest(project_root, actions)
     cost_usd: float | None = None
     host_usage_attestation: dict[str, Any] | None = None
@@ -602,9 +965,15 @@ def collect_product_evidence(
         host_output = host_output.resolve()
         if not host_output.is_relative_to(project_root):
             raise EvidenceCollectionError("CLAUDE_USAGE_ATTESTATION_PATH_INVALID")
+        manifest_path = attempt_manifest_path(host_output)
+        if not manifest_path.resolve().is_relative_to(project_root):
+            raise EvidenceCollectionError("HOST_ATTEMPT_MANIFEST_INVALID")
         try:
-            cost_usd = read_claude_stream_usage(host_output).cost_usd
+            cost_usd = read_claude_stream_usage(
+                host_output, attempt_manifest_path=manifest_path
+            ).cost_usd
             raw_host_output = host_output.read_bytes()
+            raw_manifest = manifest_path.read_bytes()
         except HostUsageAttestationError as exc:
             raise EvidenceCollectionError(str(exc)) from exc
         except (OSError, UnicodeDecodeError) as exc:
@@ -616,38 +985,69 @@ def collect_product_evidence(
             "sha256": hashlib.sha256(raw_host_output).hexdigest(),
             "bytes": len(raw_host_output),
             "source": "claude-cli-result",
+            "attempt_manifest": {
+                "path": manifest_path.relative_to(project_root).as_posix(),
+                "sha256": hashlib.sha256(raw_manifest).hexdigest(),
+                "bytes": len(raw_manifest),
+            },
         }
-    build_ids = {build_id for action in actions if (build_id := _runtime_build_id(action))}
-    if build_ids != {candidate["build_id"]}:
-        raise EvidenceCollectionError("RUNTIME_BUILD_ID_MISMATCH")
-    terminal = next(
-        (action for action in reversed(actions) if action.get("action") == "done"),
-        None,
+    _validate_action_build_ids(
+        actions,
+        candidate["build_id"],
+        error_prefix="RUNTIME_BUILD_ID",
     )
-    if terminal is None:
-        raise EvidenceCollectionError("TERMINAL_ACTION_MISSING")
-    business = _read_business_evidence(
-        business_evidence,
-        project_root=project_root,
-        build_id=candidate["build_id"],
-    )
+    business: dict[str, Any] | None = None
+    design_decision_evidence: dict[str, Any] | None = None
+    if validation_level == "L4":
+        if business_evidence is None:
+            raise EvidenceCollectionError("BUSINESS_EVIDENCE_MISSING")
+        business = _read_business_evidence(
+            business_evidence,
+            project_root=project_root,
+            build_id=candidate["build_id"],
+            content_sha256=candidate["content_sha256"],
+        )
+        try:
+            design_decision_evidence = _read_design_decision_evidence(project_root)
+        except ProductAcceptanceError as exc:
+            raise EvidenceCollectionError(str(exc)) from exc
     canary = _read_canary_evidence(
         canary_project_root,
         build_id=candidate["build_id"],
+        host=host,
+        reject_unexpected_stops=(
+            validation_level == "L4"
+            and canary_project_root.resolve() != project_root
+        ),
     )
     spawned = [action for action in actions if isinstance(action.get("spawn"), dict)]
     for action in spawned:
-        journal = (
-            project_root / ".ae-state" / "host-runtime" / "outcomes"
-            / f"{action['message_id']}.json"
-        )
+        message_id = action.get("message_id")
+        if not isinstance(message_id, str):
+            raise EvidenceCollectionError("OUTCOME_JOURNAL_ACTION_ID_INVALID")
+        try:
+            journal = OutcomeJournal(project_root).path_for(message_id)
+        except OutcomeJournalTransitionError as exc:
+            raise EvidenceCollectionError(
+                "OUTCOME_JOURNAL_ACTION_ID_INVALID"
+            ) from exc
         if not journal.is_file() or json.loads(journal.read_text()).get("status") != "accepted":
             raise EvidenceCollectionError("OUTCOME_JOURNAL_INCOMPLETE")
-    database = project_root / ".ae-state" / "events.db"
-    with SQLiteEventStore(database) as event_store:
-        usage_records = usage_records_from_events(
-            event_store.load_stream(thread_id)
-        )
+    manual_protocol_repairs = _manual_protocol_repair_count(project_root, actions)
+    try:
+        database = project_event_store_path(project_root)
+    except EventStorePathError as exc:
+        raise EvidenceCollectionError(str(exc)) from exc
+    try:
+        with SQLiteEventStore(database, read_only=True) as event_store:
+            usage_records = usage_records_from_events(
+                event_store.load_stream(thread_id)
+            )
+            golden_signature = event_store.semantic_signature(thread_id)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise EvidenceCollectionError("EVENT_STORE_UNREADABLE") from exc
+    if golden_signature is None:
+        raise EvidenceCollectionError("GOLDEN_EVENT_STORE_SIGNATURE_MISSING")
     receipts, usage = _usage_receipts(
         usage_records=usage_records,
         thread_id=thread_id,
@@ -656,33 +1056,44 @@ def collect_product_evidence(
         host=host,
         cost_usd=cost_usd,
     )
-    event_types = [fact["event_type"] for fact in facts]
     unexpected_stop_count = int("LoopFailed" in event_types) + _unexpected_stop_report_count(
         project_root
     )
-    if "LoopCompleted" not in event_types or "ResultAccepted" not in event_types:
-        raise EvidenceCollectionError("LOOP_COMPLETION_FACTS_INCOMPLETE")
     if not isinstance(terminal.get("acceptance_summary"), dict):
         raise EvidenceCollectionError("TERMINAL_ACCEPTANCE_SUMMARY_MISSING")
     artifact: dict[str, Any] = {
-        "schema_version": "1.1",
+        "schema_version": "1.3",
+        "validation_level": validation_level,
         "host": host,
         "build_id": candidate["build_id"],
         "installed_build_id": candidate["build_id"],
         "build_identity_preflight": {
             **runtime_preflight,
         },
+        "project_start_evidence": project_start_evidence,
+        "installation_registry": installation_registry,
         "acceptance_policy": {
             "max_claude_cost_usd": max_claude_cost_usd,
         },
         "plugin_discovered": True,
         "runtime_root": str(runtime_root.resolve()),
         "event_types": sorted(set(event_types)),
+        "event_store_source": {
+            "root": str(project_root),
+            "thread_id": thread_id,
+            "event_store_path": ".ae-state/events.db",
+            "semantic_signature": list(golden_signature),
+            "stream_sha256": _event_stream_digest(facts),
+        },
         "terminal_action": terminal,
+        "canary": canary,
         "trajectory": {
-            "invocation_count": len(receipts),
+            # 一个已校验的 adapter-run 回执代表一次用户启动；它不等于
+            # 该次运行产生的多个宿主上下文/Worker 回执。
+            "invocation_count": 1,
             "attempt_count": len(receipts),
-            "manual_protocol_repairs": 0,
+            "host_context_count": usage["host_context_count"],
+            "manual_protocol_repairs": manual_protocol_repairs,
             "unexpected_stops": unexpected_stop_count,
             "traceability_complete": True,
             "final_disposition": "TERMINAL",
@@ -690,28 +1101,38 @@ def collect_product_evidence(
         "action_receipts": receipts,
         "attempt_receipts": receipts,
         "native_result_manifest": native_result_manifest,
-        "business_evidence": business,
         "machine_claims": {
             "usage_status": "complete",
             "unexpected_stops": unexpected_stop_count,
-            "manual_protocol_repairs": 0,
+            "manual_protocol_repairs": manual_protocol_repairs,
             "traceability_complete": True,
         },
     }
+    if business is not None:
+        artifact["business_evidence"] = business
+    if design_decision_evidence is not None:
+        artifact["design_decision_evidence"] = design_decision_evidence
     if host_usage_attestation is not None:
         artifact["host_usage_attestation"] = host_usage_attestation
-    output = output.resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(artifact, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+    try:
+        write_json_output(output, artifact)
+    except FileExistsError as exc:
+        raise EvidenceCollectionError("EVIDENCE_OUTPUT_ALREADY_EXISTS") from exc
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     evidence = {
         "host": host,
+        "validation_level": validation_level,
         "build_id": candidate["build_id"],
         "project_state": "fresh",
+        "project_start_evidence": project_start_evidence,
         "semantic_enforcement": "full",
         "usage_status": "complete",
         "unexpected_stops": artifact["trajectory"]["unexpected_stops"],
-        "unapproved_changes": 0,
+        "manual_protocol_repairs": artifact["trajectory"]["manual_protocol_repairs"],
+        "unapproved_changes": (
+            design_decision_evidence["unapproved_changes"]
+            if design_decision_evidence is not None else None
+        ),
         "installation": {
             "status": "pass",
             "discovered": True,
@@ -719,9 +1140,10 @@ def collect_product_evidence(
             "development_root": str(development_root.resolve()),
             "source_isolated": True,
             "source_kind": "marketplace",
-            "source_ref": source_ref,
+            "source_ref": installation_registry["marketplace_root"],
             "source_build_id": candidate["build_id"],
             "source_content_sha256": candidate["content_sha256"],
+            "registry_evidence": installation_registry,
         },
         "usage": usage,
         "acceptance_policy": {
@@ -729,25 +1151,29 @@ def collect_product_evidence(
         },
         "canary": {
             "status": canary["status"],
+            "manual_protocol_repairs": canary["manual_protocol_repairs"],
             "stages": canary["stages"],
-            "recovery_verified": canary["recovery"]["status"] == "verified",
-            "recovery_method": canary["recovery"]["method"],
-            "recovery_action_message_id": canary["recovery"]["action_message_id"],
-            "recovery_result_causation_id": canary["recovery"]["result_causation_id"],
+            "recovery_verified": bool(canary["recovery_actions"]),
+            "recovery_actions": canary["recovery_actions"],
             "event_store_source": canary["source"],
+            "worker_observations": canary["worker_observations"],
+            "native_result_manifest": canary["native_result_manifest"],
         },
-        "golden_project": {
+        "canary_source": canary,
+        "evidence_artifact": {"path": output.name, "sha256": digest},
+    }
+    if business is not None:
+        evidence["golden_project"] = {
             "status": "pass",
             "business_gates": sorted(business["gates"]),
             "final_verdict": "pass",
-        },
-        "evidence_artifact": {"path": output.name, "sha256": digest},
-    }
+        }
     if host_usage_attestation is not None:
         evidence["host_usage_attestation"] = dict(host_usage_attestation)
-    evidence_output = evidence_output.resolve()
-    evidence_output.parent.mkdir(parents=True, exist_ok=True)
-    evidence_output.write_text(json.dumps(evidence, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+    try:
+        write_json_output(evidence_output, evidence)
+    except FileExistsError as exc:
+        raise EvidenceCollectionError("EVIDENCE_OUTPUT_ALREADY_EXISTS") from exc
     return evidence
 
 
@@ -760,13 +1186,24 @@ def main() -> int:
     parser.add_argument("--development-root", type=Path, required=True)
     parser.add_argument(
         "--canary-project-root", type=Path, required=True,
-        help="独立 L3 Canary 项目根；必须包含 Architect/Developer/Critic 和一次恢复事实",
+        help="L3 必须与项目根相同；L4 使用独立 Canary 根，且需包含一次恢复事实",
     )
-    parser.add_argument("--source-ref", required=True)
+    parser.add_argument(
+        "--source-ref",
+        help="旧版兼容参数；来源事实改由宿主 Marketplace 当前登记核验",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--evidence-output", type=Path, required=True)
     parser.add_argument(
-        "--business-evidence", type=Path, required=True,
+        "--failure-output", type=Path,
+        help="可选的失败摘要 JSON 路径；只新建文件，不覆盖已有文件",
+    )
+    parser.add_argument(
+        "--validation-level", choices=("L3", "L4"), default="L4",
+        help="L3 只验证安装后 Loop Canary；L4 还必须提供业务验收报告",
+    )
+    parser.add_argument(
+        "--business-evidence", type=Path,
         help="项目内结构化 L4 业务验收报告；必须绑定 Build 和 Gate 输出",
     )
     parser.add_argument(
@@ -784,6 +1221,10 @@ def main() -> int:
         help="写入 evidence 的 Claude 成本策略；默认 2.0 美元",
     )
     args = parser.parse_args()
+    if args.failure_output is not None and args.failure_output.resolve() in {
+        args.output.resolve(), args.evidence_output.resolve()
+    }:
+        parser.error("--failure-output 必须与成功产物使用不同路径")
     try:
         collect_product_evidence(
             project_root=args.project_root,
@@ -796,12 +1237,39 @@ def main() -> int:
             output=args.output,
             evidence_output=args.evidence_output,
             business_evidence=args.business_evidence,
+            validation_level=args.validation_level,
             runtime_identity=args.runtime_identity,
             host_output=args.host_output,
             max_claude_cost_usd=args.max_claude_cost_usd,
         )
     except EvidenceCollectionError as exc:
-        parser.exit(2, f"evidence collection failed: {exc}\n")
+        if str(exc) == "CANARY_RECOVERY_MISSING":
+            message = (
+                "产品证据采集失败（CANARY_RECOVERY_MISSING）：缺少符合 L3 要求的 "
+                "Architect 同一 Action 修复记录；其他阶段的修复不计入本项证据。"
+                "按验收规则，不得重跑同一提示词补证据；请保留本次项目现场。"
+            )
+        else:
+            message = f"产品证据采集失败（{exc}）"
+        if args.failure_output is not None:
+            raw_error_code = str(exc)
+            failure = {
+                "error_code": (
+                    raw_error_code
+                    if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", raw_error_code)
+                    else "EVIDENCE_COLLECTION_FAILED"
+                ),
+                "host": args.host,
+                "status": "failed",
+                "validation_level": args.validation_level,
+            }
+            try:
+                with args.failure_output.open("x", encoding="utf-8") as report:
+                    json.dump(failure, report, ensure_ascii=False, sort_keys=True, indent=2)
+                    report.write("\n")
+            except OSError as write_error:
+                message += f"（失败报告未写入：{type(write_error).__name__}）"
+        parser.exit(2, f"{message}\n")
     print(args.evidence_output)
     return 0
 

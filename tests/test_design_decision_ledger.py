@@ -229,6 +229,71 @@ def test_loop_init_creates_design_intake_ledger(tmp_path) -> None:
     assert ledger.source_ref == "design.md"
     assert ledger.enforcement_status == "partial"
 
+    orchestrator._apply_result_to_state({
+        "stage": "architect",
+        "plan": "最小计划",
+        "batch_plan": [],
+        "contracts": {},
+        "obligations": [],
+        "decision_impacts": [],
+    })
+
+    evidence = orchestrator._state._runtime_ctx["design_decision_evidence"]
+    assert evidence["semantic_enforcement"] == "partial"
+    assert evidence["source_sha256"] == ledger.source_sha256
+    assert evidence["impacts"] == []
+
+
+def test_accepted_architect_candidate_carries_bound_decision_evidence(
+    tmp_path,
+) -> None:
+    design = tmp_path / "design.md"
+    design.write_text("## 目标\n### 当前版本\n必须保持约束。\n", encoding="utf-8")
+    source_sha256 = hashlib.sha256(design.read_bytes()).hexdigest()
+    ledger = DesignDecisionLedger(
+        _ledger().decisions,
+        source_sha256=source_sha256,
+        source_ref="design.md",
+    )
+    ledger_path = tmp_path / ".ae-state" / "design-decision-ledger.json"
+    ledger_path.parent.mkdir(parents=True)
+    ledger_path.write_text(
+        json.dumps(ledger.to_dict(), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    orchestrator = TickOrchestrator(tmp_path)
+    orchestrator.init("按设计实现", design_doc_path="design.md")
+    impacts = [
+        {"decision_id": decision.decision_id, "impact": "preserve"}
+        for decision in ledger.decisions
+    ]
+
+    orchestrator._apply_result_to_state({
+        "stage": "architect",
+        "plan": "保留全部绑定决策",
+        "batch_plan": [{
+            "batch_id": "B1",
+            "component": "Core",
+            "design_section": "目标",
+            "tasks": [{
+                "id": "T1",
+                "description": "按设计实现",
+                "file_targets": ["src/core.py"],
+            }],
+        }],
+        "contracts": {},
+        "obligations": [],
+        "decision_impacts": impacts,
+    })
+
+    assert orchestrator._state._runtime_ctx["design_decision_evidence"] == {
+        "schema_version": "1.0",
+        "semantic_enforcement": "full",
+        "source_ref": "design.md",
+        "source_sha256": source_sha256,
+        "impacts": impacts,
+    }
+
 
 def test_design_intake_detects_source_drift_on_second_intake(tmp_path) -> None:
     design = tmp_path / "design.md"

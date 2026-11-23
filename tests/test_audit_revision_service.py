@@ -19,6 +19,17 @@ def test_plate_audit_key_is_scoped_to_current_plate(tmp_path) -> None:
     assert service.key("system_deep_audit", batch_state) == "system_deep_audit"
 
 
+def test_invalid_plate_state_uses_a_distinct_revision_key(tmp_path) -> None:
+    batch_state = BatchState.from_batch_plan([
+        {"batch_id": "B1", "plate": "Platform", "component": "Core", "tasks": []}
+    ])
+    batch_state.advance_plate()
+
+    assert AuditRevisionService.key("plate_deep_audit", batch_state) == (
+        "plate_deep_audit:invalid-batch-state:1"
+    )
+
+
 def test_fingerprint_is_stable_for_same_projection(tmp_path) -> None:
     state = EngineState(thread_id="thread-1")
     state.files_changed = ["src/core.py"]

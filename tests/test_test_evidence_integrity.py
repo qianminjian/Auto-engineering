@@ -90,6 +90,119 @@ def test_guardrail_allows_same_or_stronger_test_evidence(tmp_path: Path) -> None
     assert result.passed
 
 
+def test_guardrail_rejects_missing_changed_baseline_test(tmp_path: Path) -> None:
+    state = SimpleNamespace(
+        files_changed=["tests/contract.test.ts"],
+        _runtime_ctx={
+            "active_action": {
+                "context": {
+                    "test_evidence_baseline": {
+                        "tests/contract.test.ts": {"assertion_count": 1},
+                    },
+                },
+            },
+        },
+    )
+
+    result = TestEvidenceIntegrityGuardrail().check(
+        "developer", state, project_root=tmp_path,
+    )
+
+    assert result.action == "retry"
+    assert "无法核实" in result.message
+
+
+def test_guardrail_rejects_invalid_encoding_changed_baseline_test(
+    tmp_path: Path,
+) -> None:
+    test_file = tmp_path / "tests" / "contract.test.ts"
+    test_file.parent.mkdir()
+    test_file.write_bytes(b"\xff\xfe")
+    state = SimpleNamespace(
+        files_changed=["tests/contract.test.ts"],
+        _runtime_ctx={
+            "active_action": {
+                "context": {
+                    "test_evidence_baseline": {
+                        "tests/contract.test.ts": {"assertion_count": 1},
+                    },
+                },
+            },
+        },
+    )
+
+    result = TestEvidenceIntegrityGuardrail().check(
+        "developer", state, project_root=tmp_path,
+    )
+
+    assert result.action == "retry"
+    assert "无法核实" in result.message
+
+
+def test_guardrail_rejects_unreadable_changed_baseline_test(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    test_file = tmp_path / "tests" / "contract.test.ts"
+    test_file.parent.mkdir()
+    test_file.write_text("expect(value).toBe(true)\n", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def deny_target_read(path: Path, *args, **kwargs) -> str:
+        if path == test_file:
+            raise PermissionError("test fixture: unreadable")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_target_read)
+    state = SimpleNamespace(
+        files_changed=["tests/contract.test.ts"],
+        _runtime_ctx={
+            "active_action": {
+                "context": {
+                    "test_evidence_baseline": {
+                        "tests/contract.test.ts": {"assertion_count": 1},
+                    },
+                },
+            },
+        },
+    )
+
+    result = TestEvidenceIntegrityGuardrail().check(
+        "developer", state, project_root=tmp_path,
+    )
+
+    assert result.action == "retry"
+    assert "无法核实" in result.message
+
+
+def test_guardrail_rejects_changed_baseline_symlink_outside_project(
+    tmp_path: Path,
+) -> None:
+    outside_file = tmp_path.parent / "outside-contract.test.ts"
+    outside_file.write_text("expect(value).toBe(true)\n", encoding="utf-8")
+    test_file = tmp_path / "tests" / "contract.test.ts"
+    test_file.parent.mkdir()
+    test_file.symlink_to(outside_file)
+    state = SimpleNamespace(
+        files_changed=["tests/contract.test.ts"],
+        _runtime_ctx={
+            "active_action": {
+                "context": {
+                    "test_evidence_baseline": {
+                        "tests/contract.test.ts": {"assertion_count": 1},
+                    },
+                },
+            },
+        },
+    )
+
+    result = TestEvidenceIntegrityGuardrail().check(
+        "developer", state, project_root=tmp_path,
+    )
+
+    assert result.action == "retry"
+    assert "无法核实" in result.message
+
+
 def test_developer_action_carries_test_evidence_baseline(tmp_path: Path, monkeypatch) -> None:
     test_file = tmp_path / "tests" / "contract.test.ts"
     test_file.parent.mkdir()

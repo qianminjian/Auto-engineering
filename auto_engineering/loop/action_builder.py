@@ -48,12 +48,14 @@ from auto_engineering.loop.engineering_model import EngineeringModel
 from auto_engineering.loop.guardrails.test_evidence import (
     collect_test_assertion_baseline,
 )
+from auto_engineering.loop.project_setup_capability_hints import (
+    build_project_setup_capability_hints as _project_setup_capability_hints_impl,
+)
 from auto_engineering.loop.stage_action_compiler import (
     build_stage_action as _build_stage_action_impl,
 )
 from auto_engineering.loop.transition_context_factory import project_gate_results
 from auto_engineering.project_profile.providers import detect_browser_capability
-from auto_engineering.project_profile.python_packaging import HATCHLING_SDIST_EXCLUDE_EXAMPLE
 from auto_engineering.prompts.architect_context import build_architect_research_context
 from auto_engineering.prompts.compiler import (
     CORE_OWNED_OUTPUT_FIELDS,
@@ -91,6 +93,36 @@ _STAGE_CHECKPOINT_REVIEW_FEEDBACK = (
     "用户选择审查当前产出，请展示当前进度和已完成内容供审查。"
 )
 _STAGE_CHECKPOINT_OPTIONS = ["继续", "审查当前产出", "终止 loop"]  # P1-23: SSOT
+
+
+def _collect_implementation_file_targets(
+    state: EngineState,
+    batch_state: BatchState | None,
+    plan: Plan | None,
+) -> list[str]:
+    """以已接受的实现计划为准，生成唯一、稳定的审计文件范围。"""
+
+    candidates: list[str] = list(state.file_list)
+    if batch_state is not None:
+        for batch in batch_state.batch_plan:
+            if not isinstance(batch, dict):
+                continue
+            for task in batch.get("tasks", []):
+                if not isinstance(task, dict):
+                    continue
+                candidates.extend(
+                    target for target in task.get("file_targets", [])
+                    if isinstance(target, str)
+                )
+    if plan is not None:
+        candidates.extend(
+            target
+            for task in plan.tasks
+            for target in task.target_files
+        )
+    return list(dict.fromkeys(item for item in candidates if item))
+
+
 @dataclass(frozen=True, slots=True)
 class ActionBuildContext:
     """一次 Action 构建所需的不可变依赖快照。"""
@@ -375,72 +407,24 @@ class ActionBuilder(ActionBuilderEffectsMixin):
                 ),
                 "suggestion": (
                     "WAIT_RESOURCE 是宿主让出控制权的边界；不要重复提交失败 Result、"
-                    "猜测 failure_code 或重新初始化。修复现有项目后，"
-                    "以当前等待 Action 的 message_id 为 causation，提交"
-                    " project_setup_completed；只有项目输入实际发生变化才会重新验证，"
-                    "未改变输入的 completed 会继续返回当前等待 Action；禁止删除 .venv 或项目状态。"
+                    "猜测 failure_code 或重新初始化。修复项目或工具环境后，以当前等待 Action 的"
+                    " message_id 为 causation，提交 project_setup_completed；Core 每次都会重新探测"
+                    " Profile 并运行门禁。只有验证通过才恢复流程；若仍失败且项目输入未变化，"
+                    "则继续返回当前等待 Action，不增加失败预算；禁止删除 .venv 或项目状态。"
                 ),
                 "setup_failure_streak": self._state.project_setup_failure_streak,
+                "last_setup_failure_code": (
+                    self._state.project_setup_last_failure_code
+                ),
+                "missing_capabilities": missing_capabilities,
+                "expected_format": {
+                    "result_type": "project_setup_completed",
+                    "artifacts": [
+                        "修复后的项目能力入口、工具链与最小非业务验证",
+                    ],
+                },
             }
-        capability_hints = [
-            "仅处理以下缺失能力：" + "、".join(missing_capabilities) + "。"
-        ]
-        capability_hints.extend([
-            "Python 项目开发依赖必须使用 PEP 735 `[dependency-groups] dev`，并声明 pytest 测试根，"
-            "不得用 `[project.optional-dependencies]` 冒充。",
-            "Python 使用 src 布局且采用 Hatchling 时，必须显式声明 `[build-system]` 的"
-            " `hatchling.build`，并在 `[tool.hatch.build.targets.wheel]` 设置与实际源码目录"
-            "一致的 `packages`；配置后必须从项目根执行 `uv build` 验证，不能只让 `uv sync` 通过。",
-            "Python 项目的 Ruff 源码路径由 `ruff check src tests` 命令参数提供；不要在 pyproject.toml "
-            "写 `src_paths`、`[tool.ruff.lint] src` 或把路径数组误写到 `extend`，这些字段会让当前 Ruff "
-            "在首个门禁前解析失败。最小配置只需保留 `[tool.pytest.ini_options]` 的测试根，Ruff "
-            "不需要源码路径配置；若确需 Ruff 配置，仅使用当前版本支持的标量字段并先用项目环境验证。",
-            "Python smoke 固定放在声明测试根的 `test_smoke.py`，只写 `assert True` 工具链自检，不得导入业务模块。",
-            "项目打包只允许包含源码与必要项目元数据；必须将 .ae-state、_scratch、.venv、"
-            "dist、build 等运行态或构建产物排除，避免把绝对路径 symlink 带入 sdist。",
-            "Setup 命令失败时只在当前项目内就地修正配置或工具调用；不得删除 .ae-state、"
-            ".venv、源码或测试根，不得重新初始化项目，不得在同一 Action 内无限重复失败命令。",
-            "测试门禁必须是一次性非交互命令；Vitest 使用 `vitest run`，禁止默认 `vitest` 或"
-            " `--watch`，Cypress 禁止 `cypress open`，Playwright 禁止 UI 模式；Node/Vite 的"
-            "非业务 smoke 只能放在声明的测试根（默认 `tests/toolchain.smoke.test.ts`），"
-            "不得创建 `src/smoke*`，不得使用 `--passWithNoTests` 绕过测试证明。",
-        ])
-        if "eslint_flat_config" in missing_capabilities:
-            capability_hints.append("为 ESLint 9 创建 flat config。")
-        if "eslint_effective_config" in missing_capabilities:
-            capability_hints.append(
-                "配置至少一条实际启用的规则，禁止用空配置绕过 lint；可使用最小 flat config："
-                "`export default [{ rules: {\"no-warning-comments\": \"warn\" } }];`。"
-            )
-        if "jsdom_dependency" in missing_capabilities:
-            capability_hints.append("补齐测试环境的直接 jsdom 开发依赖。")
-        if "python_packaging" in missing_capabilities:
-            capability_hints.append(
-                "检测到 Python regular package 但包装契约未通过：补齐 PEP 517 的"
-                " `[build-system]`；若是 Hatchling src layout，显式设置 `[tool.hatch.build.targets.wheel].packages`，"
-                "路径必须真实存在并位于项目根内；完成后必须执行 `uv build`，通过后再提交 project_setup_completed。"
-            )
-            capability_hints.append(
-                "Hatchling 的 `[tool.hatch.build.targets.sdist]` 必须使用根路径模式："
-                f"`{HATCHLING_SDIST_EXCLUDE_EXAMPLE}`；禁止使用 `[tool.hatchling.files]` "
-                "或其他未被当前 Hatchling 版本识别的排除表。"
-            )
-        if any(item.startswith("setup_gate:") for item in missing_capabilities):
-            capability_hints.extend([
-                "先建立项目自己的工具环境，不得使用插件 .ae-state/.ae-runtime。",
-                "Python 项目若不存在 .venv/bin/python，执行 env -u UV_PROJECT_ENVIRONMENT "
-                "-u VIRTUAL_ENV uv venv .venv；在 pyproject.toml 开发依赖声明缺少的 "
-                "pytest/ruff/mypy 后，必须使用 PEP 735 的 [dependency-groups] dev = [...] 声明，"
-                "并在 [tool.pytest.ini_options] 声明测试根；不得使用 [project.optional-dependencies] "
-                "冒充 dev group；然后执行 env -u "
-                "UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV "
-                "uv sync --dev --project .。",
-                "使用项目 .venv/bin 工具实际复验缺失门禁，全部通过后才能提交 setup 完成。",
-                "Setup Gate 失败时只修正项目声明或工具环境后重跑；不得执行 `rm -rf .venv`、"
-                "删除项目状态或重新初始化项目来掩盖失败。",
-                "连续失败达到 Core 阈值后会进入 resource_wait；此时停止重复搭建，"
-                "修复现有项目后按当前 Action 恢复。",
-            ])
+        capability_hints = _project_setup_capability_hints_impl(missing_capabilities)
         expected_format = {
             "result_type": "project_setup_completed | project_setup_failed",
             "artifacts": ["创建或确认的项目能力入口、工具链与最小非业务验证"],
@@ -788,17 +772,33 @@ class ActionBuilder(ActionBuilderEffectsMixin):
             "design_doc_digest": self._state.design_doc_digest,
             "design_sections": design_sections,
             "host_design_sections": host_design_sections,
+            "section_findings_template": [
+                {
+                    "section_ref": (
+                        item.get("design_section") or item.get("section_ref")
+                    ),
+                    "verdict": "",
+                    "evidence": [],
+                }
+                for item in host_design_sections
+                if isinstance(item, dict)
+                and isinstance(
+                    item.get("design_section") or item.get("section_ref"), str
+                )
+            ],
         }, expected_format={
             "gaps": (
                 "[{id, design_section_ref, grade, clarity, summary, depends_on, "
                 "evidence, problem_statement, impact, dependencies, "
                 "recommendation:{resolution,reason,confidence,requires_user_approval}, "
                 "options:[{resolution,meaning,enabled,disabled_reason?}], "
-                "blocking_rule}]"
+                "blocking_rule}]；只把设计本身缺少必要接口、行为或验收约束列为 Gap；"
+                "设计已明确的实现任务：缺源码/测试/配置不构成 Gap；章节标 clear 并引设计证据；无设计缺项则 gaps=[]"
             ),
             "section_findings": (
                 "[{section_ref, verdict:clear|gap, evidence:[非空证据]}]；"
-                "section_ref 必须逐项覆盖 host_design_sections"
+                "section_ref 必须与 host_design_sections[].section_ref 逐项一一对应；"
+                "仅限这些引用，禁止新增、缩写或推断清单外章节"
             ),
         })
         return self._compile_inline_action(action, "gap_scan")
@@ -1258,10 +1258,20 @@ class ActionBuilder(ActionBuilderEffectsMixin):
                     design_references
                 ) if design_references else [],
                 "task_guidance": (
-                    "严格按列出的 task 逐项执行；只能修改当前 task 的 file_targets，"
-                    "不得跨 batch 提前实现其他设计项；files_changed 只填写本次真实变更"
-                    if task_dicts else
-                    "无 task 明细；不得虚构任务，先依据 plan 和设计文档确认范围"
+                    (
+                        "当前批次所有 file_targets 均为空，属于仅验证批次；"
+                        "不得修改项目文件，files_changed 必须为 []，"
+                        "不得把历史批次文件列为本批变更。"
+                    )
+                    if task_dicts and not any(
+                        task["file_targets"] for task in task_dicts
+                    )
+                    else (
+                        "严格按列出的 task 逐项执行；只能修改当前 task 的 file_targets，"
+                        "不得跨 batch 提前实现其他设计项；files_changed 只填写本次真实变更"
+                        if task_dicts
+                        else "无 task 明细；不得虚构任务，先依据 plan 和设计文档确认范围"
+                    )
                 ),
                 "project_profile_summary": self._project_profile_summary(),
                 "git_authorized": False,
@@ -1296,6 +1306,15 @@ class ActionBuilder(ActionBuilderEffectsMixin):
         action.setdefault("extensions", {})[
             "test_evidence_baseline"
         ] = test_evidence_baseline
+        if task_dicts and not any(
+            task["file_targets"] for task in task_dicts
+        ):
+            action["instruction"] = (
+                str(action.get("instruction") or "")
+                + "\n\n当前 Developer 批次所有 file_targets 均为空，只做验证。"
+                "协调器必须原样采用 Worker 的 files_changed；该值必须为 []。"
+                "不得根据 Git 状态补入历史文件；此前批次的累计文件由 Core 保留并用于 Gate。"
+            )
         return action
 
     def _build_action_critic(self, base: dict) -> dict:
@@ -1305,7 +1324,7 @@ class ActionBuilder(ActionBuilderEffectsMixin):
         baseline = self._state.architecture_baseline or {}
         batch_state = self._batch_state
         assurance_enabled = (
-            len(self._state.file_list) <= 20
+            len(self._implementation_file_targets()) <= 20
             and batch_state is not None
             and sum(len(plate.components) for plate in batch_state.plates) == 1
             and not batch_state.has_more_batches_for(
@@ -1358,7 +1377,8 @@ class ActionBuilder(ActionBuilderEffectsMixin):
                 "component": component.name,
                 "design_section": component.design_section,
                 "design_doc_path": self._state.design_doc_path,
-                "implementation_files": list(self._state.file_list),
+                "implementation_files": self._implementation_file_targets(),
+                "audit_scope_files": self._implementation_file_targets(),
                 "project_profile_summary": self._project_profile_summary(
                     verifier=True
                 ),
@@ -1621,6 +1641,10 @@ class ActionBuilder(ActionBuilderEffectsMixin):
                 ctx = {
                     "plate": plate.name,
                     "components": [c.name for c in plate.components],
+                    "audit_scope": {
+                        "project_root": str(self.project_root),
+                        "files": self._implementation_file_targets(),
+                    },
                 }
             except (AssertionError, IndexError):
                 ctx = {}
@@ -1629,7 +1653,7 @@ class ActionBuilder(ActionBuilderEffectsMixin):
             "plate": "string (板块名称, 必填)",
             "findings": (
                 "[{severity, dimension, agent_source, file, line, "
-                "description, suggested_fix}]"),
+                "description, suggested_fix, authority_class}]"),
             "p0_count": "int", "p1_count": "int", "p2_count": "int",
             "cross_component_issues": "[{contract_id, status, detail}]",
             "total_audited_files": "int",
@@ -1673,13 +1697,13 @@ class ActionBuilder(ActionBuilderEffectsMixin):
             "coverage_map": self._state.coverage_map or [],
             "audit_scope": {
                 "project_root": str(self.project_root),
-                "files": list(self._state.file_list),
+                "files": self._implementation_file_targets(),
             },
         }, expected_format={
             "stage": "system_deep_audit",
             "findings": (
                 "[{severity, dimension, file, line, description, "
-                "evidence, suggested_fix}]"),
+                "evidence, suggested_fix, authority_class}]"),
             "p0_count": "int", "p1_count": "int", "p2_count": "int",
             "total_audited_files": "int",
             "design_docs_stale": "bool",
@@ -1696,25 +1720,10 @@ class ActionBuilder(ActionBuilderEffectsMixin):
 
     def _implementation_file_targets(self) -> list[str]:
         """从持久执行计划重建全局实现文件范围。"""
-
-        candidates: list[str] = list(self._state.file_list)
-        if self._batch_state is not None:
-            for batch in self._batch_state.batch_plan:
-                if not isinstance(batch, dict):
-                    continue
-                for task in batch.get("tasks", []):
-                    if not isinstance(task, dict):
-                        continue
-                    candidates.extend(
-                        target for target in task.get("file_targets", [])
-                        if isinstance(target, str)
-                    )
-        if self._plan is not None:
-            candidates.extend(
-                target
-                for task in self._plan.tasks
-                for target in task.target_files
-            )
-        return list(dict.fromkeys(item for item in candidates if item))
+        return _collect_implementation_file_targets(
+            self._state,
+            self._batch_state,
+            self._plan,
+        )
 
 __all__ = ["ActionBuildContext", "ActionBuilder", "ActionPlan"]

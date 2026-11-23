@@ -8,7 +8,6 @@ Test layers:
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
@@ -16,14 +15,14 @@ import pytest
 
 from auto_engineering.engine.state import EngineState
 from auto_engineering.loop.guardrail import FileAccessGuardrail, GuardrailChain
+from tests.subprocess_env import build_test_subprocess_env
 
 
 def _make_git_repo(tmp_path: Path) -> Path:
     """Create a clean temp git repo with one commit."""
     repo = tmp_path / "repo"
     repo.mkdir()
-    env = dict(os.environ)
-    env.update({
+    env = build_test_subprocess_env({
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
     })

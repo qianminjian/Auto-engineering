@@ -25,7 +25,11 @@ import re
 import subprocess
 from pathlib import Path
 
-from auto_engineering.gates._scan_utils import DEFAULT_SKIP_DIRS, iter_scan_files
+from auto_engineering.gates._scan_utils import (
+    DEFAULT_SKIP_DIRS,
+    iter_scan_files,
+    read_file_with_status,
+)
 from auto_engineering.gates.base import Gate, GateVerdict
 
 __all__ = ["SECRET_PATTERNS", "SKIP_DIRS", "SafetyGate"]
@@ -122,11 +126,15 @@ def _scan_file(path: Path) -> list[str]:
     同时命中, 同一 secret 之前会被报两次 (不同 desc). 现用 dict by desc
     去重 (保持顺序).
     """
-    from auto_engineering.gates._scan_utils import read_file_safe
-
-    content = read_file_safe(path, max_size_mb=_MAX_FILE_MB)
+    content, _reason = read_file_with_status(path, max_size_mb=_MAX_FILE_MB)
     if content is None:
         return []
+
+    return _scan_content(content)
+
+
+def _scan_content(content: str) -> list[str]:
+    """扫描已读取的文本，避免目录扫描为取回内容而重复读取文件。"""
 
     hits: dict[str, None] = {}  # 用 dict 保插入顺序去重
     for desc, pat in SECRET_PATTERNS:
@@ -135,22 +143,44 @@ def _scan_file(path: Path) -> list[str]:
     return list(hits.keys())
 
 
-def _scan_dir(project_root: Path) -> list[tuple[Path, list[str]]]:
-    """递归扫描目录, 返回 [(file, [descs]), ...]."""
-    findings = []
+def _scan_dir(
+    project_root: Path,
+) -> tuple[list[tuple[Path, list[str]]], list[dict[str, str]]]:
+    """递归扫描目录，分别返回命中项与无法安全扫描的文件。"""
+
+    root = project_root.resolve()
+    findings: list[tuple[Path, list[str]]] = []
+    unscanned_files: list[dict[str, str]] = []
     text_extensions = {
         ".py", ".js", ".ts", ".tsx", ".jsx", ".yaml", ".yml", ".json",
         ".toml", ".env", ".sh", ".md", ".txt", ".cfg", ".ini", ".pem", ".key",
     }
-    for path, _ in iter_scan_files(
-        project_root,
+    for path, rel in iter_scan_files(
+        root,
         extensions=text_extensions,
         skip_dirs=SKIP_DIRS,
     ):
-        hits = _scan_file(path)
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            unscanned_files.append({"file": rel, "reason": "path_resolution_failed"})
+            continue
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            unscanned_files.append({"file": rel, "reason": "path_outside_project_root"})
+            continue
+        content, scan_error = read_file_with_status(resolved, _MAX_FILE_MB)
+        if scan_error is not None:
+            unscanned_files.append({"file": rel, "reason": scan_error})
+            continue
+        if content is None:
+            unscanned_files.append({"file": rel, "reason": "read_failed"})
+            continue
+        hits = _scan_content(content)
         if hits:
             findings.append((path, hits))
-    return findings
+    return findings, unscanned_files
 
 
 class SafetyGate(Gate):
@@ -184,7 +214,18 @@ class SafetyGate(Gate):
             return verdict
 
         # 主路径: regex 扫描
-        findings = _scan_dir(project_root)
+        findings, unscanned_files = _scan_dir(project_root)
+        if unscanned_files:
+            examples = ", ".join(
+                f"{item['file']} ({item['reason']})"
+                for item in unscanned_files[:5]
+            )
+            if len(unscanned_files) > 5:
+                examples += f", 另有 {len(unscanned_files) - 5} 个"
+            return GateVerdict.failed(
+                f"安全扫描不完整：{len(unscanned_files)} 个文件未检查；{examples}",
+                gate_name=self.name,
+            )
         if findings:
             # 报告前 5 个 findings
             sample = findings[:5]
@@ -212,6 +253,7 @@ class SafetyGate(Gate):
                         str(project_root),
                         "--no-banner",
                         "--no-color",
+                        "--redact=100",
                         "--exclude",
                         "**/.uv-cache/**",
                     ],

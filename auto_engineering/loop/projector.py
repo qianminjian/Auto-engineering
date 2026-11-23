@@ -47,6 +47,10 @@ class EngineStateProjector:
 
         registry = default_reducer_registry()
         for event in stream[1:]:
+            if "state_patch" in event.payload:
+                raise ProjectionError(
+                    f"STATE_PATCH_FORBIDDEN: {event.event_type.value}"
+                )
             try:
                 state = registry.reduce(state, event)
             except EventChannelViolation as exc:

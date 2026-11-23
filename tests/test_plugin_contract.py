@@ -145,8 +145,7 @@ def test_claude_plugin_captures_agent_results_with_post_tool_hook() -> None:
 def test_claude_pre_tool_guard_covers_task_stop() -> None:
     manifest = json.loads((REPO_ROOT / "hooks" / "hooks.json").read_text())
     pre_tool = manifest["hooks"]["PreToolUse"]
-    assert "TaskStop" in pre_tool[0]["matcher"]
-    assert "Read" in pre_tool[0]["matcher"]
+    assert "matcher" not in pre_tool[0]
     pre_tool_script = (REPO_ROOT / "hooks" / "pre-tool.sh").read_text()
     assert '"$TOOL_NAME" == "Read"' in pre_tool_script
     assert "BINDING_DESIGN_READ_ONLY" in (

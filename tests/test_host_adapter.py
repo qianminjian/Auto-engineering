@@ -169,6 +169,54 @@ def test_environment_wait_exposes_one_shot_recovery_contract(tmp_path: Path) -> 
     assert "resume_active_action" in mapped["instruction"]
 
 
+def test_project_setup_wait_exposes_same_action_recovery_contract(
+    tmp_path: Path,
+) -> None:
+    """Setup 重试耗尽必须提供恢复原 Action 的机器合同，而非仅显示等待。"""
+
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.adapters import adapter_for
+
+    adapter = adapter_for(HostPlatform.CODEX)
+    profile = adapter.profile(
+        detected=adapter.capabilities,
+        authorized=adapter.capabilities,
+    )
+    mapped = adapter.map_action({
+        "action": "resource_wait",
+        "stage": "project_setup",
+        "message_id": "setup-resource-wait-1",
+        "thread_id": "thread-setup-resource-wait-1",
+        "tick": 4,
+        "project_root": str(tmp_path),
+        "retry_stage": "project_setup",
+        "reason_code": "PROJECT_SETUP_RETRY_EXHAUSTED",
+        "setup_failure_streak": 3,
+        "missing_capabilities": ["setup_gate:npm_test"],
+        "suggestion": (
+            "只有项目输入实际发生变化才会重新验证；未改变输入的 completed "
+            "会继续返回当前等待 Action。"
+        ),
+    }, profile=profile).payload
+
+    assert mapped["host_execution"]["resource_recovery"] == {
+        "schema_version": "1.0",
+        "status": "WAIT_RESOURCE",
+        "reason_code": "PROJECT_SETUP_RETRY_EXHAUSTED",
+        "recovery_result_type": "project_setup_completed",
+        "retry_mode": "revalidate_same_action",
+        "spawn_permitted": False,
+        "forbidden_operations": ["submit_resource_wait", "advance_stage"],
+        "required_operation": "repair_environment_then_submit_setup_result",
+    }
+    assert "不得自动循环" in mapped["instruction"]
+    assert mapped["suggestion"] == (
+        "修复环境后，针对当前等待 Action 提交一次 project_setup_completed。"
+        "Core 会重新检查 Profile 和 Gates；门禁通过即可继续。"
+        "门禁仍失败且输入未变时保持当前等待，不增加失败次数，也不会自动重试。"
+    )
+
+
 @pytest.mark.parametrize(
     ("platform_name", "isolation"),
     [("CODEX", "fork_turns=none"), ("CLAUDE_CODE", "fresh_context")],
@@ -322,7 +370,7 @@ def test_adapter_materializes_strict_worker_evidence_templates(
             execution["native_result_path"],
         ]
         if platform_name == "CODEX":
-            expected_argv.extend(["--native-result-stdin", "--native-status-only"])
+            expected_argv.append("--native-status-only")
         expected_argv.extend([
             "--actual-model", "__ACTUAL_MODEL__",
             "--isolation-evidence", "__ISOLATION_EVIDENCE__", "--project-root",
@@ -676,6 +724,27 @@ def test_spawn_action_without_project_root_fails_closed() -> None:
                 "receipt_path": ".ae-state/spawn-proofs/architect.json",
             }],
         },
+    }
+
+    with pytest.raises(ValueError, match="HOST_ACTION_PROJECT_ROOT_MISSING"):
+        adapter.map_action(action, profile=profile)
+
+
+@pytest.mark.parametrize("platform_name", ["CLAUDE_CODE", "CODEX"])
+def test_user_gate_without_project_root_fails_closed(platform_name: str) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.adapters import adapter_for
+
+    adapter = adapter_for(HostPlatform[platform_name])
+    profile = adapter.profile(
+        detected=adapter.capabilities,
+        authorized=adapter.capabilities,
+    )
+    action = {
+        "action": "gate",
+        "message_id": "gate-missing-root",
+        "project_root": "",
+        "result_contract": {"gate_resolution": {"type": "object"}},
     }
 
     with pytest.raises(ValueError, match="HOST_ACTION_PROJECT_ROOT_MISSING"):

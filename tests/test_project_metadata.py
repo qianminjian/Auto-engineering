@@ -134,6 +134,32 @@ def test_readme_baseline_drift_is_reported(tmp_path: Path) -> None:
     ]
 
 
+def test_malformed_marketplace_metadata_is_reported_without_raising(
+    tmp_path: Path,
+) -> None:
+    _write_fixture(tmp_path)
+    marketplace_path = tmp_path / ".claude-plugin" / "marketplace.json"
+    marketplace = json.loads(marketplace_path.read_text(encoding="utf-8"))
+    marketplace["metadata"] = None
+    marketplace_path.write_text(json.dumps(marketplace), encoding="utf-8")
+
+    errors = check_project_metadata.check_metadata(tmp_path)
+
+    assert errors == [".claude-plugin/marketplace.json 格式错误"]
+
+
+def test_invalid_marketplace_json_is_reported_without_raising(
+    tmp_path: Path,
+) -> None:
+    _write_fixture(tmp_path)
+    marketplace_path = tmp_path / ".claude-plugin" / "marketplace.json"
+    marketplace_path.write_text("{invalid", encoding="utf-8")
+
+    errors = check_project_metadata.check_metadata(tmp_path)
+
+    assert errors == [".claude-plugin/marketplace.json 格式错误"]
+
+
 def test_main_returns_nonzero_for_drift(tmp_path: Path) -> None:
     _write_fixture(tmp_path, plugin_version="5.5.0")
 

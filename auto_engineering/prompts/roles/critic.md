@@ -55,8 +55,14 @@ Action 的 `expected_format`。返回前先检查 JSON 的括号、引号、数�
 审查 Worker，但必须在一次读取中同时完成三项互不省略的检查：现有 Critic、组件设计覆盖、
 五维系统深审计。除上述 Critic 字段外，按 `expected_format` 输出 `assurance_bundle`：
 
+此模式仍然只能输出一个顶层 JSON object。`assurance_bundle` 必须是该对象的嵌套字段，
+与 `verdict`、`findings` 等 Critic 字段同处一个对象；禁止先单独输出 assurance_bundle 对象，
+再另起一个 Critic 对象，也禁止把两个 JSON 对象放进同一段文本或代码围栏。最终回复必须只有
+这一份满足 `expected_format` 的对象，不能在 JSON 前后附加说明。
+
 - `component_verification` 逐设计项给出 IMPLEMENTED/MISSING/DIVERGED 和 file:line；
 - `system_audit.dimensions` 必须原样覆盖 assurance_scope 的五个维度；
+- `system_audit.total_audited_files` 必须等于 `assurance_scope.audit_scope_files` 中去重后的路径数；只数该清单，不数全部 diff 文件、目录、findings 或扫描命中；
 - findings 必须包含 severity、authority_class、dimension 和证据；
 - 负覆盖或 P0/P1 不得因合并调用而降级，仍按真实结果输出。
 

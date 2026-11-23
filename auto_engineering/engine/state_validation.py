@@ -27,6 +27,16 @@ def validate_field_value(name: str, value: object) -> None:
             raise ValueError(f"{name} 必须是 int, 收到 {type(value).__name__}")
         if value < 0:
             raise ValueError(f"{name} 不能为负数, 收到 {value}")
+    if name == "project_setup_baseline_hashes" and (
+        not isinstance(value, dict) or any(
+            not isinstance(path, str)
+            or not isinstance(digest, str)
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            for path, digest in value.items()
+        )
+    ):
+        raise ValueError("project_setup_baseline_hashes 必须是路径到 SHA-256 的映射")
 
 
 __all__ = ["validate_field_value"]

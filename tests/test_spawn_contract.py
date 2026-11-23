@@ -10,6 +10,10 @@ import jsonschema
 import pytest
 
 from auto_engineering.engine.state import EngineState
+from auto_engineering.host.path_contract import (
+    worker_native_result_path,
+    worker_outcome_path,
+)
 from auto_engineering.host.spawn_contract import (
     SpawnContractError,
     SpawnPlan,
@@ -189,6 +193,30 @@ def test_multi_worker_plan_has_unique_invocations(tmp_path: Path) -> None:
     assert len({item.worker_id for item in plan.invocations}) == 5
     assert len({item.prompt_sha256 for item in plan.invocations}) == 5
     assert all(item.isolation == "fresh_context" for item in plan.invocations)
+
+
+def test_spawn_plan_rejects_worker_ids_that_collide_in_artifact_paths(
+    tmp_path: Path,
+) -> None:
+    action = _architect_action(tmp_path)
+    original = action["spawn"]["invocations"][0]
+    first = json.loads(json.dumps(original))
+    second = json.loads(json.dumps(original))
+    first["worker_id"] = "worker/1"
+    second["worker_id"] = "worker_1"
+    first["outcome_path"] = worker_outcome_path("action-1", "worker/1", 1)
+    second["outcome_path"] = worker_outcome_path("action-1", "worker_1", 1)
+    action["spawn"]["invocations"] = [first, second]
+    action["spawn"]["count"] = 2
+
+    assert worker_outcome_path("action-1", "worker/1", 1) == worker_outcome_path(
+        "action-1", "worker_1", 1,
+    )
+    assert worker_native_result_path(
+        "action-1", "worker/1", 1,
+    ) == worker_native_result_path("action-1", "worker_1", 1)
+    with pytest.raises(SpawnContractError, match="WORKER_ID_PATH_COLLISION"):
+        SpawnPlan.from_action(action)
 
 
 def test_small_system_audit_merges_five_dimensions_into_one_worker(

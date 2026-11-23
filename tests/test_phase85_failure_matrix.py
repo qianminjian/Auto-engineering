@@ -14,7 +14,10 @@ from auto_engineering.host.execution_assembler import (
     NativeWorkerOutcome,
     WorkerOutcomeCollectionError,
 )
-from auto_engineering.host.outcome_journal import OutcomeJournal
+from auto_engineering.host.outcome_journal import (
+    OutcomeJournal,
+    OutcomeJournalTransitionError,
+)
 from auto_engineering.loop.event_store import SQLiteEventStore
 from auto_engineering.loop.tick_orchestrator import TickOrchestrator
 from tests.host_runtime.trajectory_runner import HostTrajectoryRunner
@@ -190,7 +193,13 @@ def test_core_rejection_reuses_worker_outcome_for_repair(tmp_path: Path) -> None
         corrupted["plan"] = "坏"
         rejected = core.tick_dict(corrupted)
         assert rejected["action"] == "error"
-        assert OutcomeJournal(tmp_path).complete_from_core(corrupted, rejected)
+        with pytest.raises(
+            OutcomeJournalTransitionError,
+            match="OUTCOME_RESULT_PAYLOAD_MISMATCH",
+        ):
+            OutcomeJournal(tmp_path).complete_from_core(corrupted, rejected)
+        prepared = OutcomeJournal(tmp_path).load(action["message_id"])
+        assert prepared is not None and prepared["status"] == "prepared"
         repaired = assembler.finalize(
             action=mapped_action,
             outcomes=[native],

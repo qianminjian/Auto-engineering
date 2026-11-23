@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
 
 from scripts.build_release import build_archive
+from tests.subprocess_env import build_test_subprocess_env
 
 ROOT = Path(__file__).parents[1]
 
@@ -27,9 +27,9 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
     for key in ("hooks", "skills"):
         assert (install_root / manifest[key]).exists()
 
-    environment = os.environ.copy()
-    environment.update({
+    environment = build_test_subprocess_env({
         "CODEX_THREAD_ID": "integration-thread",
+        "CODEX_SESSION_ID": "integration-session",
         "PLUGIN_ROOT": str(install_root),
         "PYTHONPATH": str(install_root),
     })
@@ -55,6 +55,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
     subprocess.run(
         ["git", "init", "-q"],
         cwd=project,
+        env=environment,
         check=True,
         capture_output=True,
     )
@@ -68,7 +69,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         "session_id": "integration-session",
     })
     hook = subprocess.run(
-        [str(install_root / "hooks" / "codex-hook.sh")],
+        [str(install_root / "hooks" / "codex-hook.sh"), "SessionStart"],
         cwd=project,
         env=environment,
         input=hook_payload,
@@ -80,7 +81,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
     assert "安全跳过" in json.loads(hook.stdout)["systemMessage"]
 
     blocked_hook = subprocess.run(
-        [str(install_root / "hooks" / "codex-hook.sh")],
+        [str(install_root / "hooks" / "codex-hook.sh"), "PreToolUse"],
         cwd=project,
         env=environment,
         input=json.dumps({
@@ -102,6 +103,19 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         "permissionDecision": "deny",
         "permissionDecisionReason": blocked_payload["systemMessage"],
     }
+
+    malformed_hook = subprocess.run(
+        [str(install_root / "hooks" / "codex-hook.sh"), "PreToolUse"],
+        cwd=project,
+        env=environment,
+        input="{not-json",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert malformed_hook.returncode == 2
+    assert malformed_hook.stdout == ""
+    assert "拒绝执行" in malformed_hook.stderr
 
     tick = subprocess.run(
         [

@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from auto_engineering.gates.deep_audit import recount_findings
+from auto_engineering.gates.deep_audit import (
+    audit_file_count_mismatch,
+    recount_findings,
+)
 from auto_engineering.loop.domain_events import channels_updated, transition_event
 from auto_engineering.loop.events import LoopEvent, LoopEventType
 from auto_engineering.loop.stages.base import (
@@ -77,6 +80,20 @@ def apply_assurance_bundle(
         return TransitionDecision(action_context={"error": {
             "error_code": "ASSURANCE_COMPONENT_IDENTITY_MISMATCH",
             "message": "Assurance 组件身份必须与当前设计组件一致",
+        }})
+    if "audit_scope_files" not in context.extensions:
+        return TransitionDecision(action_context={"error": {
+            "error_code": "ASSURANCE_AUDIT_SCOPE_MISSING",
+            "message": "Core 未提供 Assurance 审计文件范围，拒绝确认覆盖数",
+        }})
+    mismatch = audit_file_count_mismatch(
+        audit.get("total_audited_files"),
+        context.extensions.get("audit_scope_files"),
+    )
+    if mismatch:
+        return TransitionDecision(action_context={"error": {
+            "error_code": "ASSURANCE_AUDIT_FILE_COUNT_MISMATCH",
+            "message": mismatch,
         }})
     missing = sum(
         item.get("status") == "MISSING"

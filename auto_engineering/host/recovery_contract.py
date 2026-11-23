@@ -53,6 +53,19 @@ def is_worker_execution_action(action: object) -> bool:
         and recovery.get("status") in WORKER_RECOVERY_STATUSES
     )
 
+
+def result_repair_instruction(existing_instruction: object) -> str:
+    """保留具体修复要求，并补充 Result repair 的执行边界。"""
+
+    contract = (
+        "当前是 Result repair：只修复 Coordinator 业务产物；"
+        "不得重新启动 Worker，必须复用 outcomes_ref 中的权威 Worker outcomes，"
+        "完成后再调用 Finalizer、validate 和 submit。"
+    )
+    if isinstance(existing_instruction, str) and existing_instruction.strip():
+        return f"{existing_instruction.rstrip()}\n\n{contract}"
+    return contract
+
 __all__ = [
     "HOST_PROTOCOL_FAILURE",
     "HOST_PROTOCOL_RECOVERY",
@@ -63,4 +76,5 @@ __all__ = [
     "WORKER_PROTOCOL_ERROR_CODES",
     "WORKER_RECOVERY_STATUSES",
     "is_worker_execution_action",
+    "result_repair_instruction",
 ]

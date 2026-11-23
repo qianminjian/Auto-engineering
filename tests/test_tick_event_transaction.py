@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,15 +17,60 @@ from auto_engineering.loop.tick_orchestrator import TickOrchestrator
 from tests.host_runtime.trajectory_runner import HostTrajectoryRunner
 
 
-def _event() -> LoopEvent:
+def _events() -> list[LoopEvent]:
     state = _state()
-    return LoopEvent.create(
-        thread_id="thread-1",
-        sequence=0,
-        event_type=LoopEventType.LOOP_INITIALIZED,
-        payload={"state": state.to_dict()},
-        correlation_id="thread-1",
-    )
+    action = _action()
+    return [
+        LoopEvent.create(
+            thread_id="thread-1",
+            sequence=0,
+            event_type=LoopEventType.LOOP_INITIALIZED,
+            payload={"state": state.to_dict()},
+            correlation_id="thread-1",
+        ),
+        LoopEvent.create(
+            thread_id="thread-1",
+            sequence=1,
+            event_type=LoopEventType.ACTION_ISSUED,
+            payload={"action": action},
+            correlation_id="thread-1",
+        ),
+    ]
+
+
+def _events_with_accepted_result(
+    causation_id: str = "previous-action",
+    result_hash: str = "a" * 64,
+) -> list[LoopEvent]:
+    state = _state()
+    action = _action()
+    return [
+        LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=0,
+            event_type=LoopEventType.LOOP_INITIALIZED,
+            payload={"state": state.to_dict()},
+            correlation_id=state.thread_id,
+        ),
+        LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=1,
+            event_type=LoopEventType.RESULT_ACCEPTED,
+            payload={
+                "result_message_id": "result-previous-action",
+                "result_hash": result_hash,
+            },
+            causation_id=causation_id,
+            correlation_id=state.thread_id,
+        ),
+        LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=2,
+            event_type=LoopEventType.ACTION_ISSUED,
+            payload={"action": action},
+            correlation_id=state.thread_id,
+        ),
+    ]
 
 
 def _state() -> EngineState:
@@ -71,9 +117,9 @@ def _result_for_active(
 def test_commit_tick_atomically_writes_event_projection_and_action() -> None:
     state = _state()
     with SQLiteEventStore(":memory:") as store:
-        store.commit_tick(events=[_event()], state=state, action=_action())
+        store.commit_tick(events=_events(), state=state, action=_action())
 
-        assert len(store.load_stream("thread-1")) == 1
+        assert len(store.load_stream("thread-1")) == 2
         assert store.load_projection("thread-1").to_dict() == state.to_dict()
         assert store.load_action_snapshot("thread-1") == _action()
 
@@ -82,7 +128,7 @@ def test_restore_rejects_explicit_non_active_thread_even_when_snapshot_exists(
     tmp_path,
 ) -> None:
     with SQLiteEventStore(tmp_path / "events.db") as store:
-        store.commit_tick(events=[_event()], state=_state(), action=_action())
+        store.commit_tick(events=_events(), state=_state(), action=_action())
         with pytest.raises(RuntimeError, match="PROJECT_THREAD_NOT_ACTIVE"):
             TickOrchestrator.restore_from_event_store(
                 tmp_path,
@@ -122,7 +168,7 @@ def test_commit_tick_atomically_writes_result_replay_receipt() -> None:
     state = _state()
     with SQLiteEventStore(":memory:") as store:
         store.commit_tick(
-            events=[_event()],
+            events=_events_with_accepted_result(),
             state=state,
             action=_action(),
             result_causation_id="previous-action",
@@ -134,6 +180,78 @@ def test_commit_tick_atomically_writes_result_replay_receipt() -> None:
         ) == ("a" * 64, _action())
 
 
+def test_commit_tick_rejects_result_replay_without_matching_accepted_event() -> None:
+    with SQLiteEventStore(":memory:") as store:
+        with pytest.raises(ValueError, match="PROTOCOL_RESULT_REPLAY_EVENT_MISMATCH"):
+            store.commit_tick(
+                events=_events(),
+                state=_state(),
+                action=_action(),
+                result_causation_id="unrelated-action",
+                result_hash="a" * 64,
+            )
+
+
+def test_commit_tick_rejects_result_replay_hash_different_from_accepted_event() -> None:
+    with SQLiteEventStore(":memory:") as store:
+        with pytest.raises(ValueError, match="PROTOCOL_RESULT_REPLAY_EVENT_MISMATCH"):
+            store.commit_tick(
+                events=_events_with_accepted_result(),
+                state=_state(),
+                action=_action(),
+                result_causation_id="previous-action",
+                result_hash="b" * 64,
+            )
+
+
+def test_load_protocol_result_rejects_replay_hash_drift_from_event() -> None:
+    with SQLiteEventStore(":memory:") as store:
+        store.commit_tick(
+            events=_events_with_accepted_result(),
+            state=_state(),
+            action=_action(),
+            result_causation_id="previous-action",
+            result_hash="a" * 64,
+        )
+        store._conn.execute(
+            "UPDATE protocol_result_replays SET result_hash = ? "
+            "WHERE thread_id = ? AND causation_id = ?",
+            ("b" * 64, "thread-1", "previous-action"),
+        )
+        store._conn.commit()
+
+        with pytest.raises(ValueError, match="PROTOCOL_RESULT_REPLAY_EVENT_MISMATCH"):
+            store.load_protocol_result("thread-1", "previous-action")
+
+
+def test_load_protocol_result_rejects_response_not_bound_to_action_event() -> None:
+    with SQLiteEventStore(":memory:") as store:
+        store.commit_tick(
+            events=_events_with_accepted_result(),
+            state=_state(),
+            action=_action(),
+            result_causation_id="previous-action",
+            result_hash="a" * 64,
+        )
+        tampered = {**_action(), "message_id": "forged-action"}
+        store._conn.execute(
+            "UPDATE protocol_result_replays SET response_json = ? "
+            "WHERE thread_id = ? AND causation_id = ?",
+            (
+                json.dumps(tampered),
+                "thread-1",
+                "previous-action",
+            ),
+        )
+        store._conn.commit()
+
+        with pytest.raises(
+            ValueError,
+            match="PROTOCOL_RESULT_REPLAY_RESPONSE_MISMATCH",
+        ):
+            store.load_protocol_result("thread-1", "previous-action")
+
+
 def test_protocol_result_response_can_be_rebound_in_event_store() -> None:
     """跨 thread 重初始化后，幂等回放仍由 EventStore 保持唯一。"""
 
@@ -141,20 +259,66 @@ def test_protocol_result_response_can_be_rebound_in_event_store() -> None:
     rebound = {**_action(), "thread_id": "thread-2", "message_id": "new-action"}
     with SQLiteEventStore(":memory:") as store:
         store.commit_tick(
-            events=[_event()],
+            events=_events_with_accepted_result(),
             state=state,
             action=_action(),
             result_causation_id="previous-action",
             result_hash="a" * 64,
         )
+        rebound_state = EngineState(
+            thread_id="thread-2",
+            requirement="重新初始化",
+            current_stage="architect",
+        )
+        store.commit_tick(
+            events=[
+                LoopEvent.create(
+                    thread_id="thread-2",
+                    sequence=0,
+                    event_type=LoopEventType.LOOP_INITIALIZED,
+                    payload={"state": rebound_state.to_dict()},
+                    correlation_id="thread-2",
+                ),
+                LoopEvent.create(
+                    thread_id="thread-2",
+                    sequence=1,
+                    event_type=LoopEventType.ACTION_ISSUED,
+                    payload={"action": rebound},
+                    correlation_id="thread-2",
+                ),
+            ],
+            state=rebound_state,
+            action=rebound,
+        )
 
         store.replace_protocol_result_response(
             "thread-1", "previous-action", rebound
         )
+        store.replace_protocol_result_response(
+            "thread-1", "previous-action", rebound
+        )
+
+        assert any(
+            event.event_type.value == "ProtocolResultResponseRebound"
+            for event in store.load_stream("thread-1")
+        )
+        assert store.load_projection("thread-1").to_dict() == state.to_dict()
 
         assert store.load_protocol_result(
             "thread-1", "previous-action"
         ) == ("a" * 64, rebound)
+        tampered = {**rebound, "action": "forged"}
+        store._conn.execute(
+            "UPDATE protocol_result_replays SET response_json = ? "
+            "WHERE thread_id = ? AND causation_id = ?",
+            (json.dumps(tampered), "thread-1", "previous-action"),
+        )
+        store._conn.commit()
+        with pytest.raises(
+            ValueError,
+            match="PROTOCOL_RESULT_REPLAY_RESPONSE_MISMATCH",
+        ):
+            store.load_protocol_result("thread-1", "previous-action")
 
 
 def test_result_replay_receipt_rolls_back_with_tick() -> None:
@@ -165,7 +329,7 @@ def test_result_replay_receipt_rolls_back_with_tick() -> None:
     with SQLiteEventStore(":memory:", fault_injector=fail_after_result) as store:
         with pytest.raises(RuntimeError, match="after_result"):
             store.commit_tick(
-                events=[_event()],
+                events=_events_with_accepted_result(result_hash="b" * 64),
                 state=_state(),
                 action=_action(),
                 result_causation_id="previous-action",
@@ -185,7 +349,7 @@ def test_effect_receipts_commit_with_action_snapshot() -> None:
     )
     with SQLiteEventStore(":memory:") as store:
         store.commit_tick(
-            events=[_event()],
+            events=_events(),
             state=_state(),
             action=_action(),
             effect_receipts=[receipt],
@@ -239,7 +403,7 @@ def test_effect_receipts_roll_back_with_tick() -> None:
     with SQLiteEventStore(":memory:", fault_injector=fail_after_effects) as store:
         with pytest.raises(RuntimeError, match="after_effects"):
             store.commit_tick(
-                events=[_event()],
+                events=_events(),
                 state=_state(),
                 action=_action(),
                 effect_receipts=[receipt],
@@ -259,7 +423,7 @@ def test_effect_receipt_path_and_digest_are_fail_closed() -> None:
     with SQLiteEventStore(":memory:") as store:
         with pytest.raises(ValueError, match="EFFECT_RECEIPT_INVALID"):
             store.commit_tick(
-                events=[_event()],
+                events=_events(),
                 state=_state(),
                 action=_action(),
                 effect_receipts=[invalid],
@@ -280,7 +444,7 @@ def test_failure_at_any_write_rolls_back_whole_tick(failure_point: str) -> None:
     state = _state()
     with SQLiteEventStore(":memory:", fault_injector=fail_at) as store:
         with pytest.raises(RuntimeError, match=f"fault:{failure_point}"):
-            store.commit_tick(events=[_event()], state=state, action=_action())
+            store.commit_tick(events=_events(), state=state, action=_action())
 
         assert store.load_stream("thread-1") == []
         assert store.load_projection("thread-1") is None
@@ -305,11 +469,11 @@ def test_retry_after_injected_failure_commits_exactly_once(
     state = _state()
     with SQLiteEventStore(":memory:", fault_injector=fail_once) as store:
         with pytest.raises(RuntimeError, match=f"fault:{failure_point}"):
-            store.commit_tick(events=[_event()], state=state, action=_action())
+            store.commit_tick(events=_events(), state=state, action=_action())
 
-        store.commit_tick(events=[_event()], state=state, action=_action())
+        store.commit_tick(events=_events(), state=state, action=_action())
 
-        assert len(store.load_stream("thread-1")) == 1
+        assert len(store.load_stream("thread-1")) == 2
         assert store.load_projection("thread-1").to_dict() == state.to_dict()
         assert store.load_action_snapshot("thread-1") == _action()
 
@@ -318,14 +482,14 @@ def test_commit_rejects_cross_thread_projection_and_action() -> None:
     with SQLiteEventStore(":memory:") as store:
         with pytest.raises(ValueError, match="thread_id"):
             store.commit_tick(
-                events=[_event()],
+                events=_events(),
                 state=EngineState(thread_id="other"),
                 action=_action(),
             )
         wrong_action = {**_action(), "thread_id": "other"}
         with pytest.raises(ValueError, match="thread_id"):
             store.commit_tick(
-                events=[_event()],
+                events=_events(),
                 state=EngineState(thread_id="thread-1"),
                 action=wrong_action,
             )
@@ -335,7 +499,7 @@ def test_commit_rejects_projection_that_does_not_match_replay() -> None:
     with SQLiteEventStore(":memory:") as store:
         divergent = EngineState(thread_id="thread-1", requirement="不一致")
         with pytest.raises(ValueError, match=r"channels=.*requirement"):
-            store.commit_tick(events=[_event()], state=divergent, action=_action())
+            store.commit_tick(events=_events(), state=divergent, action=_action())
 
 
 def test_orchestrator_init_uses_event_transaction_without_checkpoint_write(

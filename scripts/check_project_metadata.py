@@ -12,7 +12,10 @@ _ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_json(path: Path) -> object:
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
 
 
 def check_metadata(root: Path) -> list[str]:
@@ -43,13 +46,14 @@ def check_metadata(root: Path) -> list[str]:
     )
     for relative in plugin_paths:
         data = _load_json(root / relative)
-        actual = data.get("version") if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            errors.append(f"{relative} 格式错误")
+            continue
+        actual = data.get("version")
         if actual != version:
             errors.append(
                 f"{relative} 版本漂移: 期望 {version}，实际 {actual!r}"
             )
-        if not isinstance(data, dict):
-            continue
         if "anthropic" in json.dumps(data).lower():
             errors.append(f"{relative} metadata 不得绑定 Anthropic 品牌")
         metadata = data.get("metadata")
@@ -75,19 +79,24 @@ def check_metadata(root: Path) -> list[str]:
     if not isinstance(marketplace, dict):
         errors.append(".claude-plugin/marketplace.json 格式错误")
     else:
-        marketplace_versions = [
-            marketplace.get("metadata", {}).get("version"),
-            *[
-                plugin.get("version")
-                for plugin in marketplace.get("plugins", [])
-                if isinstance(plugin, dict)
-            ],
-        ]
-        if any(item != version for item in marketplace_versions):
-            errors.append(
-                ".claude-plugin/marketplace.json 版本漂移: "
-                f"期望所有版本为 {version}"
-            )
+        metadata = marketplace.get("metadata")
+        plugins = marketplace.get("plugins", [])
+        if (
+            not isinstance(metadata, dict)
+            or not isinstance(plugins, list)
+            or any(not isinstance(plugin, dict) for plugin in plugins)
+        ):
+            errors.append(".claude-plugin/marketplace.json 格式错误")
+        else:
+            marketplace_versions = [
+                metadata.get("version"),
+                *(plugin.get("version") for plugin in plugins),
+            ]
+            if any(item != version for item in marketplace_versions):
+                errors.append(
+                    ".claude-plugin/marketplace.json 版本漂移: "
+                    f"期望所有版本为 {version}"
+                )
 
     readme = (root / "README.md").read_text(encoding="utf-8")
     if not re.search(

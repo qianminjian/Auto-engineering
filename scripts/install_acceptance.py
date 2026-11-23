@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,6 +20,9 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from auto_engineering.build_identity import validate_build_info  # noqa: E402
+from scripts.release_archive import (  # noqa: E402
+    release_archive_content_digest,
+)
 
 try:
     from scripts.check_host_package import check_host_package
@@ -31,6 +36,15 @@ _HOST_ENV = {
 }
 
 
+def _file_sha256(path: Path) -> str:
+    """按块计算归档文件自身的摘要，避免将整个文件载入内存。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _acceptance_environment(host: str) -> dict[str, str]:
     """构造归档 smoke 的宿主事实，不改变真实运行时门禁。"""
 
@@ -42,6 +56,7 @@ def _acceptance_environment(host: str) -> dict[str, str]:
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_SESSION_ID",
         "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
         "CODEX_SANDBOX",
     ):
         environment.pop(key, None)
@@ -51,6 +66,8 @@ def _acceptance_environment(host: str) -> dict[str, str]:
     # 该宿主事实，否则运行时应当正确地拒绝无主 CONTINUE Action。
     if host == "claude-code":
         environment["CLAUDE_CODE_SESSION_ID"] = "release-acceptance"
+    else:
+        environment["CODEX_SESSION_ID"] = "release-acceptance"
     return environment
 
 
@@ -97,6 +114,7 @@ def _run(
     env: dict[str, str],
     timeout: int = 120,
 ) -> subprocess.CompletedProcess[str]:
+    command = _command_for_platform(command)
     result = subprocess.run(
         command,
         cwd=cwd,
@@ -112,6 +130,29 @@ def _run(
     return result
 
 
+def _command_for_platform(
+    command: list[str],
+    *,
+    platform: str = sys.platform,
+) -> list[str]:
+    """Windows 通过 Git for Windows 的 POSIX shell 启动包内脚本。"""
+
+    if platform != "win32" or not command:
+        return command
+    try:
+        with Path(command[0]).open("rb") as runner_file:
+            shebang = runner_file.readline(256).strip()
+    except OSError:
+        return command
+    if shebang != b"#!/bin/sh":
+        return command
+
+    shell = shutil.which("sh") or shutil.which("bash")
+    if shell is None:
+        raise RuntimeError("WINDOWS_POSIX_SHELL_REQUIRED")
+    return [shell, *command]
+
+
 def _write_project_fixture(project: Path) -> None:
     """只写标准工程入口，证明运行时不依赖 Init Engineering manifest。"""
     (project / ".ae-state").mkdir()
@@ -122,6 +163,70 @@ def _write_project_fixture(project: Path) -> None:
         'requires-python = ">=3.12"\n',
         encoding="utf-8",
     )
+
+
+def _verify_packaged_claude_attempt_manifest(
+    plugin_root: Path,
+    workspace: Path,
+    environment: dict[str, str],
+) -> list[str]:
+    """以假宿主执行安装包适配器，核对调用前后两次持久化事实。"""
+
+    probe = workspace / "claude-attempt-probe"
+    probe.mkdir()
+    output = probe / "claude.stream.jsonl"
+    fake_claude = probe / "claude"
+    fake_claude.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "manifest = json.loads(Path(sys.argv[-1] + '.attempts.json').read_text())\n"
+        "if manifest.get('attempts') != "
+        "[{'index': 0, 'state': 'started', 'start': 0}]:\n"
+        "    raise SystemExit(76)\n"
+        "print(json.dumps({'type': 'result', 'total_cost_usd': 0.25, "
+        "'usage': {'input_tokens': 1, 'cache_read_input_tokens': 0, "
+        "'cache_creation_input_tokens': 0, 'output_tokens': 1}}))\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o700)
+    _run(
+        [
+            str(plugin_root / "scripts" / "ae-host-run"),
+            "--project-root", str(probe),
+            "--output", str(output),
+            "--max-runtime-seconds", "45",
+            "--", str(fake_claude), str(output),
+        ],
+        cwd=probe,
+        env=environment,
+        timeout=60,
+    )
+    try:
+        raw = output.read_bytes()
+        manifest = json.loads(Path(f"{output}.attempts.json").read_text(encoding="utf-8"))
+        result = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("安装制品未生成有效 Claude 逐次尝试证据") from exc
+    if (
+        not isinstance(result, dict)
+        or result.get("type") != "result"
+        or result.get("total_cost_usd") != 0.25
+        or not isinstance(manifest, dict)
+        or manifest.get("schema_version") != "1.0"
+        or manifest.get("output_bytes") != len(raw)
+        or manifest.get("output_sha256") != hashlib.sha256(raw).hexdigest()
+        or manifest.get("attempts") != [{
+            "index": 0,
+            "state": "finished",
+            "start": 0,
+            "end": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "exit_code": 0,
+        }]
+    ):
+        raise RuntimeError("安装制品 Claude 逐次尝试证据与原始输出不一致")
+    return ["claude_attempt_manifest"]
 
 
 def _last_json_object(output: str) -> dict[str, object]:
@@ -261,12 +366,18 @@ def accept_archive(
     if host not in _HOST_ENV:
         raise ValueError(f"未知宿主: {host}")
 
+    archive_file_digest = _file_sha256(archive)
+    with tarfile.open(archive, "r:gz") as package:
+        archive_digest = release_archive_content_digest(package)
+
     install_root = workspace / "plugin"
     install_root.mkdir(parents=True)
     with tarfile.open(archive, "r:gz") as package:
         _safe_extract_archive(package, install_root)
 
     build_info = _read_archive_build_info(install_root)
+    if archive_digest != build_info["content_sha256"]:
+        raise RuntimeError("归档内容摘要与 build-info.json 不一致")
     errors = check_host_package(install_root, host)
     if errors:
         raise RuntimeError("; ".join(errors))
@@ -335,12 +446,17 @@ def accept_archive(
         plugin_root,
         environment,
     )
+    claude_attempt_evidence = (
+        _verify_packaged_claude_attempt_manifest(plugin_root, workspace, environment)
+        if host == "claude-code" else []
+    )
     return {
         "host": host,
         "archive_smoke": {
             "status": "pass",
             "version": build_info["version"],
             "build_id": build_info["build_id"],
+            "archive_sha256": archive_file_digest,
             "content_sha256": build_info["content_sha256"],
             "evidence": [
                 "package_contract",
@@ -353,6 +469,7 @@ def accept_archive(
                 "manifest_free_project_profile",
                 *lifecycle_evidence,
                 *semantic_evidence,
+                *claude_attempt_evidence,
             ],
         },
         "product_install": {

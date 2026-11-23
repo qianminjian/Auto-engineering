@@ -10,7 +10,22 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from auto_engineering.host.result_fingerprint import assembly_rejection_fingerprint
+from auto_engineering.host.outcome_journal_path import (
+    OutcomeJournalPathError,
+    outcome_journal_path,
+)
+from auto_engineering.host.outcome_rejection import (
+    assembly_rejection,
+    core_rejection,
+    safe_core_rejection_violations,
+)
+from auto_engineering.host.result_fingerprint import (
+    assembly_rejection_fingerprint,
+    result_payloads_match,
+)
+from auto_engineering.host.result_fingerprint import (
+    outcomes_fingerprint as canonical_outcomes_fingerprint,
+)
 
 
 class OutcomeJournalTransitionError(ValueError):
@@ -18,24 +33,6 @@ class OutcomeJournalTransitionError(ValueError):
 
 
 MAX_ASSEMBLY_REPAIR_ATTEMPTS = 3
-
-
-def _outcomes_fingerprint(
-    action_message_id: str,
-    outcomes: Sequence[Mapping[str, Any]],
-) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            {
-                "action_message_id": action_message_id,
-                "outcomes": [dict(item) for item in outcomes],
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        ).encode("utf-8")
-    ).hexdigest()
 
 
 def _atomic_write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -68,11 +65,10 @@ class OutcomeJournal:
         self._root = project_root.resolve()
 
     def path_for(self, action_message_id: str) -> Path:
-        return (
-            self._root
-            / ".ae-state/host-runtime/outcomes"
-            / f"{action_message_id}.json"
-        )
+        try:
+            return outcome_journal_path(self._root, action_message_id)
+        except OutcomeJournalPathError as exc:
+            raise OutcomeJournalTransitionError(str(exc)) from exc
 
     def record_stale_result(
         self,
@@ -126,7 +122,10 @@ class OutcomeJournal:
         path = self.path_for(action_message_id)
         if not path.is_file():
             return None
-        value = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+            raise OutcomeJournalTransitionError("OUTCOME_JOURNAL_INVALID") from exc
         if not isinstance(value, dict):
             raise OutcomeJournalTransitionError("OUTCOME_JOURNAL_INVALID")
         return value
@@ -232,10 +231,11 @@ class OutcomeJournal:
                 history.append(dict(prior_rejection))
             raw_attempt = existing.get("attempt", 1)
             attempt = raw_attempt + 1 if isinstance(raw_attempt, int) else 2
-        rejection = {
-            "error_code": error_code,
-            "violations": list(violations),
-        }
+        rejection = assembly_rejection(
+            error_code=error_code,
+            violations=violations,
+            candidate_sha256=rejection_fingerprint,
+        )
         record: dict[str, Any] = {
             "schema_version": "1.1",
             "status": "assembly_rejected",
@@ -250,7 +250,7 @@ class OutcomeJournal:
         outcomes_fingerprint: str | None = None
         if outcomes is not None:
             assert serialized_outcomes is not None
-            outcomes_fingerprint = _outcomes_fingerprint(
+            outcomes_fingerprint = canonical_outcomes_fingerprint(
                 action_message_id,
                 serialized_outcomes,
             )
@@ -264,7 +264,7 @@ class OutcomeJournal:
                 and all(isinstance(item, Mapping) for item in existing_outcomes)
                 and isinstance(existing_fingerprint, str)
                 and existing_fingerprint
-                == _outcomes_fingerprint(action_message_id, existing_outcomes)
+                == canonical_outcomes_fingerprint(action_message_id, existing_outcomes)
             )
             if existing_pair_is_valid:
                 # Worker facts are immutable once journaled, but the pair must
@@ -300,10 +300,9 @@ class OutcomeJournal:
         record.update({
             "status": "rejected",
             "repairable": attempt < MAX_ASSEMBLY_REPAIR_ATTEMPTS,
-            "rejection": {
-                "error_code": error_code,
-                "violations": list(violations),
-            },
+            "rejection": core_rejection(
+                error_code=error_code, violations=violations, record=record,
+            ),
         })
         _atomic_write(self.path_for(action_message_id), record)
         return record
@@ -364,7 +363,7 @@ class OutcomeJournal:
         submitted_result: Mapping[str, Any],
         core_response: Mapping[str, Any],
     ) -> bool:
-        """按 Core 对候选 Result 的真实响应完成事务；返回是否需修复。"""
+        """按 Core 响应完成候选 Result 事务。"""
 
         action_message_id = submitted_result.get("causation_id")
         result_message_id = submitted_result.get("message_id")
@@ -373,18 +372,23 @@ class OutcomeJournal:
         record = self.load(action_message_id)
         if record is None or record.get("status") != "prepared":
             return False
+        if not result_payloads_match(record.get("result"), submitted_result):
+            raise OutcomeJournalTransitionError("OUTCOME_RESULT_PAYLOAD_MISMATCH")
         if core_response.get("action") == "error":
             raw_code = core_response.get("error_code")
             raw_violations = core_response.get("violations")
+            error_code = raw_code if isinstance(raw_code, str) else "RESULT_REJECTED"
+            violations = (
+                [str(item) for item in raw_violations]
+                if isinstance(raw_violations, list) else []
+            )
             self.reject(
                 action_message_id,
-                error_code=(
-                    raw_code if isinstance(raw_code, str) else "RESULT_REJECTED"
-                ),
-                violations=(
-                    [str(item) for item in raw_violations]
-                    if isinstance(raw_violations, list)
-                    else []
+                error_code=error_code,
+                violations=safe_core_rejection_violations(
+                    error_code,
+                    core_response.get("message"),
+                    violations,
                 ),
             )
             return True

@@ -3,69 +3,84 @@
 from __future__ import annotations
 
 import json
-import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from auto_engineering.cli.host_resume_platform import resume_host_platform
+from auto_engineering.cli.host_worker_artifact_paths import (
+    existing_worker_generations,
+    has_worker_generation_artifact,
+)
+from auto_engineering.cli.host_worker_ownership import (
+    ExecutionOwnershipUncertainError,
+    worker_has_recoverable_artifact,
+    workers_without_terminal_observation,
+)
+from auto_engineering.host.outcome_journal import (
+    OutcomeJournal,
+    OutcomeJournalTransitionError,
+)
 from auto_engineering.host.path_contract import (
     worker_native_result_path,
     worker_outcome_path,
 )
+from auto_engineering.host.runtime_driver import host_build_id_from_action
+from auto_engineering.host.worker_evidence import HostEvidenceValidationError
 
 
-def resume_host_platform(root: Path, action: Mapping[str, object]) -> str | None:
-    """恢复 active Action 时复用上一次宿主平台，避免合同跨宿主漂移。"""
-
-    from auto_engineering.host import HostPlatform
-    from auto_engineering.host.runtime_driver import HostRunLeaseStore
-
+def _owner_termination_proven(
+    stop_reports: object,
+    *,
+    action: Mapping[str, object],
+    generation: int,
+    current_session_id: str,
+    expected_owner_session_id: str | None = None,
+    expected_build_id: str | None = None,
+    expected_platform: str | None = None,
+) -> bool:
     thread_id = action.get("thread_id")
     message_id = action.get("message_id")
-    if not isinstance(thread_id, str) or not isinstance(message_id, str):
-        return None
-
-    lease = HostRunLeaseStore(root).load()
+    build_id = expected_build_id or host_build_id_from_action(action)
+    checker = getattr(stop_reports, "owner_termination_proven_for_action", None)
     if (
-        lease is not None
-        and lease.thread_id == thread_id
-        and lease.action_message_id == message_id
+        not isinstance(thread_id, str)
+        or not isinstance(message_id, str)
+        or build_id is None
+        or not callable(checker)
     ):
-        try:
-            return HostPlatform(lease.platform).value
-        except ValueError:
-            return None
+        return False
+    return bool(checker(
+        thread_id=thread_id,
+        action_message_id=message_id,
+        execution_generation=generation,
+        current_session_id=current_session_id,
+        expected_build_id=build_id,
+        expected_owner_session_id=expected_owner_session_id,
+        expected_platform=expected_platform,
+    ))
 
-    report_root = root.resolve() / ".ae-state" / "host-runtime" / "stop-reports"
-    candidates: list[tuple[float, str]] = []
-    for path in report_root.glob("*.json"):
-        try:
-            report = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, TypeError):
-            continue
-        if not isinstance(report, Mapping):
-            continue
-        if (
-            report.get("thread_id") != thread_id
-            or report.get("action_message_id") != message_id
-            or report.get("disposition") != "CONTINUE"
-            or report.get("lease_cleared") is not True
-        ):
-            continue
-        platform = report.get("platform")
-        if not isinstance(platform, str):
-            continue
-        try:
-            normalized = HostPlatform(platform).value
-        except ValueError:
-            continue
-        try:
-            modified = path.stat().st_mtime
-        except OSError:
-            modified = 0.0
-        candidates.append((modified, normalized))
-    if candidates:
-        return max(candidates, key=lambda item: item[0])[1]
-    return None
+
+def _artifact_checker_for_generation(
+    action: Mapping[str, object], root: Path, generation: int
+) -> Callable[[str], bool]:
+    def check(worker_id: str) -> bool:
+        return worker_has_recoverable_artifact(
+            action,
+            root,
+            worker_id,
+            generation,
+            artifact_checker=_has_recoverable_worker_artifact,
+        )
+
+    return check
+
+
+def _has_worker_generation_artifact(
+    action: Mapping[str, object], root: Path, generation: int
+) -> bool:
+    """保留私有调用点；检查逻辑唯一归属 artifact path 模块。"""
+
+    return has_worker_generation_artifact(action, root, generation)
 
 
 def bind_worker_execution_identity(
@@ -79,14 +94,22 @@ def bind_worker_execution_identity(
     if not isinstance(action.get("spawn"), Mapping):
         return action
     message_id = action.get("message_id")
-    if not isinstance(message_id, str) or not message_id:
+    thread_id = action.get("thread_id")
+    if (
+        not isinstance(message_id, str)
+        or not message_id
+        or not isinstance(thread_id, str)
+        or not thread_id
+    ):
         return action
     from auto_engineering.host import HostPlatform, detect_host
     from auto_engineering.host.runtime_driver import (
         HostRunLeaseStore,
         fencing_token_for,
+        host_build_id_from_action,
         host_session_id_from_environ,
     )
+    from auto_engineering.host.stop_report import HostStopReportStore
 
     detection = detect_host()
     if detection.platform is HostPlatform.UNKNOWN:
@@ -95,9 +118,13 @@ def bind_worker_execution_identity(
     if not session_id:
         return action
     previous = HostRunLeaseStore(root).load()
-    failure_journal = (
-        root / ".ae-state/host-runtime/outcomes" / f"{message_id}.json"
-    )
+    stop_reports = HostStopReportStore(root)
+    try:
+        failure_journal = OutcomeJournal(root).path_for(message_id)
+    except OutcomeJournalTransitionError as exc:
+        raise HostEvidenceValidationError(
+            ("ACTION_IDENTITY_INVALID",)
+        ) from exc
     try:
         journal = json.loads(failure_journal.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -110,37 +137,126 @@ def bind_worker_execution_identity(
     recovered_generation: int | None = None
     if previous is not None and previous.action_message_id == message_id:
         generation = previous.execution_generation
-        if previous.host_session_id != session_id:
+        if (
+            previous.host_session_id != session_id
+            or previous.platform != detection.platform.value
+            or previous.thread_id != thread_id
+            or previous.build_id != host_build_id_from_action(action)
+        ):
+            if not _owner_termination_proven(
+                stop_reports,
+                action=action,
+                generation=generation,
+                current_session_id=session_id,
+                expected_owner_session_id=previous.host_session_id,
+                expected_build_id=previous.build_id,
+                expected_platform=previous.platform,
+            ):
+                raise ExecutionOwnershipUncertainError(
+                    [],
+                    generation,
+                    owner_session_id=previous.host_session_id,
+                    owner_uncertain=True,
+                )
             # 跨会话只能复用 canonical parser 已确认的 native 事实。仅凭
             # 文件存在不能恢复旧代：半写入、空对象或自然语言回包都可能
             # 占住旧路径，随后让新的宿主在同一 generation 无限重复失败。
             # 同会话则保留当前代，由唯一 record 边界完成原地 repair。
             for candidate in range(previous.execution_generation, 0, -1):
                 if _has_recoverable_worker_artifact(action, root, candidate):
+                    uncertain_workers = workers_without_terminal_observation(
+                        action,
+                        root,
+                        candidate,
+                        recoverable_artifact_for_worker=(
+                            _artifact_checker_for_generation(
+                                action, root, candidate
+                            )
+                        ),
+                    )
+                    if uncertain_workers:
+                        raise ExecutionOwnershipUncertainError(
+                            uncertain_workers, candidate
+                        )
                     recovered_generation = candidate
                     generation = candidate
                     break
             if recovered_generation is None:
+                uncertain_workers = workers_without_terminal_observation(
+                    action, root, previous.execution_generation
+                )
+                if uncertain_workers:
+                    raise ExecutionOwnershipUncertainError(
+                        uncertain_workers, previous.execution_generation
+                    )
                 generation = previous.execution_generation + 1
     else:
-        generation = 1
-        existing_generations = _existing_worker_generations(action, root)
-        if existing_generations:
-            latest = max(existing_generations)
+        existing_generations = existing_worker_generations(action, root)
+        reported_generation = stop_reports.latest_generation_for_action(
+            thread_id=thread_id,
+            action_message_id=message_id,
+        )
+        latest_generation = max(
+            max(existing_generations, default=0), reported_generation or 0
+        )
+        if latest_generation:
+            if not _owner_termination_proven(
+                stop_reports,
+                action=action,
+                generation=latest_generation,
+                current_session_id=session_id,
+                expected_platform=detection.platform.value,
+            ):
+                raise ExecutionOwnershipUncertainError(
+                    [], latest_generation, owner_uncertain=True
+                )
             # Stop Report 清理 lease 后，不能无条件回到 generation 1。
             # 只有最新代的 native 或私有业务 artifact 能被唯一边界接受时
             # 才复用；否则递增到新路径，保留旧证据并避免重复消费半成品。
-            generation = (
-                latest
-                if _has_recoverable_worker_artifact(action, root, latest)
-                else latest + 1
+            has_recoverable_artifact = _has_recoverable_worker_artifact(
+                action, root, latest_generation
             )
+            uncertain_workers = workers_without_terminal_observation(
+                action,
+                root,
+                latest_generation,
+                recoverable_artifact_for_worker=(
+                    lambda worker_id: worker_has_recoverable_artifact(
+                        action,
+                        root,
+                        worker_id,
+                        latest_generation,
+                        artifact_checker=_has_recoverable_worker_artifact,
+                    )
+                    if has_recoverable_artifact
+                    else False
+                ),
+            )
+            if uncertain_workers:
+                raise ExecutionOwnershipUncertainError(
+                    uncertain_workers, latest_generation
+                )
+            generation = (
+                latest_generation
+                if has_recoverable_artifact
+                else latest_generation + 1
+            )
+        else:
+            generation = 1
     if (
         has_failure_journal
         and recovered_generation is None
     ):
         failure_attempt = journal.get("failure_attempt")
-        if isinstance(failure_attempt, int) and not isinstance(failure_attempt, bool):
+        has_protocol_recovery_artifact = (
+            journal.get("status") == "protocol_failed"
+            and _has_recoverable_worker_artifact(action, root, generation)
+        )
+        if (
+            isinstance(failure_attempt, int)
+            and not isinstance(failure_attempt, bool)
+            and not has_protocol_recovery_artifact
+        ):
             generation = max(generation, failure_attempt + 1)
     bound = dict(action)
     bound["execution_generation"] = generation
@@ -166,73 +282,6 @@ def bind_worker_execution_identity(
     return bound
 
 
-def _has_worker_generation_artifact(
-    action: Mapping[str, object], root: Path, generation: int
-) -> bool:
-    """判断当前 Action 的某一代是否已有宿主/Worker 事实。"""
-
-    if generation < 1:
-        return False
-    message_id = action.get("message_id")
-    spawn = action.get("spawn")
-    invocations = spawn.get("invocations") if isinstance(spawn, Mapping) else None
-    if not isinstance(message_id, str) or not message_id or not isinstance(invocations, list):
-        return False
-    root = root.resolve()
-    for invocation in invocations:
-        if not isinstance(invocation, Mapping):
-            continue
-        worker_id = invocation.get("worker_id")
-        if not isinstance(worker_id, str) or not worker_id:
-            continue
-        for relative in (
-            worker_native_result_path(message_id, worker_id, generation),
-            worker_outcome_path(message_id, worker_id, generation),
-        ):
-            candidate = (root / relative).resolve()
-            if root in candidate.parents and candidate.is_file():
-                return True
-    return False
-
-
-def _existing_worker_generations(
-    action: Mapping[str, object], root: Path
-) -> set[int]:
-    """列出当前 Action 预期路径上已经落盘的 generation。"""
-
-    message_id = action.get("message_id")
-    spawn = action.get("spawn")
-    invocations = spawn.get("invocations") if isinstance(spawn, Mapping) else None
-    if not isinstance(message_id, str) or not message_id or not isinstance(invocations, list):
-        return set()
-    root = root.resolve()
-    generations: set[int] = set()
-    for invocation in invocations:
-        if not isinstance(invocation, Mapping):
-            continue
-        worker_id = invocation.get("worker_id")
-        if not isinstance(worker_id, str) or not worker_id:
-            continue
-        for relative in (
-            worker_native_result_path(message_id, worker_id, 1),
-            worker_outcome_path(message_id, worker_id, 1),
-        ):
-            directory = (root / relative).resolve().parent
-            prefix = Path(relative).name.removesuffix("-g1.json")
-            if directory == root or root not in directory.parents:
-                continue
-            try:
-                candidates = directory.glob(f"{prefix}-g*.json")
-            except OSError:
-                continue
-            pattern = re.compile(rf"^{re.escape(prefix)}-g([1-9][0-9]*)\.json$")
-            for candidate in candidates:
-                match = pattern.fullmatch(candidate.name)
-                if match is not None and candidate.is_file():
-                    generations.add(int(match.group(1)))
-    return generations
-
-
 def _has_valid_native_result_artifact(
     action: Mapping[str, object], root: Path, generation: int
 ) -> bool:
@@ -246,6 +295,9 @@ def _has_valid_native_result_artifact(
     if not isinstance(message_id, str) or not message_id or not isinstance(invocations, list):
         return False
     from auto_engineering.host.worker_evidence import _native_business_artifact
+    from auto_engineering.host.worker_native_result_parser import (
+        load_native_worker_json,
+    )
 
     root = root.resolve()
     for invocation in invocations:
@@ -260,7 +312,9 @@ def _has_valid_native_result_artifact(
         if root not in native_path.parents or not native_path.is_file():
             continue
         try:
-            native_value = json.loads(native_path.read_text(encoding="utf-8"))
+            native_value = load_native_worker_json(
+                native_path.read_text(encoding="utf-8")
+            )
             native_status = (
                 native_value.get("status")
                 if isinstance(native_value, Mapping)
@@ -335,4 +389,8 @@ def _has_recoverable_worker_artifact(
     )
 
 
-__all__ = ["bind_worker_execution_identity", "resume_host_platform"]
+__all__ = [
+    "ExecutionOwnershipUncertainError",
+    "bind_worker_execution_identity",
+    "resume_host_platform",
+]

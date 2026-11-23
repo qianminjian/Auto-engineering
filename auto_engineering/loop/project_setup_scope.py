@@ -14,10 +14,7 @@ from typing import Protocol
 
 from auto_engineering.engine.state import EngineState
 from auto_engineering.project_profile.models import ProjectProfile
-from auto_engineering.utils.project_files import (
-    PROJECT_SCAN_SKIP_DIRS,
-    iter_project_files,
-)
+from auto_engineering.utils.project_files import iter_project_files
 
 
 class ProjectSetupScopeOwner(Protocol):
@@ -53,14 +50,22 @@ def project_setup_scope_violations(
         return {}
     state = _state(owner)
     baseline = set(state.project_setup_baseline_files)
-    added = sorted(set(project_setup_files(owner)) - baseline)
+    baseline_hashes = state.project_setup_baseline_hashes
+    current_hashes = project_setup_file_hashes(owner)
+    changed = set(baseline) ^ set(current_hashes)
+    changed.update(
+        relative_name
+        for relative_name in baseline.intersection(current_hashes)
+        if baseline_hashes.get(relative_name) != current_hashes[relative_name]
+    )
+    changed_files = sorted(changed)
     source_roots = tuple(Path(root).as_posix().rstrip("/") for root in profile.source_roots)
     test_roots = tuple(Path(root).as_posix().rstrip("/") for root in profile.test_roots)
     violations: dict[str, list[str]] = {
         "business_implementation": [],
         "business_tests": [],
     }
-    for relative_name in added:
+    for relative_name in changed_files:
         relative = Path(relative_name)
         nested_test_root = (
             path_is_under_any(relative, source_roots)
@@ -77,21 +82,37 @@ def project_setup_scope_violations(
                 "jest.setup.js", "jest.setup.ts",
             }
         )
+        test_toolchain_config = (
+            relative.name.lower() == "tsconfig.json"
+            and path_is_under_any(relative, test_roots)
+        )
         is_test = (
-            path_is_under_any(relative, test_roots)
-            or nested_test_root
-            or (path_is_under_any(relative, source_roots) and conventional_test_file)
+            not test_toolchain_config
+            and (
+                path_is_under_any(relative, test_roots)
+                or nested_test_root
+                or (
+                    path_is_under_any(relative, source_roots)
+                    and conventional_test_file
+                )
+            )
         )
         if is_test:
             if not (
-                relative.name in {"__init__.py", "conftest.py"}
-                or is_minimal_setup_test(owner, relative)
-                or is_minimal_setup_source(owner, relative)
+                relative_name not in baseline
+                and (
+                    relative.name in {"__init__.py", "conftest.py"}
+                    or is_minimal_setup_test(owner, relative)
+                    or is_minimal_setup_source(owner, relative)
+                )
             ):
                 violations["business_tests"].append(relative_name)
-        elif path_is_under_any(relative, source_roots) and not (
-            is_minimal_setup_source(owner, relative)
-            or is_minimal_setup_test(owner, relative)
+        elif path_is_under_any(relative, source_roots) and (
+            relative_name in baseline
+            or not (
+                is_minimal_setup_source(owner, relative)
+                or is_minimal_setup_test(owner, relative)
+            )
         ):
             violations["business_implementation"].append(relative_name)
     return {kind: paths[:20] for kind, paths in violations.items() if paths}
@@ -132,7 +153,8 @@ def is_minimal_setup_test(owner: ProjectSetupScopeOwner, relative: Path) -> bool
     allowed_external = {
         "@testing-library/jest-dom", "@testing-library/jest-dom/vitest",
         "@testing-library/react", "jsdom", "pytest", "react", "react-dom",
-        "react-dom/client", "subprocess", "sys", "typing", "unittest", "vitest",
+        "react-dom/client", "__future__", "subprocess", "sys", "typing",
+        "unittest", "vitest",
     }
     if any(item.startswith((".", "/")) for item in imported):
         return all(
@@ -318,34 +340,27 @@ def project_setup_fingerprint(owner: ProjectSetupScopeOwner) -> str:
     return digest.hexdigest()
 
 
-def project_setup_snapshot_files(
-    owner: ProjectSetupScopeOwner,
-    profile: ProjectProfile,
-) -> list[str]:
-    """为 setup Gate 构造有界、项目内的确定性文件快照。"""
-    excluded = PROJECT_SCAN_SKIP_DIRS
+def project_setup_file_hashes(owner: ProjectSetupScopeOwner) -> dict[str, str]:
+    """为 Setup 范围校验生成可持久化的路径到内容摘要映射。"""
     root = owner.project_root.resolve()
-    selected: set[str] = set()
-    for evidence in profile.evidence:
-        candidate = owner.project_root / evidence.source
-        if (
-            candidate.is_file()
-            and not excluded.intersection(Path(evidence.source).parts)
-            and candidate.resolve().is_relative_to(root)
-        ):
-            selected.add(candidate.relative_to(owner.project_root).as_posix())
-    for root_name in (*profile.source_roots, *profile.test_roots):
-        source_root = owner.project_root / root_name
-        if not source_root.is_dir() or not source_root.resolve().is_relative_to(root):
-            continue
-        for candidate in iter_project_files(source_root, skip_dirs=excluded):
-            if not candidate.is_symlink():
-                selected.add(candidate.relative_to(root).as_posix())
-                if len(selected) > 10_000:
-                    raise ValueError("PROJECT_SETUP_SNAPSHOT_TOO_LARGE: 超过 10000 个文件")
-    if not selected:
-        raise ValueError("PROJECT_SETUP_SNAPSHOT_EMPTY: 无可验证项目文件")
-    return sorted(selected)
+    hashes: dict[str, str] = {}
+    for relative_name in project_setup_files(owner):
+        candidate = root / relative_name
+        digest = hashlib.sha256()
+        try:
+            if candidate.is_symlink():
+                digest.update(b"symlink\0")
+                digest.update(str(candidate.readlink()).encode("utf-8"))
+            else:
+                with candidate.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        digest.update(chunk)
+        except OSError as exc:
+            raise ValueError(
+                f"PROJECT_SETUP_BASELINE_UNREADABLE: {relative_name}"
+            ) from exc
+        hashes[relative_name] = digest.hexdigest()
+    return hashes
 
 
 __all__ = [
@@ -357,5 +372,4 @@ __all__ = [
     "project_setup_files",
     "project_setup_fingerprint",
     "project_setup_scope_violations",
-    "project_setup_snapshot_files",
 ]

@@ -7,17 +7,46 @@ Action 合同完成审计后，把受约束的 ``findings`` 放入 Gate contract
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from auto_engineering.gates.base import Gate, GateVerdict
+from auto_engineering.loop.deep_audit_contract import validate_deep_audit_findings
 
 __all__ = [
-    "DeepAuditFinding", "DeepAuditGate", "DeepAuditReport", "recount_findings",
+    "DeepAuditFinding", "DeepAuditGate", "DeepAuditReport",
+    "audit_file_count_mismatch", "recount_findings",
 ]
 
 # B6.7a 去重: severity 排序 (值越小越严重, 合并时保留最严重)
 _SEV_RANK = {"P0": 0, "P1": 1, "P2": 2}
+
+
+def audit_file_count_mismatch(
+    reported_count: object,
+    scope_files: object,
+) -> str | None:
+    """只接受与 Core 审计文件范围一致的严格整数计数。"""
+
+    if (
+        isinstance(scope_files, (str, bytes))
+        or not isinstance(scope_files, Sequence)
+        or any(not isinstance(path, str) or not path.strip() for path in scope_files)
+    ):
+        return "Core 提供的审计文件范围无效，不能确认审计覆盖数。"
+    expected_count = len(set(scope_files))
+    if type(reported_count) is not int:
+        return (
+            "total_audited_files 必须是整数，不能由布尔值或其他类型代替；"
+            f"请按 Core 指定范围填写 expected={expected_count}。"
+        )
+    if reported_count != expected_count:
+        return (
+            "审计报告文件数与 Core 指定范围不一致："
+            f"expected={expected_count}, reported={reported_count}。"
+        )
+    return None
 
 
 def _normalize_agent_source(raw: object) -> list[str]:
@@ -100,13 +129,17 @@ def recount_findings(raw_findings: list) -> tuple[list[dict], int, int, int]:
     DeepAuditGate.run() 与 tick 编排 (plate/system_deep_audit 路由) 共用此入口,
     消解 '路由信任 Agent 自报计数' 的静默失效 (§B6.7a line 1068)。
     """
+    errors = validate_deep_audit_findings(raw_findings)
+    if errors:
+        raise ValueError("; ".join(errors))
+
     parsed: list[DeepAuditFinding] = []
     for f in raw_findings or []:
         if isinstance(f, DeepAuditFinding):
             f.agent_source = _normalize_agent_source(f.agent_source)
             parsed.append(f)
-        elif isinstance(f, dict):
-            parsed.append(_finding_from_dict(f))
+        elif isinstance(f, Mapping):
+            parsed.append(_finding_from_dict(dict(f)))
     deduped = _dedup_findings(parsed)
     blocking = [
         f for f in deduped
@@ -177,7 +210,43 @@ class DeepAuditGate(Gate):
         """
         report = DeepAuditReport()
         findings_raw = self.contracts.get("findings", []) if self.contracts else []
+        if self.contracts and (
+            "audit_scope_files" in self.contracts
+            or "total_audited_files" in self.contracts
+        ):
+            scope_files = self.contracts.get("audit_scope_files")
+            mismatch = audit_file_count_mismatch(
+                self.contracts.get("total_audited_files"),
+                scope_files,
+            )
+            if mismatch:
+                return GateVerdict(
+                    gate_name=self.name,
+                    passed=False,
+                    message="DeepAuditGate: " + mismatch,
+                    details={
+                        "p0_count": 0,
+                        "p1_count": 0,
+                        "p2_count": 0,
+                        "total_audited_files": 0,
+                        "input_errors": [mismatch],
+                        "findings": [],
+                    },
+                    suggestions=["按 Core 指定范围完成审计并重新提交准确文件数。"],
+                )
+            if isinstance(scope_files, Sequence) and not isinstance(
+                scope_files, (str, bytes)
+            ):
+                report.total_audited_files = len(set(scope_files))
         # B6.7a: 去重 + 重算为权威计数 (与 tick 编排共用同一入口, 见 recount_findings)
+        input_errors = validate_deep_audit_findings(findings_raw)
+        if input_errors:
+            return GateVerdict(
+                gate_name=self.name,
+                passed=False,
+                message="DeepAuditGate: 输入无效，拒绝继续审计",
+                details={"input_errors": input_errors, "findings": []},
+            )
         deduped, p0, p1, p2 = recount_findings(findings_raw)
         report.findings = [_finding_from_dict(d) for d in deduped]
         report.p0_count, report.p1_count, report.p2_count = p0, p1, p2

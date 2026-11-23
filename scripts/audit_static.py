@@ -65,6 +65,14 @@ def _handler_has_observable_outcome(handler: ast.ExceptHandler) -> bool:
     return False
 
 
+def _catches_broad_exception(exception_type: ast.expr | None) -> bool:
+    if isinstance(exception_type, ast.Name):
+        return exception_type.id in {"Exception", "BaseException"}
+    if isinstance(exception_type, ast.Tuple):
+        return any(_catches_broad_exception(item) for item in exception_type.elts)
+    return exception_type is None
+
+
 def audit_silent_except() -> list[str]:
     errors: list[str] = []
     for path in _python_files():
@@ -72,13 +80,7 @@ def audit_silent_except() -> list[str]:
         for node in ast.walk(tree):
             if not isinstance(node, ast.ExceptHandler):
                 continue
-            catches_exception = (
-                node.type is None
-                or (
-                    isinstance(node.type, ast.Name)
-                    and node.type.id in {"Exception", "BaseException"}
-                )
-            )
+            catches_exception = _catches_broad_exception(node.type)
             if catches_exception and not _handler_has_observable_outcome(node):
                 errors.append(
                     f"{path.relative_to(ROOT).as_posix()}:{node.lineno} 静默吞异常"

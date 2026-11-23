@@ -44,6 +44,78 @@ class TestSessionTranscriptParserCollect:
         assert result["message_count"] == 0
         assert result["source"] == "transcript"
 
+    def test_first_snapshot_stays_pending_until_session_is_read(
+        self, tmp_path, monkeypatch,
+    ):
+        import auto_engineering.metrics.transcript_parser as transcript_parser
+
+        projects_root = tmp_path / "claude-projects"
+        monkeypatch.setattr(transcript_parser, "_CC_PROJECTS_DIR", projects_root)
+        parser = SessionTranscriptParser(tmp_path)
+
+        assert parser.collect()["host_contexts"] == []
+        session_file = projects_root / _encode_cwd(str(tmp_path)) / "session.jsonl"
+        session_file.parent.mkdir(parents=True)
+        session_file.write_text(json.dumps({
+            "type": "assistant",
+            "message": {
+                "id": "message-1",
+                "model": "claude-test",
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            },
+        }) + "\n")
+
+        result = parser.collect()
+
+        assert result["input_tokens"] == 20
+        assert result["host_contexts"][0]["cumulative_snapshot"] is True
+
+    def test_late_read_subagent_gets_its_own_cumulative_snapshot(
+        self, tmp_path, monkeypatch,
+    ):
+        import auto_engineering.metrics.transcript_parser as transcript_parser
+
+        projects_root = tmp_path / "claude-projects"
+        monkeypatch.setattr(transcript_parser, "_CC_PROJECTS_DIR", projects_root)
+        session_dir = projects_root / _encode_cwd(str(tmp_path))
+        session_file = session_dir / "session-one.jsonl"
+        child_file = session_dir / "session-one" / "subagents" / "agent-42.jsonl"
+
+        def assistant(message_id: str, input_tokens: int) -> dict:
+            return {"type": "assistant", "message": {
+                "id": message_id,
+                "model": "claude-test",
+                "usage": {"input_tokens": input_tokens, "output_tokens": 5},
+            }}
+
+        session_file.parent.mkdir(parents=True)
+        session_file.write_text(json.dumps(assistant("main-1", 30)) + "\n")
+        child_file.parent.mkdir(parents=True)
+        child_file.write_text(json.dumps(assistant("worker-1", 20)) + "\n")
+        parser = SessionTranscriptParser(tmp_path)
+        original_read = SessionTranscriptParser._read_incremental
+        child_readable = False
+
+        def flaky_read(self, filepath: Path, offset: int):
+            if filepath == child_file and not child_readable:
+                raise OSError("temporary child transcript read failure")
+            return original_read(self, filepath, offset)
+
+        monkeypatch.setattr(SessionTranscriptParser, "_read_incremental", flaky_read)
+
+        first = parser.collect()
+        assert first["host_contexts"][0]["cumulative_snapshot"] is True
+        assert len(first["host_contexts"]) == 1
+
+        child_readable = True
+        second = parser.collect()
+
+        child_context = next(
+            context for context in second["host_contexts"]
+            if context["host_context_id"].endswith(":agent-42")
+        )
+        assert child_context["cumulative_snapshot"] is True
+
     def test_collect_empty_when_no_jsonl_files(self, tmp_path, monkeypatch):
         """Session dir exists but has no .jsonl files."""
         encoded = _encode_cwd(str(tmp_path))
@@ -84,6 +156,14 @@ class TestSessionTranscriptParserCollect:
         assert result["output_tokens"] == 200
         assert "claude-sonnet-4-6" in result["model"]
         assert result["message_count"] == 1
+        assert result["host_contexts"][0]["cumulative_snapshot"] is True
+
+        restarted = SessionTranscriptParser(tmp_path)
+        monkeypatch.setattr(
+            SessionTranscriptParser, "_find_latest_session", fake_find)
+        replayed = restarted.collect()
+        assert replayed["input_tokens"] == 500
+        assert replayed["host_contexts"][0]["cumulative_snapshot"] is True
 
     def test_collect_preserves_cache_read_and_write_usage(self, tmp_path, monkeypatch):
         encoded = _encode_cwd(str(tmp_path))
@@ -284,7 +364,14 @@ class TestSessionTranscriptParserCollect:
         main_file = session_dir / "session.jsonl"
         subagent_dir = session_dir / main_file.stem / "subagents"
         subagent_dir.mkdir(parents=True, exist_ok=True)
-        main_file.write_text("")
+        main_file.write_text(json.dumps({
+            "type": "assistant",
+            "message": {
+                "id": "main_001",
+                "model": "claude-sonnet-4-6",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            },
+        }) + "\n")
 
         agent_file = subagent_dir / "agent-explore.jsonl"
         agent_file.write_text(json.dumps({
@@ -302,10 +389,77 @@ class TestSessionTranscriptParserCollect:
 
         parser = FakeParser(tmp_path)
         result = parser.collect()
-        assert result["input_tokens"] == 300
-        assert result["output_tokens"] == 120
+        assert result["input_tokens"] == 400
+        assert result["output_tokens"] == 130
         assert "claude-haiku-4-5" in result["model"]
-        assert result["message_count"] == 1
+        assert result["message_count"] == 2
+        assert {
+            context["host_context_id"] for context in result["host_contexts"]
+        } == {"anthropic:session", "anthropic:agent-explore"}
+        assert sum(context["input_tokens"] for context in result["host_contexts"]) == 400
+
+
+class TestCodexContextUsage:
+    def test_collect_keeps_parent_and_worker_usage_separate(self, tmp_path):
+        sessions_root = tmp_path / "sessions"
+        rollout_dir = sessions_root / "2026" / "10" / "04"
+        rollout_dir.mkdir(parents=True)
+        main_file = rollout_dir / "thread-1.jsonl"
+        child_file = rollout_dir / "worker-1.jsonl"
+
+        def write_rollout(path: Path, *, session_id: str, parent: str | None,
+                          input_tokens: int, cached_tokens: int,
+                          output_tokens: int, round_trips: int = 1) -> None:
+            meta = {
+                "session_id": session_id,
+                "cwd": str(tmp_path),
+                "thread_source": "main" if parent is None else "subagent",
+            }
+            if parent is not None:
+                meta["parent_thread_id"] = parent
+            token_count = {"type": "event_msg", "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": {
+                    "input_tokens": input_tokens,
+                    "cached_input_tokens": cached_tokens,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": output_tokens,
+                }},
+            }}
+            records = [
+                {"type": "session_meta", "payload": meta},
+                {"type": "turn_context", "payload": {"model": "gpt-test"}},
+                *[token_count for _ in range(round_trips)],
+            ]
+            path.write_text(
+                "\n".join(json.dumps(record) for record in records) + "\n",
+                encoding="utf-8",
+            )
+
+        write_rollout(
+            main_file, session_id="thread-1", parent=None,
+            input_tokens=40, cached_tokens=10, output_tokens=3,
+            round_trips=2,
+        )
+        write_rollout(
+            child_file, session_id="worker-1", parent="thread-1",
+            input_tokens=70, cached_tokens=20, output_tokens=5,
+        )
+        parser = CodexSessionTranscriptParser(
+            tmp_path, thread_id="thread-1", sessions_root=sessions_root,
+        )
+
+        result = parser.collect()
+
+        assert {context["host_context_id"] for context in result["host_contexts"]} == {
+            "openai:thread-1", "openai:worker-1",
+        }
+        assert sum(context["input_tokens"] for context in result["host_contexts"]) == 80
+        assert result["input_tokens"] == 80
+        assert {
+            context["host_context_id"]: context["round_trips"]
+            for context in result["host_contexts"]
+        } == {"openai:thread-1": 2, "openai:worker-1": 1}
 
     def test_flat_subagent_directory_is_not_a_runtime_source(self, tmp_path, monkeypatch):
         """旧的 session 目录扁平 subagents 路径不得再被读取。"""
@@ -362,7 +516,7 @@ class TestSessionTranscriptParserCollect:
             def _read_incremental(self, filepath, offset):
                 if filepath.name.startswith("agent-"):
                     raise ValueError("bad subagent transcript")
-                return offset, 0, 0, 0, 0, set(), 0
+                return offset, 0, 0, 0, 0, set(), 0, True
 
         result = FailingSubagentParser(tmp_path).collect()
         assert result["input_tokens"] == 0

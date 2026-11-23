@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from auto_engineering.engine.state import EngineState
 from auto_engineering.loop.actions import build_terminal_acceptance_summary
@@ -29,6 +30,7 @@ class StateReconciliationOutcome:
     choice: str
     intent: Mapping[str, Any]
     response: Mapping[str, Any]
+    new_thread_id: str | None = None
 
 
 class StateReconciliationService:
@@ -40,14 +42,14 @@ class StateReconciliationService:
 
         envelope, _, replay = self._validate_protocol_identity(result)
         if replay is not None:
-            self._outcome_from_response(replay)
+            self.outcome_from_replay(envelope.thread_id, replay)
             return
         self._validate_active_selection(result, envelope)
 
     def select(self, result: Mapping[str, Any]) -> StateReconciliationOutcome:
         envelope, result_hash, replay = self._validate_protocol_identity(result)
         if replay is not None:
-            return self._outcome_from_response(replay)
+            return self.outcome_from_replay(envelope.thread_id, replay)
 
         state, intent, choice = self._validate_active_selection(
             result, envelope
@@ -57,12 +59,27 @@ class StateReconciliationService:
         reconciliation = state.state_reconciliation
         assert isinstance(reconciliation, Mapping)
 
+        new_thread_id = str(uuid4())
         selected = dict(reconciliation)
-        selected.update({"status": "selected", "choice": choice})
+        selected.update({
+            "status": "selected", "choice": choice,
+            "new_thread_id": new_thread_id,
+        })
         sequence = self._events.next_sequence(state.thread_id)
-        selected_event = LoopEvent.create(
+        result_accepted_event = LoopEvent.create(
             thread_id=state.thread_id,
             sequence=sequence,
+            event_type=LoopEventType.RESULT_ACCEPTED,
+            payload={
+                "result_message_id": envelope.message_id,
+                "result_hash": result_hash,
+            },
+            correlation_id=state.thread_id,
+            causation_id=causation_id,
+        )
+        selected_event = LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=sequence + 1,
             event_type=LoopEventType.STATE_RECONCILIATION_SELECTED,
             payload={"changes": {"state_reconciliation": selected}},
             correlation_id=state.thread_id,
@@ -70,7 +87,7 @@ class StateReconciliationService:
         )
         superseded_event = LoopEvent.create(
             thread_id=state.thread_id,
-            sequence=sequence + 1,
+            sequence=sequence + 2,
             event_type=LoopEventType.THREAD_SUPERSEDED,
             payload={"changes": {"thread_status": "superseded"}},
             correlation_id=state.thread_id,
@@ -89,6 +106,7 @@ class StateReconciliationService:
                         "reconciliation": {
                             "choice": choice,
                             "intent": dict(intent),
+                            "new_thread_id": new_thread_id,
                         }
                     }
                 },
@@ -101,8 +119,21 @@ class StateReconciliationService:
             stage=state.current_stage,
             causation_id=envelope.message_id,
         )
+        response_event = LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=sequence + 3,
+            event_type=LoopEventType.ACTION_ISSUED,
+            payload={"action": response},
+            correlation_id=state.thread_id,
+            causation_id=envelope.message_id,
+        )
         self._events.commit_tick(
-            events=[selected_event, superseded_event],
+            events=[
+                result_accepted_event,
+                selected_event,
+                superseded_event,
+                response_event,
+            ],
             state=projected,
             action=response,
             result_causation_id=causation_id,
@@ -112,6 +143,7 @@ class StateReconciliationService:
             choice=choice,
             intent=dict(intent),
             response=response,
+            new_thread_id=new_thread_id,
         )
 
     def _validate_protocol_identity(
@@ -167,21 +199,63 @@ class StateReconciliationService:
             raise StateReconciliationError("state reconciliation intent 缺失")
         return state, intent, choice
 
-    @staticmethod
-    def _outcome_from_response(response: Mapping[str, Any]) -> StateReconciliationOutcome:
-        extensions = response.get("extensions")
-        ae = extensions.get("ae") if isinstance(extensions, Mapping) else None
-        reconciliation = ae.get("reconciliation") if isinstance(ae, Mapping) else None
+    def outcome_from_replay(
+        self, thread_id: str, response: Mapping[str, Any],
+    ) -> StateReconciliationOutcome:
+        """以旧线程投影核对已验签的回放响应及目标线程身份。"""
+        state = self._events.load_projection(thread_id)
+        reconciliation = state.state_reconciliation if state is not None else None
         if not isinstance(reconciliation, Mapping):
-            raise StateReconciliationError("replayed response 缺少 reconciliation")
+            raise StateReconciliationError("replayed reconciliation 状态缺失")
         choice = reconciliation.get("choice")
         intent = reconciliation.get("intent")
-        if not isinstance(choice, str) or not isinstance(intent, Mapping):
+        new_thread_id = reconciliation.get("new_thread_id")
+        if choice != "reinitialize" or not isinstance(intent, Mapping):
             raise StateReconciliationError("replayed reconciliation 无效")
+        if new_thread_id is not None and (
+            not isinstance(new_thread_id, str) or not new_thread_id
+        ):
+            raise StateReconciliationError("replayed reconciliation 目标线程无效")
+        if response.get("thread_id") == thread_id:
+            recorded = self._outcome_from_response(response)
+            if (
+                recorded.choice != choice
+                or recorded.intent != dict(intent)
+                or recorded.new_thread_id != new_thread_id
+            ):
+                raise StateReconciliationError("replayed reconciliation 响应不匹配")
+        elif new_thread_id is not None and response.get("thread_id") != new_thread_id:
+            raise StateReconciliationError("replayed reconciliation 目标线程不匹配")
         return StateReconciliationOutcome(
             choice=choice,
             intent=dict(intent),
             response=dict(response),
+            new_thread_id=new_thread_id,
+        )
+
+    @staticmethod
+    def _outcome_from_response(response: Mapping[str, Any]) -> StateReconciliationOutcome:
+        """校验旧线程协调响应的公开结构，兼容已有调用方。"""
+
+        extensions = response.get("extensions")
+        ae = extensions.get("ae") if isinstance(extensions, Mapping) else None
+        recorded = ae.get("reconciliation") if isinstance(ae, Mapping) else None
+        if not isinstance(recorded, Mapping):
+            raise StateReconciliationError("replayed response 缺少 reconciliation")
+        choice = recorded.get("choice")
+        intent = recorded.get("intent")
+        new_thread_id = recorded.get("new_thread_id")
+        if not isinstance(choice, str) or not isinstance(intent, Mapping):
+            raise StateReconciliationError("replayed reconciliation 无效")
+        if new_thread_id is not None and (
+            not isinstance(new_thread_id, str) or not new_thread_id
+        ):
+            raise StateReconciliationError("replayed reconciliation 目标线程无效")
+        return StateReconciliationOutcome(
+            choice=choice,
+            intent=dict(intent),
+            response=dict(response),
+            new_thread_id=new_thread_id,
         )
 
 

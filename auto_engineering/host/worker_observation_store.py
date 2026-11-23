@@ -7,6 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
+from auto_engineering.host.worker_native_result_parser import load_native_worker_json
 from auto_engineering.host.worker_observation import (
     WorkerObservationContractError,
     WorkerObservationRecord,
@@ -44,13 +45,17 @@ class WorkerObservationStore:
     def load(self, record: WorkerObservationRecord) -> WorkerObservationRecord | None:
         path = observation_path_for(self.project_root, record)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = load_native_worker_json(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return None
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             raise WorkerObservationContractError(
                 "WORKER_OBSERVATION_RECORD_CORRUPT"
             ) from exc
+        if not isinstance(raw, dict):
+            raise WorkerObservationContractError(
+                "WORKER_OBSERVATION_RECORD_CORRUPT"
+            )
         loaded = WorkerObservationRecord.from_dict(raw)
         if loaded != record:
             raise WorkerObservationContractError(

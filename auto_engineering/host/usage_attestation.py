@@ -7,9 +7,15 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from auto_engineering.host.attempt_manifest import (
+    AttemptManifestError,
+    read_attempt_segments,
+)
 
 
 class HostUsageAttestationError(ValueError):
@@ -18,7 +24,7 @@ class HostUsageAttestationError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class HostUsageAttestation:
-    """一次宿主进程的最终 usage 事实。"""
+    """宿主输出中所有完整进程结果的 usage 事实。"""
 
     cost_usd: float
     input_tokens: int
@@ -37,7 +43,12 @@ def _non_negative_int(value: Any, field: str) -> int:
 def _result_usage(payload: dict[str, Any]) -> HostUsageAttestation | None:
     cost = payload.get("total_cost_usd")
     usage = payload.get("usage")
-    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
+    if (
+        isinstance(cost, bool)
+        or not isinstance(cost, (int, float))
+        or not math.isfinite(cost)
+        or cost < 0
+    ):
         return None
     if not isinstance(usage, dict):
         return None
@@ -63,34 +74,66 @@ def _result_usage(payload: dict[str, Any]) -> HostUsageAttestation | None:
     )
 
 
-def read_claude_stream_usage(path: Path) -> HostUsageAttestation:
-    """读取 Claude ``--output-format stream-json`` 的最终结果 usage。
-
-    stream 中可能包含多个中间事件；最后一个带有完整 ``total_cost_usd`` 与
-    usage 的结果对象是唯一可接受的成本事实。JSON 解析失败的单行允许跳过，
-    但最终没有完整结果时必须失败闭环。
-    """
-
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise HostUsageAttestationError("CLAUDE_USAGE_ATTESTATION_UNREADABLE") from exc
-    found: HostUsageAttestation | None = None
+def _result_usages(lines: list[str]) -> list[HostUsageAttestation]:
+    results: list[HostUsageAttestation] = []
     for line in lines:
         if not line.strip():
             continue
         try:
             payload = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
+        except json.JSONDecodeError as exc:
+            raise HostUsageAttestationError("CLAUDE_COST_EVIDENCE_MISSING") from exc
+        if not isinstance(payload, dict) or payload.get("type") != "result":
             continue
         candidate = _result_usage(payload)
-        if candidate is not None:
-            found = candidate
-    if found is None:
+        if candidate is None:
+            raise HostUsageAttestationError("CLAUDE_COST_EVIDENCE_MISSING")
+        results.append(candidate)
+    return results
+
+
+def read_claude_stream_usage(
+    path: Path, *, attempt_manifest_path: Path | None = None,
+) -> HostUsageAttestation:
+    """累加 Claude ``--output-format stream-json`` 每次进程的结果 usage。
+
+    ``ae-host-run --auto-resume`` 将各次进程输出追加至同一文件；任一 result
+    缺少完整成本事实都不得跳过。非结果 JSON 事件可忽略，损坏的行必须拒绝。
+    """
+
+    if attempt_manifest_path is not None:
+        try:
+            segments = read_attempt_segments(path, attempt_manifest_path)
+        except AttemptManifestError as exc:
+            raise HostUsageAttestationError(str(exc)) from exc
+        results = []
+        for segment in segments:
+            try:
+                candidates = _result_usages(segment.decode("utf-8").splitlines())
+            except UnicodeDecodeError as exc:
+                raise HostUsageAttestationError("CLAUDE_COST_EVIDENCE_MISSING") from exc
+            if len(candidates) != 1:
+                code = (
+                    "CLAUDE_ATTEMPT_RESULT_MISSING"
+                    if not candidates else "CLAUDE_ATTEMPT_RESULT_MULTIPLE"
+                )
+                raise HostUsageAttestationError(code)
+            results.extend(candidates)
+    else:
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise HostUsageAttestationError("CLAUDE_USAGE_ATTESTATION_UNREADABLE") from exc
+        results = _result_usages(lines)
+    if not results:
         raise HostUsageAttestationError("CLAUDE_COST_EVIDENCE_MISSING")
-    return found
+    return HostUsageAttestation(
+        cost_usd=math.fsum(item.cost_usd for item in results),
+        input_tokens=sum(item.input_tokens for item in results),
+        cache_read_tokens=sum(item.cache_read_tokens for item in results),
+        cache_write_tokens=sum(item.cache_write_tokens for item in results),
+        output_tokens=sum(item.output_tokens for item in results),
+    )
 
 
 __all__ = [

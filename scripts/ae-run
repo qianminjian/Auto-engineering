@@ -6,6 +6,26 @@ set -u
 SCRIPT_DIR=$(CDPATH= cd -- "${0%/*}" && pwd -P)
 PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 
+verify_required_build_identity() {
+    required_build_id=${AE_REQUIRED_BUILD_ID:-}
+    [ -n "$required_build_id" ] || return 0
+    if [ ! -f "$PLUGIN_ROOT/build-info.json" ]; then
+        printf '%s\n' "AE_BUILD_IDENTITY_MISMATCH: 启动器没有候选版本身份文件" >&2
+        return 75
+    fi
+    observed_build_id=$(sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$PLUGIN_ROOT/build-info.json" | sed -n '1p')
+    if [ -z "$observed_build_id" ] || [ "$observed_build_id" != "$required_build_id" ]; then
+        printf '%s\n' "AE_BUILD_IDENTITY_MISMATCH: 启动器版本与宿主要求不一致" >&2
+        return 75
+    fi
+    return 0
+}
+
+if ! verify_required_build_identity; then
+    exit 75
+fi
+
 resolve_project_root() {
     project_root="$(pwd -P)"
     expect_project_root=0
@@ -64,6 +84,19 @@ fi
 RUNTIME_ROOT="$PROJECT_ROOT/.ae-state/.ae-runtime"
 STATE_ROOT="$PROJECT_ROOT/.ae-state"
 RUNTIME_FINGERPRINT="$RUNTIME_ROOT/.auto-engineering-runtime"
+RUNTIME_BIN_DIR=bin
+RUNTIME_PYTHON_NAME=python
+RUNTIME_AE_NAME=ae
+SHELL_PLATFORM=$(uname -s 2>/dev/null || true)
+case "$SHELL_PLATFORM" in
+    MINGW*|MSYS*|CYGWIN*)
+        RUNTIME_BIN_DIR=Scripts
+        RUNTIME_PYTHON_NAME=python.exe
+        RUNTIME_AE_NAME=ae.exe
+        ;;
+esac
+RUNTIME_PYTHON="$RUNTIME_ROOT/$RUNTIME_BIN_DIR/$RUNTIME_PYTHON_NAME"
+RUNTIME_AE="$RUNTIME_ROOT/$RUNTIME_BIN_DIR/$RUNTIME_AE_NAME"
 
 current_build_fingerprint() {
     if [ ! -f "$PLUGIN_ROOT/build-info.json" ]; then
@@ -74,8 +107,8 @@ current_build_fingerprint() {
 }
 
 runtime_matches_current_plugin() {
-    [ -x "$RUNTIME_ROOT/bin/python" ] || return 1
-    [ -x "$RUNTIME_ROOT/bin/ae" ] || return 1
+    [ -x "$RUNTIME_PYTHON" ] || return 1
+    [ -x "$RUNTIME_AE" ] || return 1
     [ -f "$RUNTIME_FINGERPRINT" ] || return 1
     expected_fingerprint=$(current_build_fingerprint)
     [ -n "$expected_fingerprint" ] || return 1
@@ -111,13 +144,29 @@ if [ "${1:-}" = "--print-runtime-root" ]; then
     exit 0
 fi
 
+if [ "${1:-}" = "--print-runtime-python" ]; then
+    printf '%s\n' "$RUNTIME_PYTHON"
+    exit 0
+fi
+
 if runtime_matches_current_plugin; then
     # 已安装且指纹匹配的 Release 运行时是宿主启动链的一等产物；此分支
     # 不需要 uv、用户缓存或网络，确保 Loop 不会在业务 Action 前被依赖解析打断。
-    if [ -n "$RUN_MODULE" ]; then
-        exec "$RUNTIME_ROOT/bin/python" -m "$RUN_MODULE" "$@"
+    if [ -n "${AE_REQUIRED_BUILD_ID:-}" ] &&
+        ! "$RUNTIME_AE" build-info --expect-build-id "$AE_REQUIRED_BUILD_ID" >/dev/null 2>&1; then
+        printf '%s\n' "AE_BUILD_IDENTITY_MISMATCH: 实际运行版本与宿主要求不一致" >&2
+        exit 75
     fi
-    exec "$RUNTIME_ROOT/bin/ae" "$@"
+    if [ -n "$RUN_MODULE" ]; then
+        exec "$RUNTIME_PYTHON" -m "$RUN_MODULE" "$@"
+    fi
+    if [ "${1:-}" = "build-info" ]; then
+        # Release 身份文件位于插件根，不在 wheel 的 site-packages 中；
+        # 查询身份时优先从已指纹绑定的 Release 根加载包，避免退化成 source ID。
+        PYTHONPATH="$PLUGIN_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+        export PYTHONPATH
+    fi
+    exec "$RUNTIME_AE" "$@"
 fi
 
 if command -v uv >/dev/null 2>&1; then
@@ -147,7 +196,7 @@ if command -v uv >/dev/null 2>&1; then
         printf '%s\n' "AE_RUNTIME_INVALID: 项目运行时路径不是目录" >&2
         exit 2
     fi
-    if [ ! -x "$RUNTIME_ROOT/bin/python" ]; then
+    if [ ! -x "$RUNTIME_PYTHON" ]; then
         # 多个 hook/宿主事件可能同时首次启动；目录创建是 macOS/POSIX 下的
         # 原子锁。锁只保护 venv bootstrap，不参与 Action、Worker 或 Tick 调度。
         BOOTSTRAP_LOCK="$STATE_ROOT/.ae-runtime.bootstrap.lock"
@@ -184,7 +233,7 @@ if command -v uv >/dev/null 2>&1; then
             rmdir "$BOOTSTRAP_LOCK" 2>/dev/null || true
         }
         trap cleanup_bootstrap_lock EXIT HUP INT TERM
-        if [ ! -x "$RUNTIME_ROOT/bin/python" ]; then
+        if [ ! -x "$RUNTIME_PYTHON" ]; then
             # uv 对“已存在但不完整”的环境会直接拒绝；只清理本产品专属的
             # 目标运行时目录，避免把半初始化状态带入下一次 Loop。
             UV_VENV_CLEAR=1 uv venv --quiet "$RUNTIME_ROOT"
@@ -199,6 +248,12 @@ if command -v uv >/dev/null 2>&1; then
         trap - EXIT HUP INT TERM
         cleanup_bootstrap_lock
     fi
+    if [ -n "${AE_REQUIRED_BUILD_ID:-}" ] &&
+        ! uv run --frozen --no-dev --project "$PLUGIN_ROOT" ae build-info \
+            --expect-build-id "$AE_REQUIRED_BUILD_ID" >/dev/null 2>&1; then
+        printf '%s\n' "AE_BUILD_IDENTITY_MISMATCH: 实际运行版本与宿主要求不一致" >&2
+        exit 75
+    fi
     if [ -n "$RUN_MODULE" ]; then
         uv run --frozen --no-dev --project "$PLUGIN_ROOT" python -m "$RUN_MODULE" "$@"
         result=$?
@@ -206,7 +261,7 @@ if command -v uv >/dev/null 2>&1; then
         uv run --frozen --no-dev --project "$PLUGIN_ROOT" ae "$@"
         result=$?
     fi
-    if [ "$result" -ne 0 ] && [ ! -x "$RUNTIME_ROOT/bin/ae" ]; then
+    if [ "$result" -ne 0 ] && [ ! -x "$RUNTIME_AE" ]; then
         printf '%s\n' \
             "AE_RUNTIME_BOOTSTRAP_FAILED: 无法安装或加载插件运行时；" \
             "请检查 Python/uv、UV_CACHE_DIR 和依赖网络，Loop 尚未初始化" >&2

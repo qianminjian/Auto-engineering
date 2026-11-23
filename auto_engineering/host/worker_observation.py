@@ -156,13 +156,16 @@ _RECORD_FIELDS = frozenset({
     "worker_id",
     "execution_generation",
     "fencing_token",
+    "host_fencing_token",
     "observed_at",
     "native_status",
     "wait_attempt",
     "owner_known",
     "native_worker_handle",
 })
+_LEGACY_RECORD_FIELDS = _RECORD_FIELDS - {"host_fencing_token"}
 _NATIVE_STATUSES = frozenset({
+    "wait_pending",
     "running",
     "completed",
     "failed",
@@ -187,10 +190,11 @@ class WorkerObservationRecord:
     wait_attempt: int
     owner_known: bool
     native_worker_handle: str | None
+    host_fencing_token: str | None = None
 
     def validate(self) -> None:
         if (
-            self.schema_version != "1.0"
+            self.schema_version not in {"1.0", "1.1"}
             or not isinstance(self.action_message_id, str)
             or not self.action_message_id
             or not isinstance(self.worker_id, str)
@@ -200,6 +204,17 @@ class WorkerObservationRecord:
             or self.execution_generation < 1
             or not isinstance(self.fencing_token, str)
             or not re.fullmatch(r"[0-9a-f]{64}", self.fencing_token)
+            or (
+                self.schema_version == "1.0"
+                and self.host_fencing_token is not None
+            )
+            or (
+                self.schema_version == "1.1"
+                and (
+                    not isinstance(self.host_fencing_token, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", self.host_fencing_token)
+                )
+            )
             or not isinstance(self.observed_at, str)
             or not self.observed_at
             or self.native_status not in _NATIVE_STATUSES
@@ -226,15 +241,21 @@ class WorkerObservationRecord:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> WorkerObservationRecord:
-        if not isinstance(value, Mapping) or set(value) != _RECORD_FIELDS:
+        if not isinstance(value, Mapping):
             raise WorkerObservationContractError("WORKER_OBSERVATION_RECORD_INVALID")
-        item = cls(**dict(value))
+        fields = set(value)
+        if fields == _LEGACY_RECORD_FIELDS and value.get("schema_version") == "1.0":
+            item = cls(**dict(value), host_fencing_token=None)
+        elif fields == _RECORD_FIELDS:
+            item = cls(**dict(value))
+        else:
+            raise WorkerObservationContractError("WORKER_OBSERVATION_RECORD_INVALID")
         item.validate()
         return item
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()
-        return {
+        value: dict[str, Any] = {
             "schema_version": self.schema_version,
             "action_message_id": self.action_message_id,
             "worker_id": self.worker_id,
@@ -246,6 +267,9 @@ class WorkerObservationRecord:
             "owner_known": self.owner_known,
             "native_worker_handle": self.native_worker_handle,
         }
+        if self.schema_version == "1.1":
+            value["host_fencing_token"] = self.host_fencing_token
+        return value
 
 
 def observation_path_for(root: Path, record: WorkerObservationRecord) -> Path:

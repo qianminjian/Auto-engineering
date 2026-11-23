@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from typing import Any
 
 
@@ -28,6 +29,7 @@ def build_architecture_baseline(
     obligations: list[dict[str, Any]],
     accepted_at_tick: int,
     architect_plan_coverage: dict[str, Any] | None = None,
+    design_decision_evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """规范化并摘要 Architect 已接受输出；时间不参与摘要外的可变状态。"""
     if revision < 1:
@@ -49,6 +51,10 @@ def build_architecture_baseline(
         # Worker 计划覆盖是 Architect accepted 事实的一部分，必须随同
         # baseline 进入 Reducer/EventStore 投影，不能只停留在宿主 result。
         payload["architect_plan_coverage"] = architect_plan_coverage
+    if design_decision_evidence is not None:
+        payload["design_decision_evidence"] = json.loads(
+            _canonical_json(deepcopy(design_decision_evidence))
+        )
     digest_payload = dict(payload)
     digest_payload.pop("accepted_at_tick")
     payload["baseline_id"] = hashlib.sha256(

@@ -14,6 +14,7 @@ from auto_engineering.engine.design_doc import DesignDoc
 from auto_engineering.engine.state import EngineState
 from auto_engineering.loop.actions import ErrorResponse
 from auto_engineering.loop.engineering_model import EngineeringModel
+from auto_engineering.loop.gap_identity_validator import validate_gap_identity
 from auto_engineering.loop.result_section_validator import (
     normalize_result_section_findings,
 )
@@ -46,6 +47,29 @@ class ResultValidationTarget(Protocol):
     _state: EngineState
     _design_doc: DesignDoc | None
     _active_action: dict[str, Any] | None
+
+
+def _reports_missing_implementation_files(gap: dict) -> bool:
+    """识别 gap 自述的文件缺失，防止用 partial 标签把实现任务送入用户 Gate。"""
+    summary = str(gap.get("summary", ""))
+    problem = str(gap.get("problem_statement", ""))
+    evidence = gap.get("evidence", [])
+    evidence_text = " ".join(item for item in evidence if isinstance(item, str))
+    narrative = " ".join((summary, problem, evidence_text))
+    has_file = re.search(r"\b[\w./-]+\.(?:py|js|jsx|ts|tsx|json|go|rs)\b", narrative)
+    has_absence = re.search(
+        r"(?:does not exist|not exist|not implemented|implementation.{0,24}absent|"
+        r"tests?.{0,24}absent|file.{0,24}missing|不存在|尚未实现|未实现|未创建|文件缺失)",
+        narrative,
+        re.IGNORECASE,
+    )
+    has_design_omission = re.search(
+        r"(?:design|设计).{0,60}(?:does not specify|does not define|未规定|未定义|缺少|没有规定|未说明)|"
+        r"(?:does not specify|does not define|未规定|未定义|缺少|没有规定|未说明).{0,60}(?:design|设计)",
+        narrative,
+        re.IGNORECASE,
+    )
+    return bool(has_file and has_absence and not has_design_omission)
 
 
 def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> ErrorResponse | None:
@@ -102,6 +126,11 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
                     f"{section.design_section} {section.title}",
                     section.section_id,
                 )
+    identity_error = validate_gap_identity(
+        result.get("gaps", []), list(expected_by_id.values()), target._state,
+    )
+    if identity_error is not None:
+        return identity_error
     actual_section_ids: list[str] = []
     for index, item in enumerate(coverage):
         section_id = item.get("section_id") if isinstance(item, dict) else None
@@ -156,7 +185,7 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
             target._state.to_dict(),
         )
     required = {
-        "evidence", "problem_statement", "impact", "dependencies",
+        "clarity", "design_section_ref", "evidence", "problem_statement", "impact", "dependencies",
         "recommendation", "options", "blocking_rule",
     }
     gaps = result.get("gaps", [])
@@ -164,6 +193,9 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
         re.sub(r"\s+", "", reference).casefold()
         for reference in target._design_doc.advisory_section_refs()
     } if target._design_doc is not None else set()
+    incomplete_gap_ids: list[str] = []
+    invalid_clarity_gap_ids: list[str] = []
+    implementation_only_gap_ids: list[str] = []
     for index, gap in enumerate(gaps):
         if not isinstance(gap, dict):
             return ErrorResponse(
@@ -189,11 +221,12 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
         )
         if invalid:
             gap_id = gap.get("id", f"index-{index}")
-            return ErrorResponse(
-                "GAP_ANALYSIS_INCOMPLETE",
-                f"gap {gap_id!r} 缺少可审计的证据、影响、推荐或选项",
-                target._state.to_dict(),
-            )
+            incomplete_gap_ids.append(str(gap_id))
+            continue
+        if gap.get("clarity") not in {"missing", "vague", "partial"}:
+            gap_id = gap.get("id", f"index-{index}")
+            invalid_clarity_gap_ids.append(str(gap_id))
+            continue
         assert isinstance(options, list)
         gap_source_text = " ".join([
             str(gap.get("design_section_ref", "")),
@@ -220,7 +253,10 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
                 ),
             )
         if (
-            gap.get("clarity") == "missing"
+            (
+                gap.get("clarity") == "missing"
+                or _reports_missing_implementation_files(gap)
+            )
             and isinstance(gap.get("design_section_ref"), str)
             and target._design_doc is not None
             and section_has_explicit_design_contract(
@@ -228,16 +264,10 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
                 gap["design_section_ref"],
             )
         ):
-            return ErrorResponse(
-                "GAP_ANALYSIS_IMPLEMENTATION_MISCLASSIFIED",
-                f"gap {gap.get('id', f'index-{index}')!r} 将已有明确设计条目误判为 missing；"
-                "实现文件、测试或配置缺失必须留给 Architect/Developer",
-                target._state.to_dict(),
-                suggestion=(
-                    "保留 section_findings 的章节覆盖证据；将该项从 gaps 移除，"
-                    "或仅在设计本身缺少必要契约时使用 vague/partial。"
-                ),
+            implementation_only_gap_ids.append(
+                str(gap.get("id", f"index-{index}"))
             )
+            continue
         if gap.get("grade") == "architectural" and any(
             isinstance(option, dict)
             and str(option.get("resolution", "")).lower() == "defer"
@@ -248,6 +278,26 @@ def validate_gap_analysis(target: ResultValidationTarget, result: dict) -> Error
                 "GAP_ANALYSIS_BLOCKING_RULE_INVALID",
                 f"architectural gap {gap.get('id')!r} 不得启用纯 Defer",
                 target._state.to_dict(),
+            )
+    clarity_suggestion = (
+        "仅缺失/模糊设计契约可进入 gap_review；clear 属于章节 verdict，"
+        "正常代码未实现必须交给 Architect/Developer。"
+    )
+    implementation_suggestion = (
+        "一次性从 gaps 移除 Core 列出的全部 gap_id；保留 section_findings 的章节覆盖证据。"
+        "只有设计文档本身缺少必要契约时才可保留 Gap。"
+    )
+    for error_code, gap_ids, detail, suggestion in (
+        ("GAP_ANALYSIS_INCOMPLETE", incomplete_gap_ids, "缺少必需字段或证据", None),
+        ("GAP_ANALYSIS_CLARITY_INVALID", invalid_clarity_gap_ids, "clarity 非法", clarity_suggestion),
+        ("GAP_ANALYSIS_IMPLEMENTATION_MISCLASSIFIED", implementation_only_gap_ids,
+         "明确设计契约不能因实现缺失成为 Gap", implementation_suggestion),
+    ):
+        if gap_ids:
+            encoded = json.dumps(gap_ids, ensure_ascii=False, separators=(",", ":"))
+            return ErrorResponse(
+                error_code, f"{error_code}:gap_ids={encoded}；{detail}",
+                target._state.to_dict(), suggestion=suggestion,
             )
     expected_blocking = any(
         isinstance(gap, dict) and gap.get("grade") == "architectural"

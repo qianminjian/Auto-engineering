@@ -6,7 +6,10 @@ Extracted from safety.py and audit.py (P1-13 dedup).
 from __future__ import annotations
 
 import ast
+import io
 import logging
+import re
+import tokenize
 from pathlib import Path
 
 from auto_engineering.utils.project_files import (
@@ -17,9 +20,11 @@ from auto_engineering.utils.project_files import (
 __all__ = [
     "DEFAULT_MAX_FILE_MB",
     "DEFAULT_SKIP_DIRS",
+    "find_python_comment_markers",
     "find_silent_except_lines",
     "iter_scan_files",
     "read_file_safe",
+    "read_file_with_status",
     "should_skip_path",
 ]
 
@@ -30,6 +35,24 @@ DEFAULT_MAX_FILE_MB = 5
 # Audit/Safety 共享同一套业务源码扫描边界；依赖运行时、生成物和测试夹具
 # 不属于被 Gate 评估的业务实现，避免两个 Gate 各自维护一份易漂移的列表。
 DEFAULT_SKIP_DIRS = PROJECT_SCAN_SKIP_DIRS | {"tests"}
+
+
+def find_python_comment_markers(
+    content: str, pattern: re.Pattern[str]
+) -> list[tuple[int, str]]:
+    """Find regex markers in Python comments, excluding strings and docstrings."""
+    markers: list[tuple[int, str]] = []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(content).readline):
+            if token.type != tokenize.COMMENT:
+                continue
+            markers.extend(
+                (token.start[0], match.group())
+                for match in pattern.finditer(token.string)
+            )
+    except (IndentationError, tokenize.TokenError):
+        return markers
+    return markers
 
 
 def find_silent_except_lines(content: str) -> list[int]:
@@ -53,14 +76,28 @@ def read_file_safe(path: Path, max_size_mb: int = DEFAULT_MAX_FILE_MB) -> str | 
 
     Returns None if the file is too large or unreadable.
     """
+    content, _reason = read_file_with_status(path, max_size_mb)
+    return content
+
+
+def read_file_with_status(
+    path: Path,
+    max_size_mb: int = DEFAULT_MAX_FILE_MB,
+) -> tuple[str | None, str | None]:
+    """读取文本并区分超限、文件状态失败和读取失败。"""
+
     try:
         size_mb = path.stat().st_size / (1024 * 1024)
-        if size_mb > max_size_mb:
-            return None
-        return path.read_text(errors="ignore")
-    except (OSError, UnicodeDecodeError):
+    except OSError:
+        _logger.debug("scan: 无法读取文件状态 %s", path)
+        return None, "stat_failed"
+    if size_mb > max_size_mb:
+        return None, "size_limit_exceeded"
+    try:
+        return path.read_text(errors="ignore"), None
+    except OSError:
         _logger.debug("scan: 不可读文件 %s", path)
-        return None
+        return None, "read_failed"
 
 
 def should_skip_path(path: Path, skip_dirs: set[str]) -> bool:

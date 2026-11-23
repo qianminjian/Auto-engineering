@@ -162,8 +162,11 @@ def test_async_worker_continues_through_core_tick_after_wait_observation(
         assert journal["status"] == "accepted"
 
 
+@pytest.mark.loop_scenario(id="R02", level="L2", evidence=["running_worker_not_failed", "same_action_resumed"])
 def test_public_cli_async_worker_trajectory_uses_current_action_artifacts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario_evidence,
 ) -> None:
     """L2 必须经过公开 CLI 完成等待、汇总、校验和 Tick。"""
 
@@ -186,6 +189,7 @@ def test_public_cli_async_worker_trajectory_uses_current_action_artifacts(
     (tmp_path / "tests").mkdir()
     monkeypatch.setenv("AE_HOST_PLATFORM", "codex")
     monkeypatch.setenv("CODEX_THREAD_ID", "l2-public-cli")
+    monkeypatch.setenv("CODEX_SESSION_ID", "l2-public-cli")
     monkeypatch.setenv("AE_HOST_ACTION_VIEW", "compact")
     runner = CliRunner()
 
@@ -229,6 +233,11 @@ def test_public_cli_async_worker_trajectory_uses_current_action_artifacts(
     assert observation["native_status"] == "running"
     assert observation["wait_attempt"] == 1
     assert observation["owner_known"] is True
+    scenario_evidence.assert_true(
+        "running_worker_not_failed",
+        observation["native_status"] == "running"
+        and observation["owner_known"] is True,
+    )
 
     uncertain = runner.invoke(
         main,
@@ -335,3 +344,23 @@ def test_public_cli_async_worker_trajectory_uses_current_action_artifacts(
     assert next_action["action"] == "developer"
     assert not outcome_path.exists()
     assert not result_path.parent.exists()
+    assert next_action["extensions"]["ae"]["execution_control"][
+        "disposition"
+    ] == "CONTINUE"
+    journal = OutcomeJournal(tmp_path).load(action["message_id"])
+    assert journal is not None
+    assert journal["status"] == "accepted"
+    assert journal["accepted_result_message_id"] == finalized_payload["message_id"]
+    with SQLiteEventStore(tmp_path / ".ae-state" / "events.db") as events:
+        stream = events.load_stream(action["thread_id"])
+        active = events.load_action_snapshot(action["thread_id"])
+    assert active is not None
+    assert active["message_id"] == next_action["message_id"]
+    assert sum(event.event_type.value == "ResultAccepted" for event in stream) == 1
+    assert sum(event.event_type.value == "ActionIssued" for event in stream) == 2
+    scenario_evidence.assert_true(
+        "same_action_resumed",
+        finalized_payload["causation_id"] == action["message_id"]
+        and journal["status"] == "accepted"
+        and active["message_id"] == next_action["message_id"],
+    )

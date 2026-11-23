@@ -237,7 +237,7 @@ def _check_pr_backend() -> tuple[bool, str]:
             subprocess.run([tool, "--version"], capture_output=True, timeout=5, check=True)
             backends.append(tool)
         except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
+            continue
     if backends:
         return True, f"PR CLI 工具可用: {', '.join(backends)}"
     return True, "PR CLI 工具: 无 (gh/glab 均未安装) — loop done 时提示手动创建 PR"
@@ -490,12 +490,12 @@ def _run_wizard(project_root: Path) -> bool:
     if toml_path.exists():
         try:
             ae = AeConfig(project_root)
-            if ae.is_configured:
-                for f in FEATURE_MANIFEST:
-                    current[f.key] = ae.get(f.key)
-        except (ImportError, ValueError, OSError):
-            pass
-
+            if ae.load_error is not None:
+                raise ValueError
+        except (ImportError, ValueError, OSError) as exc:
+            raise click.ClickException("ae.toml 无效，向导已停止且原文件未修改。") from exc
+        if ae.is_configured:
+            current.update({f.key: ae.get(f.key) for f in FEATURE_MANIFEST})
     selected: dict[str, str] = {}
     cat_order = ["observability", "debugging", "safety", "performance", "threshold"]
     cat_names = {
@@ -651,7 +651,7 @@ def register_doctor_command(main: click.Group) -> None:
             if failed:
                 click.echo("真实产品验收前置条件不完整，已停止启动。", err=True)
                 raise SystemExit(1)
-            click.echo("✓ 真实产品验收前置条件已满足")
+            click.echo("✓ 验收证据开关已配置；真实宿主安装和 L3/L4 仍需单独验证")
             return
         # Phase 43: 可观测性生命周期管理
         if setup_observability:

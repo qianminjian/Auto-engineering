@@ -18,9 +18,13 @@ from auto_engineering.host.path_contract import (
     worker_outcome_path,
 )
 from auto_engineering.host.profile import HostProfile
+from auto_engineering.host.project_setup_recovery import (
+    apply_project_setup_recovery,
+)
 from auto_engineering.host.recovery_contract import (
     REPAIR_COORDINATOR_THEN_FINALIZE,
     WORKER_OUTCOMES_COMMITTED,
+    result_repair_instruction,
 )
 from auto_engineering.host.worker_observation import (
     WorkerObservationContract,
@@ -61,6 +65,8 @@ def map_host_action(
         if isinstance(raw_project_root, str) and raw_project_root
         else None
     )
+    if action.get("action") == "gate" and project_root is None:
+        raise ValueError("HOST_ACTION_PROJECT_ROOT_MISSING")
     work_files = {
         "outcomes": f"{work_root}/outcomes.json",
         "coordinator_result": f"{work_root}/coordinator-result.json",
@@ -197,13 +203,13 @@ def map_host_action(
                 "__NATIVE_WORKER_HANDLE__", "--native-result-file",
                 resolved_native_result_path(invocation),
             ]
-            # Codex 的 wait_agent 正文通过 stdin 原样转交；Claude 的
-            # PostToolUse 已将 Agent/TaskOutput 原生 envelope 原子写入文件。
+            # Codex PostToolUse 已将 wait_agent 完成正文原样固化到绑定文件；
+            # record 边界直接消费该文件，避免 Coordinator 二次搬运或改写。
             if platform is HostPlatform.CODEX:
                 # Codex 原生 wait 可能只返回 target 的 completed 状态，正文
                 # 为 null；此时必须依赖同一 Action 的 completed observation
                 # 与 Worker 私有 outcome，而不能把 wait 外层包装当业务结果。
-                argv.extend(["--native-result-stdin", "--native-status-only"])
+                argv.append("--native-status-only")
             argv.extend([
                 "--actual-model", "__ACTUAL_MODEL__", "--isolation-evidence",
                 "__ISOLATION_EVIDENCE__", "--project-root", project_root,
@@ -328,10 +334,8 @@ def map_host_action(
         }
         mapped_payload.pop("spawn", None)
         mapped_payload.pop("spawn_proof_token", None)
-        mapped_payload["instruction"] = (
-            "当前是 Result repair：只修复 Coordinator 业务产物；"
-            "不得重新启动 Worker，必须复用 outcomes_ref 中的权威 Worker outcomes，"
-            "完成后再调用 Finalizer、validate 和 submit。"
+        mapped_payload["instruction"] = result_repair_instruction(
+            mapped_payload.get("instruction")
         )
 
     # Developer 的环境故障是 D73 的可恢复资源边界。仅投影
@@ -361,6 +365,7 @@ def map_host_action(
             "只执行一次 resume_active_action，并重新执行该 active Action 的完整机器合同；"
             "不得仅运行检查后停止，也不得重复 resume。"
         ).strip()
+    apply_project_setup_recovery(action, mapped_payload, host_execution)
     mapped_payload["host_execution"] = host_execution
     if action.get("action") == "session_rollover":
         if not effective.session_handoff:

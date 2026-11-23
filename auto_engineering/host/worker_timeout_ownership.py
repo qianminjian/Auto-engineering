@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from auto_engineering.host.worker_evidence import NativeWorkerOutcome
+from auto_engineering.host.worker_native_result_parser import load_native_worker_json
 from auto_engineering.host.worker_observation import (
     WorkerObservationContractError,
     WorkerObservationRecord,
@@ -60,14 +60,15 @@ def timeout_ownership_issues(
             issues.append(f"WORKER_OBSERVATION_PATH_INVALID:{outcome.worker_id}")
             continue
         try:
-            record = WorkerObservationRecord.from_dict(
-                json.loads(observation_path.read_text(encoding="utf-8"))
-            )
+            raw = load_native_worker_json(observation_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, Mapping):
+                raise ValueError("worker observation must be a JSON object")
+            record = WorkerObservationRecord.from_dict(raw)
         except FileNotFoundError:
             issues.append(f"WORKER_OBSERVATION_MISSING:{outcome.worker_id}")
             continue
         except (
-            OSError, UnicodeDecodeError, json.JSONDecodeError,
+            OSError, UnicodeDecodeError,
             WorkerObservationContractError, TypeError, ValueError,
         ):
             issues.append(f"WORKER_OBSERVATION_INVALID:{outcome.worker_id}")

@@ -54,6 +54,15 @@ def parse_private_worker_artifact(
             raise HostEvidenceValidationError((
                 f"WORKER_PRIVATE_ARTIFACT_INVALID:{worker_id}",
             ))
+        if (
+            raw.get("status") == "completed"
+            and isinstance(expected_format, Mapping)
+            and expected_format
+            and not raw["payload"]
+        ):
+            raise HostEvidenceValidationError((
+                f"WORKER_PRIVATE_ARTIFACT_INVALID:{worker_id}",
+            ))
         if keys == required:
             if not isinstance(raw.get("summary"), str) or not raw.get("summary"):
                 raise HostEvidenceValidationError((
@@ -66,24 +75,52 @@ def parse_private_worker_artifact(
             f"WORKER_BUSINESS_BOUNDARY_VIOLATION:{worker_id}",
         ))
 
+    if (
+        not isinstance(status, str)
+        or not status
+        or not _payload_matches_expected_format(raw, expected_format)
+    ):
+        raise HostEvidenceValidationError((
+            f"WORKER_PRIVATE_ARTIFACT_INVALID:{worker_id}",
+        ))
+    return {
+        "worker_id": worker_id,
+        "status": status,
+        "payload": dict(raw),
+        "summary": "native_worker_result",
+    }
+
+
+def _payload_matches_expected_format(
+    payload: Mapping[str, Any],
+    expected_format: Mapping[str, Any] | None,
+) -> bool:
+    """Validate business fields, preserving Architect's exclusive branches."""
+
     expected_keys = (
         set(expected_format) if isinstance(expected_format, Mapping) else set()
     )
+    if not expected_keys:
+        return False
+    keys = set(payload)
+    architect_plan_keys = {"batch_plan", "plan_patch"}
+    change_branch = "design_change_requests"
+    has_plan_branch = bool(architect_plan_keys.intersection(keys))
+    has_change_branch = change_branch in keys
+    unique_architect_branch = (
+        bool(architect_plan_keys.intersection(expected_keys))
+        and change_branch in expected_keys
+        and has_plan_branch != has_change_branch
+    )
     if (
-        expected_keys
-        and expected_keys.issubset(keys)
-        and isinstance(status, str)
-        and status
+        unique_architect_branch
+        and has_change_branch
+        and keys == {change_branch}
     ):
-        return {
-            "worker_id": worker_id,
-            "status": status,
-            "payload": dict(raw),
-            "summary": "native_worker_result",
-        }
-    raise HostEvidenceValidationError((
-        f"WORKER_PRIVATE_ARTIFACT_INVALID:{worker_id}",
-    ))
+        return True
+    if unique_architect_branch and has_plan_branch and not has_change_branch:
+        expected_keys.discard(change_branch)
+    return expected_keys.issubset(keys)
 
 
 __all__ = ["parse_private_worker_artifact"]

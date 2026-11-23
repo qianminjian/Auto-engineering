@@ -19,6 +19,8 @@ NO STAGE ADVANCEMENT WITHOUT `ae-run dev-loop --tick` VALIDATION.
 You may NOT edit code before Python outputs {"action":"developer"}.
 You may NOT declare done before Python outputs {"action":"done"}.
 Violating the letter of this rule is violating the spirit of this rule.
+
+适用范围：本铁律约束通过 Auto-Engineering 执行用户项目任务的阶段推进。维护 Auto-Engineering 本身时，不要求 Loop 给自己派单；应按本仓库 AGENTS.md、TDD 和测试流程修改并验证源码。仍不得把插件源码目录作为产品运行目标，也不得伪造 Loop Action 或完成证据。
 <!-- FRAGMENT:iron_law_gatekeeper END -->
 
 不得跳过或伪造 Gate、子代理执行及验证证据。Git commit、push、PR 只有获得用户
@@ -37,9 +39,11 @@ Violating the letter of this rule is violating the spirit of this rule.
 产品入口必须设置 `AE_HOST_ACTION_VIEW=compact`。CLI stdout 返回的 compact envelope 是
 当前执行控制视图；完整 Canonical Action 仍由 Core 持久化。若存在
 `coordinator_prompt_ref`，只读取其 `path` 一次并核验 `sha256`，不得扫描 Action Store，
-不得要求 CLI 重新内联 `instruction` 或 `context`。spawn Action 只把
-`spawn.invocations[i].prompt_ref` 交给对应 fresh Worker；Coordinator 不读取 Worker
-prompt 正文，也不接受 `subagent_prompt` 旧字段。
+不得要求 CLI 重新内联 `instruction` 或 `context`。spawn Action 启动原生 Worker 时，必须把
+对应 `action.host_execution.workers[i].native_launch_prompt` 原样传给原生 Worker 工具。
+不得把 `spawn.invocations[i].prompt_ref` 当作原生 Worker 工具输入；该路径只供 fresh Worker
+在自己的隔离上下文内读取 Prompt Artifact。Coordinator 不读取 Worker prompt 正文，也不接受
+`subagent_prompt` 旧字段。
 
 对每个 spawn invocation，把对应
 `action.host_execution.workers[i].native_launch_prompt` 原样作为原生 Worker 工具输入。
@@ -54,12 +58,18 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
    project_root = invocation_project_root
    action = ae-run dev-loop --init "<requirement>" [--design-doc <path>]
        --project-root invocation_project_root
+   # 必须真实调用宿主工具执行命令并读取退出码和机器输出；不得只输出命令示例/代码块让用户代执行。
+   # 若当前会话无法调用所需工具，立即停止并说明入口未执行；不得用 status 探测或声称 Loop 已启动。
    # --init 自动恢复 active thread；禁止先调 status 或扫描 .ae-state 推测 Action。
    # requirement 必须是具体可执行范围；设计驱动请求必须显式映射 --design-doc <path>。
    # 只有泛化口号或缺少设计文档时，先报告 HOST_ENTRY_INPUT_REQUIRED 并停止，不能 status-first。
    # 设计文档不存在、越界或 init 失败时立即停止；禁止搜索父目录、/tmp、其他项目或同名文件，
    # 禁止改写 `--project-root` 后重试，也禁止用绝对设计路径切换项目。
-   # 若仅查询 status，必须原样执行 status.next_operation.argv。
+   # 若仅查询 status 且 Core 返回 next_operation，必须原样执行其 argv。Setup
+   # WAIT_RESOURCE 在环境恢复前不返回 next_operation；环境修好后，按当前等待 Action
+   # 提交一次 project_setup_completed，不要先调用 --resume。若恢复后 active_action 为
+   # resource_wait 且 recovery.required_operation 指向 owner/worker 终态证明，只等待该证明，
+   # 不得反复 resume 或重新 spawn；取得匹配证明后再恢复同一 Action。
    assert realpath(action.project_root) == invocation_project_root
    # 不相等时报告 HOST_PROJECT_ROOT_DRIFT 并停止，禁止在新根初始化或继续。
    project_root = action.project_root
@@ -67,6 +77,20 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
    # 禁止依赖宿主 shell 的当前目录。
    # 所有项目编辑、测试、lint、type check、build 和 Worker 启动同样固定 cwd=project_root；
    # 禁止在插件 Release 或 prompt artifact 目录执行项目命令。
+   # 每次宿主返回后的 status 必须先检查顶层 error，再读取 execution_control：
+   if status.error_code == "PROJECT_PROFILE_REVALIDATION_REQUIRED":
+       require status.state_preserved == true
+       保留 .ae-state、当前文件、活动 Action 身份和已提交 Worker outcomes
+       只修复 project_root 下 status.missing_capabilities 指明的工程能力，不改业务实现
+       禁止重置 EventStore、重新 --init、丢弃证据或重启已完成的 Worker
+       若一次针对性修复仍未消除缺口：停止并报告保留的 Action 与缺失能力
+       status = ae-run dev-loop --status --format json --project-root project_root
+       重新验证 ProjectProfile
+       require status.active_action.message_id == 原报错.active_action_message_id  # 同一 message_id
+       require status.runtime_identity.status == "match"
+       require status.next_operation.operation == "resume_active_action"
+       action = 原样执行 status.next_operation.argv
+   # 只有重新获得带 execution_control 的 Action 后，才进入下面的 CONTINUE 循环。
 2. if action.extensions.ae.execution_control.disposition == "CONTINUE":
      # 当前主 Agent 是唯一 Coordinator；在本次宿主会话内持续执行下方合同。
      # Python 只提供确定性 Core 操作；不得启动宿主会话。
@@ -145,6 +169,9 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
          consume action.host_execution.workers[] as the evidence-template SSOT
          pass workers[i].native_launch_prompt verbatim to the native spawn tool;
              不得先读取 prompt_ref 正文，也不得把正文复制进 tool call
+         Claude Agent 已在 fresh context 中运行；当前 Action 要求 fresh_context，
+             原生 Agent 调用必须省略可选 isolation 字段，禁止指定 `isolation=worktree`，避免切换
+             Action 绑定的 project_root 或因缺少可解析 HEAD 而在启动后失败
          keep native agent/thread IDs only as native_worker_handle; never replace worker_id
          if the native spawn response has no structured handle/agent id or returns an empty
          target list, do not call wait; record a Stop Report with:
@@ -166,7 +193,9 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
              Codex 使用 collaboration.wait_agent({"timeout_ms":300000})，或
              multi_agent_v1__wait_agent({"targets":["<agent-id>"],"timeout_ms":300000})，最多三次
          consume action.host_execution.worker_observation as the only wait policy;
-             after every wait/owner query/native return, record the observation through
+             Codex PreToolUse/PostToolUse hooks reserve and record each wait automatically;
+             do not manually record the same wait a second time;
+             after Claude synchronous native return or a separate owner query, record through
              action.host_execution.workers[i].observation_path using:
              dev-loop --record-worker-observation --worker-id <id>
              --observation-status <status> --observation-wait-attempt <n>
@@ -241,23 +270,44 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
          inspect only action.project_root, action.design_doc_path and action.missing_capabilities
          edit only the target project root; do not edit the plugin tree, spawn workers,
             start another loop, or invent an unrequested framework
+         when missing_capabilities includes source_roots, source_roots 缺失时只创建空源码目录：
+             use the path declared by design or project configuration; if none is declared,
+             follow an existing project convention. Do not create src/index.ts, any business
+             module, placeholder/stub, or business test during Setup. If the source-root path
+             cannot be determined safely, report project_setup_failed to Core.
          if missing_capabilities contains setup_gate:*:
              establish the project's own tool environment (.venv or the declared package-manager environment)
-             declare and synchronize the required test/lint/type/build tools in the project configuration
+             first read design.md and existing project configuration; honor their explicit test runner,
+             dependency boundaries, and online/offline limits; generic gates do not authorize rewriting them
              never use the plugin .ae-state/.ae-runtime as the project environment
              for Python, if .venv/bin/python is absent, run env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv venv .venv
-             declare missing pytest/ruff/mypy under the PEP 735 [dependency-groups] dev group
-             in pyproject.toml, and configure [tool.pytest.ini_options] with the project test root;
+             only when design permits added dev dependencies and a required gate tool is missing,
+             declare that tool under the PEP 735 [dependency-groups] dev group in pyproject.toml;
+             configure [tool.pytest.ini_options] only when pytest is the design's test runner;
              do not substitute [project.optional-dependencies]
+             if design requires standard-library tests or zero dev dependencies, do not add pytest/ruff/mypy
+             or switch runners; if a required gate cannot run within that contract, submit
+             project_setup_failed / PROJECT_SETUP_TOOLCHAIN_FAILED with the exact missing command and
+             wait for user direction instead of silently changing design or enabling network access
+             for Python, declare minimal [project] metadata in pyproject.toml; declare a standard-library
+             unittest command as an argv array under [tool.auto-engineering.commands].test, matching design;
+             do not add a third-party dependency or unneeded build backend merely to make ProjectProfile resolve
              pass Ruff source paths as command arguments (`ruff check src tests`); never generate
              `src_paths`, `[tool.ruff.lint] src`, or a path array under `extend`, because current
              Ruff rejects those pyproject shapes before linting starts
-             run env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv sync --dev --project .
-             verify gates with the project .venv/bin tools before reporting setup complete
+             run env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv sync --dev --project . only when
+             permitted dev dependencies were changed; otherwise use the design's declared runner
+             verify gates with the project's declared environment before reporting setup complete
              on a failed setup gate, repair the declaration or environment in place; never run
              rm -rf .venv, delete project state, or reinitialize the project to hide the failure;
-             package only source and required metadata, excluding .ae-state, _scratch, .venv, dist,
-             and build so absolute-path symlinks cannot enter sdist; retry the same failed command
+             package only source and required metadata; Hatchling tables must start with
+             [tool.hatch...], not [tool.hatchling...]; for src layout map wheel packages to
+             src/<actual-package-dir>. Prefer an exact sdist include allowlist containing only
+             declared source roots, test roots, and pyproject.toml (for src/tests use
+             include = ["src/", "tests/", "pyproject.toml"], not individual files), with no
+             globs, project root, traversal, runtime directories, or symlinks; a complete
+             runtime exclude list is also valid. Verify uv build so generated state and
+             absolute-path symlinks cannot enter sdist; retry the same failed command
              at most once in this Action, then submit the Result for Core to issue the next Action
              or resource_wait instead of looping inside the host
          write only action.host_execution.work_files.coordinator_result with:
@@ -287,8 +337,10 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
          repair the same result file; do not advance or create another Action
          continue
      action = execute action.host_execution.operations.submit.argv verbatim
-3. if control.disposition == "WAIT_RESOURCE": do not ask the user; recover capacity and
-   re-execute the original active Action without advancing the Tick
+3. if control.disposition == "WAIT_RESOURCE": do not ask the user; follow the resource contract
+   without advancing the Tick. For Setup retry exhaustion, repair the environment and submit
+   one project_setup_completed Result bound to the waiting Action; do not call --resume first.
+   For other resource waits, recover capacity and re-execute the original active Action.
 4. if control.disposition == "WAIT_USER": ask only for control.reason_code
 5. if control.disposition == "TERMINAL": report action.verdict and fresh evidence
 ```
@@ -296,8 +348,8 @@ Coordinator 不得先读取、`sed`、复制、总结或重新拼接 `prompt_ref
 宿主调用返回后（包括原生 CLI 进程退出或返回空结果），必须先读取当前 Action 的
 `host_execution.continuation`；其 `after_host_return` 必须为
 `recheck_core_status`，再执行一次 `ae-run dev-loop --status --format json`。
-这不是新的业务 Tick，也不是第二套循环：它只是返回边界的状态回查。若 Core 仍返回
-`CONTINUE` 或仍存在 active Action，必须消费 `next_operation=resume_active_action`，
+这不是新的业务 Tick，也不是第二套循环：它只是返回边界的状态回查。若 Core 返回
+`CONTINUE` 或明确给出 `next_operation`，必须消费 `next_operation=resume_active_action`，
 恢复同一 Action 并继续其原有操作；不得把进程返回、空 stdout、模型成功文本或单个
 Action 完成报告为 Loop 成功，不得报告成功。只有 `WAIT_USER`、`WAIT_RESOURCE`、`TERMINAL`、`ERROR`
 或 `HANDOFF_REQUIRED` 允许让出当前宿主控制权。非零退出、空结果和非终态退出必须
@@ -337,6 +389,12 @@ Host Runtime 会在项目根内预创建当前 Action `host_execution.work_files
 等待到期不是失败：一次 wait 未观察到完成只记录心跳并继续等待，不生成失败 Result、不消耗
 重试次数、不重启 Worker。只有宿主明确证明 Worker/owner 已终止时才可判定失败；无法确认旧
 Worker 已终止时必须进入 `WAIT_RESOURCE/WORKER_OWNERSHIP_UNCERTAIN`，禁止并发重跑。
+如果 `action.host_execution.recovery.required_operation` 是
+`wait_for_owner_termination_proof`，当前 Coordinator 会话正是待证明的会话，必须立即结束当前宿主会话；
+不得等待 Worker、重复 resume、重启 Worker 或自行调用 `process_exit`。只转述 Core 的状态，
+由外层适配器在确认进程真实退出后尝试记录匹配的 `HostProcessExit`；活动租约缺失或身份不匹配时，
+必须保留 `WAIT_RESOURCE` 并停止，不得伪造退出证明。
+这与 `wait_for_terminal_worker_observation` 不同：后者等待原 Worker 的终态观察，不得重启 Worker。
 
 `action.host_execution.worker_observation` 是等待策略的机器合同：Codex 为三次 300 秒
 bounded wait，心跳边界为 5/10/15 分钟；Claude 为同步原生返回。宿主不得从 stage、自然语言
@@ -345,8 +403,9 @@ bounded wait，心跳边界为 5/10/15 分钟；Claude 为同步原生返回。�
 也不能替代 `record-worker-outcome`、Finalizer、validate 或 tick。
 
 宿主只按 `extensions.ae.execution_control` 决定继续或停止：`CONTINUE` 必须在提交当前
-Result 后立即读取下一 Action；`WAIT_USER` 只询问 `reason_code` 对应的真实决策；只有
-`WAIT_RESOURCE` 自动回收/等待后重试原 active Action；`resource_wait` 不得作为 Result
+Result 后立即读取下一 Action；`WAIT_USER` 只询问 `reason_code` 对应的真实决策；`WAIT_RESOURCE`
+按恢复合同处理。`wait_for_owner_termination_proof` 必须结束当前宿主会话并交由外层适配器尝试记录退出证明；
+其他资源等待才自动回收/等待后重试原 active Action。`resource_wait` 不得作为 Result
 提交。只有 `TERMINAL`、`ERROR` 或 `HANDOFF_REQUIRED` 可结束当前自动驱动。Core 不运行后台
 daemon，不得把“已输出一个 Action”当作完成。
 
@@ -386,7 +445,7 @@ Gap Scan Result。选择“修复设计文档后重新初始化”后，修正�
 | 命令 | 输出 |
 |---|---|
 | `ae-run dev-loop --init "req" [--design-doc <path>]` | 首个 action JSON |
-| `ae-run dev-loop --validate-result <file>` | 无副作用 Result 预校验 |
+| `ae-run dev-loop --validate-result <file>` | Result 预校验；拒绝时只追加绑定当前 Action 的拒绝事实，不推进业务状态 |
 | `ae-run dev-loop --finalize-result <payload> --output-result <result>` | 非 spawn Action 原子生成完整 Result |
 | `ae-run dev-loop --finalize-result <outcomes> --coordinator-result <payload> --output-result <result>` | spawn Action 原子生成证明与完整 Result |
 | `action.host_execution.workers[i].record_worker_outcome` | 逐 Worker 的固定回写命令模板；宿主只填原生 status/handle/model/isolation，必要时附带当前 `native_result_path` |
@@ -445,6 +504,10 @@ Gap Scan Result。选择“修复设计文档后重新初始化”后，修正�
  `test_smoke.js/.jsx/.ts/.tsx`。放入 source root 的最小入口必须使用明确的 `AE_SETUP_SMOKE`
  标记（或 `minimal smoke`/`setup smoke` 标记），除非它符合 Core 认可的标准 Vite React
  bootstrap；这些文件仅执行工具链自检，不得导入设计模块或写业务断言。
+当 `missing_capabilities` 包含 `source_roots` 时，只创建设计或项目配置指定的空源码目录；
+不得创建 `src/index.ts`、业务模块、占位/桩文件或业务测试来补源码根。源码实现只能从
+Architect/Developer Action 开始；若源码根路径无法从设计、配置或现有项目惯例确定，必须向
+Core 提交明确的 `project_setup_failed`，不得猜路径或用业务文件补齐能力。
 项目测试命令必须一次性、非交互并在完成后退出；Vitest 使用 `vitest run`，不得使用默认
 `vitest` 或 `--watch`，Cypress 不得使用 `cypress open`，Playwright 不得使用 UI 模式。
 `ae-run dev-loop --finalize-result coordinator-result.json --output-result result.json`。

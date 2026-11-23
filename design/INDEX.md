@@ -1,6 +1,6 @@
 # design/ 资产索引
 
-> 更新：2026-09-29｜当前实现：v5.8.0-rc.5；D78 单一运行时清理已实施，最新工作树已通过双宿主 archive smoke 和全量质量门禁，真实 L4 与发布 evidence artifact 仍待补齐
+> 更新：2026-10-21｜源码全量 `3847 passed/5 skipped`、覆盖率91%，`make check-gate`34/34、R01–R20 20/20、Ruff通过。Controller 存活和进程身份模块分别覆盖100%、99%。候选 `5.8.0-rc.5+sha256.4b97f6ebe57d17bc` 双宿主 archive smoke 与本机安装通过，Codex Hook 仍 `not_verified`。此前 Claude Canary 到 `LoopCompleted`，但 L3 缺自然 Architect 同 Action 修复证据；最新源码尚无真实 L3。双宿主 L4、Windows 实机、硬崩溃恢复及发布闸门未完成。自动测试与 archive smoke 不等于产品验收。
 
 ## 当前唯一运行与实施权威
 
@@ -71,7 +71,9 @@
 | `incidents/2026-09-03-real-host-l4-closure.md` | 候选 Build 双宿主真实 L4 终态与发布 evidence artifact 待补记录 |
 | `incidents/2026-09-28-generation-reuse-boundary.md` | 跨会话 Worker generation 复用、空 native artifact 与租约清理后的恢复边界 |
 | `IMPLEMENTATION-TRACKER.md` | 当前任务状态、优先级与 EARS 验收 |
+| `2026-10-27-loop-followup-tracker.md` | T1519–T1530 的 Worker 结果来源、宿主崩溃、L3 验收、并发发布与结构门禁明细；主 Tracker 分页，不改当前权威顺序 |
 | `2026-09-29-loop-design-implementation-audit.md` | 当前设计、代码分层、事故修复与未闭环发布证据的对照审计 |
+| `2026-10-03-loop-comprehensive-remediation-plan.md` | T913 全面审计、证据驱动修复、L2 与双宿主真实 L3/L4 实施计划 |
 | `HISTORY.md` | 历史里程碑与 Git 追溯入口 |
 
 ## 解释顺序

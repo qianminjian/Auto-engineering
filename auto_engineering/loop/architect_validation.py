@@ -32,8 +32,8 @@ def validate_architect_obligations(
     if isinstance(patch, dict):
         raw_batches = patch.get("add_batches", [])
     tasks: dict[str, dict] = {}
-    implementation_batches: dict[str, list[int]] = {}
-    test_tasks: list[tuple[str, str, int]] = []
+    implementation_tasks: dict[str, list[tuple[str, dict, int]]] = {}
+    test_tasks: list[tuple[str, dict, str, int]] = []
     if isinstance(raw_batches, list):
         for batch_index, batch in enumerate(raw_batches):
             if not isinstance(batch, dict):
@@ -46,25 +46,101 @@ def validate_architect_obligations(
                     if not isinstance(module_ref, str) or not module_ref:
                         continue
                     if kind == "implementation":
-                        implementation_batches.setdefault(module_ref, []).append(
-                            batch_index
+                        implementation_tasks.setdefault(module_ref, []).append(
+                            (task["id"], task, batch_index)
                         )
                     elif kind in {"test", "contract_test"}:
-                        test_tasks.append((task["id"], module_ref, batch_index))
+                        test_tasks.append((task["id"], task, module_ref, batch_index))
 
-    # Developer 每次只消费一个 batch；如果测试先进入当前 batch，而对应
-    # 实现却被安排到未来 batch，该测试在当前 Action 必然失败。这是
-    # Architect 计划拓扑错误，必须在激活前拒绝，不能让 Worker 越界补文件。
-    for task_id, module_ref, test_batch_index in test_tasks:
-        implementation_indices = implementation_batches.get(module_ref, [])
-        if implementation_indices and not any(
-            index <= test_batch_index for index in implementation_indices
+    # Developer 每次只消费一个 batch。普通测试会导入目标实现，必须与实现
+    # 同批并先执行；独立 contract_test 可以更早，但不能晚于对应实现。
+    # 显式 depends_on 是执行顺序事实，不能只靠 prompt 中的自然语言保证。
+    tests_by_module: dict[str, list[str]] = {}
+    for test_id, _, module_ref, _ in test_tasks:
+        tests_by_module.setdefault(module_ref, []).append(test_id)
+    linked_test_ids_by_module: dict[str, set[str]] = {}
+    for module_ref, implementations in implementation_tasks.items():
+        for _, implementation, _ in implementations:
+            dependencies = implementation.get("depends_on", [])
+            if isinstance(dependencies, list):
+                linked_test_ids_by_module.setdefault(module_ref, set()).update(
+                    item for item in dependencies if isinstance(item, str)
+                )
+    missing_test_ids = sorted(
+        test_id
+        for module_ref, test_ids in tests_by_module.items()
+        for test_id in test_ids
+        if test_id not in linked_test_ids_by_module.get(module_ref, set())
+        and implementation_tasks.get(module_ref)
+    )
+    if missing_test_ids:
+        return (
+            "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 同模块测试任务均须被实现任务"
+            f"通过 depends_on 引用，缺失的测试任务 id：{', '.join(missing_test_ids)}"
+        )
+    for test_id, test, module_ref, test_batch_index in test_tasks:
+        related_implementations = implementation_tasks.get(module_ref, [])
+        if not related_implementations:
+            continue
+        test_dependencies = test.get("depends_on", [])
+        if not isinstance(test_dependencies, list) or not all(
+            isinstance(item, str) for item in test_dependencies
         ):
             return (
                 "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 测试任务 "
-                f"{task_id} ({module_ref}) 对应实现位于未来 batch；"
-                "实现任务必须位于同一或更早 batch"
+                f"{test_id} 的 depends_on 必须是 task id 数组"
             )
+        test_dependencies = set(test_dependencies)
+        implementation_ids = {
+            task_id for task_id, _, _ in related_implementations
+        }
+        invalid_implementation_dependencies = sorted(
+            test_dependencies & implementation_ids
+        )
+        if invalid_implementation_dependencies:
+            return (
+                "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 测试任务 "
+                f"{test_id} ({module_ref}) 不得依赖实现任务 "
+                f"{', '.join(invalid_implementation_dependencies)}"
+            )
+        paired_implementations = [
+            (implementation_id, implementation, implementation_batch_index)
+            for implementation_id, implementation, implementation_batch_index
+            in related_implementations
+            if test_id in implementation.get("depends_on", [])
+        ]
+        if not paired_implementations:
+            return (
+                "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 同模块实现任务 "
+                f"必须通过 depends_on 引用测试任务 {test_id}"
+            )
+        for (
+            implementation_id,
+            implementation,
+            implementation_batch_index,
+        ) in paired_implementations:
+            if test_batch_index > implementation_batch_index:
+                return (
+                    "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 实现任务 "
+                    f"{implementation_id} ({module_ref}) 位于测试任务 {test_id} 之前"
+                )
+            if (
+                test.get("kind") == "test"
+                and test_batch_index < implementation_batch_index
+            ):
+                return (
+                    "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 普通测试任务 "
+                    f"{test_id} ({module_ref}) 引用了未来 batch 的实现 "
+                    f"{implementation_id}"
+                )
+            implementation_dependencies = set(
+                implementation.get("depends_on", [])
+            )
+            if test_id not in implementation_dependencies:
+                return (
+                    "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 实现任务 "
+                    f"{implementation_id} 必须依赖测试任务 {test_id}"
+                )
 
     obligations = result.get("obligations", [])
     if not isinstance(obligations, list):

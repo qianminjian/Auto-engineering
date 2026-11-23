@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,13 +11,15 @@ from typing import Any
 from auto_engineering.host.recovery_contract import HOST_PROTOCOL_FAILURE
 from auto_engineering.host.spawn_contract import SpawnContractError, SpawnPlan
 from auto_engineering.host.worker_artifact_repair import (
-    bound_native_business_is_valid,
+    bound_native_business_rejection_reason,
+    path_has_symlink_component,
 )
 from auto_engineering.host.worker_evidence import (
     HostEvidenceValidationError,
     WorkerOutcomeCollectionError,
     parse_private_worker_artifact,
 )
+from auto_engineering.host.worker_native_result_parser import load_native_worker_json
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +29,37 @@ class WorkerArtifactClassification:
     code: str
     worker_id: str
     detail: str = ""
+    missing_fields: tuple[str, ...] = ()
+    artifact_refs: tuple[tuple[str, str, str | None], ...] = ()
+    native_result_rejection: str | None = None
+
+
+def _repair_artifact_refs(
+    root: Path,
+    outcome_ref: str,
+    template: Mapping[str, Any] | None,
+) -> tuple[tuple[str, str, str | None], ...]:
+    """只暴露项目内绑定证据的位置和原始字节摘要。"""
+
+    native_ref = template.get("native_result_path") if template else None
+    if not isinstance(native_ref, str):
+        return ()
+
+    def digest(reference: str) -> str | None:
+        if path_has_symlink_component(root, reference):
+            return None
+        candidate = (root / reference).resolve()
+        if candidate == root or root not in candidate.parents:
+            return None
+        try:
+            return hashlib.sha256(candidate.read_bytes()).hexdigest()[:16]
+        except OSError:
+            return None
+
+    return (
+        ("private_worker_artifact", outcome_ref, digest(outcome_ref)),
+        ("bound_native_result", native_ref, digest(native_ref)),
+    )
 
 
 def classify_private_worker_artifacts(
@@ -66,28 +99,38 @@ def classify_private_worker_artifacts(
                 return WorkerArtifactClassification(
                     HOST_PROTOCOL_FAILURE, invocation.worker_id, "outcome_path_drift"
                 )
+        if path_has_symlink_component(root, invocation.outcome_path):
+            return WorkerArtifactClassification(
+                HOST_PROTOCOL_FAILURE,
+                invocation.worker_id,
+                "outcome_path_symlink",
+            )
         path = (root / invocation.outcome_path).resolve()
         if path == root or root not in path.parents:
             return WorkerArtifactClassification(
                 HOST_PROTOCOL_FAILURE, invocation.worker_id, "path_outside_project"
             )
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = load_native_worker_json(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if bound_native_business_is_valid(
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            native_rejection = bound_native_business_rejection_reason(
                 project_root=root,
                 invocation=invocation,
                 template=template if isinstance(template, Mapping) else None,
                 action=action,
-            ):
+            )
+            if native_rejection is None:
                 classifications.append((
                     1,
                     WorkerArtifactClassification(
                         "HOST_WORKER_ARTIFACT_REPAIRABLE",
                         invocation.worker_id,
                         "private_artifact_unreadable_native_result_available",
+                        artifact_refs=_repair_artifact_refs(
+                            root, invocation.outcome_path, template
+                        ),
                     ),
                 ))
             else:
@@ -97,6 +140,10 @@ def classify_private_worker_artifacts(
                         HOST_PROTOCOL_FAILURE,
                         invocation.worker_id,
                         exc.__class__.__name__,
+                        artifact_refs=_repair_artifact_refs(
+                            root, invocation.outcome_path, template
+                        ),
+                        native_result_rejection=native_rejection,
                     ),
                 ))
             continue
@@ -111,18 +158,27 @@ def classify_private_worker_artifacts(
                 ),
             )
         except HostEvidenceValidationError:
-            if bound_native_business_is_valid(
+            envelope = raw.get("outcome") if isinstance(raw, Mapping) and set(raw) == {"outcome"} else raw
+            missing_fields = (
+                tuple(sorted({"worker_id", "status", "payload", "summary"} - set(envelope)))
+                if isinstance(envelope, Mapping) and {"status", "payload"} & set(envelope)
+                else ()
+            )
+            native_rejection = bound_native_business_rejection_reason(
                 project_root=root,
                 invocation=invocation,
                 template=template if isinstance(template, Mapping) else None,
                 action=action,
-            ):
+            )
+            if native_rejection is None:
                 classifications.append((
                     1,
                     WorkerArtifactClassification(
                         "HOST_WORKER_ARTIFACT_REPAIRABLE",
                         invocation.worker_id,
                         "private_artifact_invalid_native_result_available",
+                        missing_fields,
+                        _repair_artifact_refs(root, invocation.outcome_path, template),
                     ),
                 ))
             else:
@@ -132,6 +188,11 @@ def classify_private_worker_artifacts(
                         HOST_PROTOCOL_FAILURE,
                         invocation.worker_id,
                         "private_artifact_invalid",
+                        missing_fields,
+                        _repair_artifact_refs(
+                            root, invocation.outcome_path, template
+                        ),
+                        native_rejection,
                     ),
                 ))
             continue

@@ -53,7 +53,6 @@ class DeveloperHandler:
             return TransitionDecision(
                 events=((evidence_event,) if evidence_event is not None else ()),
                 lifecycle_effects=LifecycleEffects(
-                    collect_token_usage=True,
                     offload_stage=self.stage,
                 ),
                 next_stage="developer",
@@ -88,7 +87,6 @@ class DeveloperHandler:
                 ),
                 next_stage="critic",
                 lifecycle_effects=LifecycleEffects(
-                    collect_token_usage=True,
                     snapshot_developer_output=True,
                     offload_stage=self.stage,
                 ),
@@ -148,7 +146,6 @@ class DeveloperHandler:
             advance_stage=not more,
             action_context=action_context,
             lifecycle_effects=LifecycleEffects(
-                collect_token_usage=True,
                 completed_batch_id=(
                     completed_batch_id
                     if isinstance(completed_batch_id, str)

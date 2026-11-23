@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import stat
 import subprocess
 import sys
@@ -11,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import install_claude_local
+from scripts import install_claude_local, install_codex_local
 from scripts.install_claude_local import (
     CommandRunner,
     install_claude_marketplace,
@@ -21,8 +20,39 @@ from scripts.install_claude_local import (
     verify_claude_install,
 )
 from scripts.install_codex_local import StagedRelease
+from tests.subprocess_env import build_test_subprocess_env
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_install_rejects_unsupported_python_before_staging(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        install_codex_local,
+        "_python_version",
+        lambda: (3, 9),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        install_claude_local,
+        "stage_archive",
+        lambda *_args, **_kwargs: pytest.fail("must reject before staging"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["install_claude_local.py", "--archive", "/tmp/not-read.tar.gz"],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        install_claude_local.main()
+
+    message = capsys.readouterr().err
+    assert error.value.code == 2
+    assert "Python 3.12" in message
+    assert "uv run python" in message
 
 
 def test_reinstall_unseals_only_enumerated_owned_cache(tmp_path: Path) -> None:
@@ -101,8 +131,7 @@ def _minimal_release(root: Path) -> None:
 def test_direct_script_entrypoint_loads_without_repository_pythonpath(
     tmp_path: Path,
 ) -> None:
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
+    environment = build_test_subprocess_env()
     result = subprocess.run(
         [sys.executable, "-S", str(ROOT / "scripts/install_claude_local.py"), "--help"],
         cwd=tmp_path,
@@ -115,6 +144,33 @@ def test_direct_script_entrypoint_loads_without_repository_pythonpath(
     assert result.returncode == 0, result.stderr
     assert "--staging-root" in result.stdout
     assert "--archive" in result.stdout
+
+
+def test_marketplace_command_timeout_is_reported() -> None:
+    command = ["claude", "plugin", "marketplace", "add", "fixture"]
+
+    def timed_out(received: list[str]) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(received, timeout=120)
+
+    with pytest.raises(RuntimeError, match="超过 120 秒"):
+        install_claude_local._run_required(CommandRunner(timed_out), command)
+
+
+def test_marketplace_default_runner_uses_bounded_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["command"] = command
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(install_claude_local.subprocess, "run", fake_run)
+
+    install_claude_local._default_runner(["claude", "plugin", "list"])
+
+    assert captured["timeout"] == 120
 
 
 def test_archive_cli_installs_and_verifies_exact_release(
@@ -292,12 +348,25 @@ def _installed_fixture(tmp_path: Path) -> tuple[Path, Path, StagedRelease]:
     plugin_root = tmp_path / "claude-cache/auto-engineering"
     source.mkdir()
     release_root.mkdir(parents=True)
-    plugin_root.mkdir(parents=True)
-    (plugin_root / "auto_engineering").mkdir()
+    candidate_root = release_root / "plugins/auto-engineering"
     build_id = "5.8.0-rc.5+sha256.aaaaaaaaaaaaaaaa"
-    (plugin_root / "build-info.json").write_text(
-        json.dumps({"build_id": build_id}), encoding="utf-8"
-    )
+    build_info = json.dumps({
+        "version": "5.8.0-rc.5",
+        "build_id": build_id,
+        "content_sha256": "a" * 64,
+    })
+    files = {
+        "build-info.json": build_info,
+        "auto_engineering/__init__.py": "__version__ = 'fixture'\n",
+        "bin/ae-run": "#!/bin/sh\nexit 0\n",
+    }
+    for root in (candidate_root, plugin_root):
+        for relative, content in files.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    (plugin_root / "bin/ae-run").chmod(0o755)
+    (candidate_root / "bin/ae-run").chmod(0o755)
     return source, plugin_root, StagedRelease(
         root=release_root,
         version="5.8.0-rc.5",
@@ -330,6 +399,7 @@ def test_verify_claude_install_binds_build_and_runtime_origin(
         environment = kwargs.get("env", {})
         observed_environment.update(environment)
         assert "CODEX_THREAD_ID" not in environment
+        assert "CODEX_SESSION_ID" not in environment
         assert "CODEX_SANDBOX" not in environment
         if command[0].endswith("ae-run"):
             project = Path(kwargs["cwd"])
@@ -344,6 +414,82 @@ def test_verify_claude_install_binds_build_and_runtime_origin(
 
     verify_claude_install(release, source)
     assert observed_environment["CLAUDE_CODE_ENTRYPOINT"] == "cli"
+
+
+def test_verify_claude_install_rejects_modified_installed_plugin_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, plugin_root, release = _installed_fixture(tmp_path)
+    (plugin_root / "auto_engineering/__init__.py").write_text(
+        "__version__ = 'modified'\n", encoding="utf-8"
+    )
+    marketplace_root = tmp_path / "claude-marketplace"
+    marketplace_root.mkdir()
+    responses = iter([
+        [{"name": "auto-engineering", "installLocation": str(marketplace_root)}],
+        [{
+            "id": "auto-engineering@auto-engineering",
+            "scope": "user",
+            "enabled": True,
+            "installPath": str(plugin_root),
+        }],
+    ])
+    monkeypatch.setattr(
+        install_claude_local, "_json_command", lambda command: next(responses)
+    )
+
+    def run(command, **kwargs):
+        if command[0].endswith("ae-run"):
+            project = Path(kwargs["cwd"])
+            (project / ".ae-state/.ae-runtime").mkdir(parents=True)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[0].endswith("python"):
+            return subprocess.CompletedProcess(
+                command, 0, str(plugin_root / "auto_engineering/__init__.py"), ""
+            )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(install_claude_local.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="Build Identity"):
+        verify_claude_install(release, source)
+
+
+def test_verify_claude_install_rejects_changed_executable_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, plugin_root, release = _installed_fixture(tmp_path)
+    (plugin_root / "bin/ae-run").chmod(0o644)
+    marketplace_root = tmp_path / "claude-marketplace"
+    marketplace_root.mkdir()
+    responses = iter([
+        [{"name": "auto-engineering", "installLocation": str(marketplace_root)}],
+        [{
+            "id": "auto-engineering@auto-engineering",
+            "scope": "user",
+            "enabled": True,
+            "installPath": str(plugin_root),
+        }],
+    ])
+    monkeypatch.setattr(
+        install_claude_local, "_json_command", lambda command: next(responses)
+    )
+
+    def run(command, **kwargs):
+        if command[0].endswith("ae-run"):
+            project = Path(kwargs["cwd"])
+            (project / ".ae-state/.ae-runtime").mkdir(parents=True)
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if command[0].endswith("python"):
+            return subprocess.CompletedProcess(
+                command, 0, str(plugin_root / "auto_engineering/__init__.py"), ""
+            )
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(install_claude_local.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="Build Identity"):
+        verify_claude_install(release, source)
 
 
 def test_verify_claude_install_rejects_different_build(

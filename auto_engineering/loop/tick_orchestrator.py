@@ -64,6 +64,7 @@ from auto_engineering.loop.action_builder import (
     _STAGE_CHECKPOINT_OPTIONS,
     _STAGE_CHECKPOINT_REVIEW_FEEDBACK,
     ActionBuilder,
+    _collect_implementation_file_targets,
 )
 from auto_engineering.loop.action_compiler import (
     ActionCompiler,
@@ -286,6 +287,89 @@ class TickSessionSummarizer(Protocol):
 class _UsageCollectorLike(Protocol):
     """Host Adapter 提供的标准化 usage collector。"""
     def collect(self) -> dict[str, Any]: ...
+
+
+class ProjectProfileRevalidationError(RuntimeError):
+    """保留活动 Action 的晚出现项目能力缺口。"""
+
+    def __init__(self, missing_capabilities: tuple[str, ...]) -> None:
+        self.missing_capabilities = missing_capabilities
+        super().__init__("PROJECT_PROFILE_REVALIDATION_REQUIRED")
+
+
+def _reconcile_cumulative_usage(
+    usage: dict[str, Any], events: list[LoopEvent],
+) -> dict[str, Any]:
+    """逐 context 把首次累计快照折算为 EventStore 尚未记录的差额。"""
+    incoming_contexts = usage.get("host_contexts")
+    if not isinstance(incoming_contexts, list | tuple):
+        return usage
+    if not any(
+        isinstance(context, Mapping)
+        and context.get("cumulative_snapshot") is True
+        for context in incoming_contexts
+    ):
+        return usage
+    token_fields = (
+        "input_tokens", "cache_read_tokens", "cache_write_tokens",
+        "output_tokens", "round_trips",
+    )
+    recorded: dict[str, dict[str, int]] = {}
+    for event in events:
+        if event.event_type is not LoopEventType.USAGE_RECORDED:
+            continue
+        fact = event.payload.get("usage")
+        previous_contexts = (
+            fact.get("host_contexts") if isinstance(fact, Mapping) else None
+        )
+        if not isinstance(previous_contexts, list | tuple):
+            continue
+        for context in previous_contexts:
+            if not isinstance(context, Mapping):
+                continue
+            context_id = context.get("host_context_id")
+            if not isinstance(context_id, str) or not context_id:
+                continue
+            totals = recorded.setdefault(context_id, dict.fromkeys(token_fields, 0))
+            for field in token_fields:
+                value = context.get(field)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    totals[field] += max(value, 0)
+
+    deltas: list[dict[str, Any]] = []
+    for context in incoming_contexts:
+        if not isinstance(context, Mapping):
+            continue
+        context_id = context.get("host_context_id")
+        if not isinstance(context_id, str) or not context_id:
+            continue
+        delta = dict(context)
+        cumulative_snapshot = delta.pop("cumulative_snapshot", False) is True
+        if cumulative_snapshot:
+            previous = recorded.get(context_id, {})
+            for field in token_fields:
+                value = context.get(field)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    delta[field] = max(value - previous.get(field, 0), 0)
+        if any(delta.get(field, 0) for field in token_fields):
+            deltas.append(delta)
+
+    usage["host_contexts"] = deltas
+    usage["input_tokens"] = sum(
+        int(context.get("input_tokens", 0)) for context in deltas
+    )
+    usage["cache_read_tokens"] = sum(
+        int(context.get("cache_read_tokens", 0)) for context in deltas
+    )
+    usage["cache_write_tokens"] = sum(
+        int(context.get("cache_write_tokens", 0)) for context in deltas
+    )
+    usage["output_tokens"] = sum(
+        int(context.get("output_tokens", 0)) for context in deltas
+    )
+    usage["message_count"] = len(deltas)
+    usage.pop("cumulative_snapshot", None)
+    return usage
 
 
 class TickOrchestrator(TickProjectSetupMixin):
@@ -564,6 +648,7 @@ class TickOrchestrator(TickProjectSetupMixin):
             session_started_at=datetime.now().astimezone().isoformat(),
         )
         self._state.project_setup_baseline_files = self._project_setup_files()
+        self._state.project_setup_baseline_hashes = self._project_setup_file_hashes()
         self._state.active_runtime_revision = self._current_runtime_revision().to_dict()
         if design_doc_path:
             # 持久化路径 — 跨进程 restore 据此重 parse 设计文档 (T9a)
@@ -755,9 +840,8 @@ class TickOrchestrator(TickProjectSetupMixin):
             resolution.status is not ResolutionStatus.RESOLVED
             and state.current_stage != "project_setup"
         ):
-            raise RuntimeError(
-                "PROJECT_PROFILE_REVALIDATION_REQUIRED: 当前项目证据不足，"
-                "不能继续使用持久化投影中的陈旧 Profile"
+            raise ProjectProfileRevalidationError(
+                tuple(resolution.missing_capabilities)
             )
         self._project_profile_resolution = resolution
         self._apply_project_profile_resolution(resolution)
@@ -845,26 +929,41 @@ class TickOrchestrator(TickProjectSetupMixin):
 
         return self
 
+    def read_result_file(
+        self, result_file: Path,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Read a candidate once so validation and journaling share the same object."""
+        try:
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
+            return None, ErrorResponse(
+                "RESULT_PARSE_ERROR", f"无法解析 result 文件: {e}",
+                self._state.to_dict() if self._state else None,
+            ).to_dict()
+        if not isinstance(result, dict):
+            return None, ErrorResponse(
+                "RESULT_PARSE_ERROR", "result 文件必须是 JSON object",
+                self._state.to_dict() if self._state else None,
+            ).to_dict()
+        return result, None
+
     def tick(self, result_file: Path) -> dict:
         """File-bridge entry point (Driver A). Reads result JSON, delegates to tick_dict()."""
-        try:
-            return self.tick_dict(json.loads(result_file.read_text(encoding="utf-8")))
-        except (json.JSONDecodeError, OSError) as e:
-            return ErrorResponse("RESULT_PARSE_ERROR", f"无法解析 result 文件: {e}",
-                                self._state.to_dict() if self._state else None).to_dict()
+        result, error = self.read_result_file(result_file)
+        return error if error is not None else self.tick_dict(result or {})
 
     def validate_result_file(self, result_file: Path) -> dict:
         """无副作用预校验 Result，不推进 Tick、不写 protocol action/result。"""
+        result, error = self.read_result_file(result_file)
+        return error if error is not None else self.validate_result_dict(result or {})
+
+    def validate_result_dict(self, submitted_result: Mapping[str, Any]) -> dict:
+        """校验已读取的 Result，避免重新打开候选文件。"""
         if self._state is None:
             return ErrorResponse("NO_STATE", "请先调用 --init 初始化").to_dict()
         try:
-            result = json.loads(result_file.read_text(encoding="utf-8"))
-            result = self._bind_active_auto_decision(result)
+            result = self._bind_active_auto_decision(dict(submitted_result))
             envelope = validate_result_envelope(result)
-        except (json.JSONDecodeError, OSError) as exc:
-            return ErrorResponse(
-                "RESULT_PARSE_ERROR", f"无法解析 result 文件: {exc}"
-            ).to_dict()
         except ProtocolValidationError as exc:
             return ErrorResponse(exc.code, str(exc)).to_dict()
         if not self._result_binds_active_action(envelope):
@@ -872,6 +971,10 @@ class TickOrchestrator(TickProjectSetupMixin):
                 ProtocolErrorCode.ACTION_NOT_ACTIVE,
                 "Result 指向的 Action 不是当前 active action",
             ).to_dict()
+        inbound_result = self._scan_inbound_for_pii(result)
+        if isinstance(inbound_result, ErrorResponse):
+            return inbound_result.to_dict()
+        result = inbound_result
         validated = self._validate_result_dict(result)
         if isinstance(validated, ErrorResponse):
             return validated.to_dict()
@@ -892,6 +995,10 @@ class TickOrchestrator(TickProjectSetupMixin):
                 "NO_STATE",
                 "TickOrchestrator._state is None — 请先调用 --init 初始化",
             ).to_dict()
+
+        # Core 的规范化/验证流程不得原地改写调用方保留的候选快照；宿主
+        # OutcomeJournal 需要按 Core 实际收到的原始 payload 完成事务。
+        result = deepcopy(result)
 
         t_start = time.perf_counter()
         self._t_gate_ms = 0.0
@@ -945,6 +1052,11 @@ class TickOrchestrator(TickProjectSetupMixin):
                     "Result 指向的 Action 不是当前 active action",
                     causation_id=result_causation,
                 )
+            inbound_result = self._scan_inbound_for_pii(result)
+            if isinstance(inbound_result, ErrorResponse):
+                self._record_tick_latency(t_start, tick_no)
+                return inbound_result.to_dict()
+            result = inbound_result
             self._current_result_message_id = envelope.message_id
             self._current_result_causation_id = result_causation
             self._current_result_hash = result_hash
@@ -1124,9 +1236,27 @@ class TickOrchestrator(TickProjectSetupMixin):
             validated = self._validate_result_dict(result)
             if isinstance(validated, ErrorResponse):
                 return validated.to_dict()
+            # Project Setup bypasses the normal StageHandler lifecycle effects;
+            # collect host usage explicitly for every accepted Setup result.
+            self._collect_token_usage()
             if result.get("result_type") == "project_setup_failed":
                 return self._record_project_setup_failure(result)
             return self._complete_project_setup()
+
+        # Validate host spawn failures before their routing branches below. Direct
+        # Tick callers must receive the same fail-closed contract as prevalidation.
+        if (
+            self._state.current_stage in _SPAWN_CONFIG
+            and result.get("spawned") is False
+        ):
+            validation_result = result
+            if "spawn_error_code" not in result:
+                # Preserve the established direct-Tick behavior: an omitted code
+                # is treated as an unclassified worker failure after detail checks.
+                validation_result = {**result, "spawn_error_code": "HOST_WORKER_FAILED"}
+            validated = self._validate_result_dict(validation_result)
+            if isinstance(validated, ErrorResponse):
+                return validated.to_dict()
 
         # T95: Agent mid-loop escalation — Agent 在 result 中置 escalate=true
         if result.get("escalate") is True:
@@ -1164,7 +1294,11 @@ class TickOrchestrator(TickProjectSetupMixin):
             and result.get("spawn_error_code") == "HOST_WORKER_TIMEOUT"
         ):
             retry_attempt = result.get("spawn_retry_attempt", 1)
-            if not isinstance(retry_attempt, int) or isinstance(retry_attempt, bool):
+            if (
+                not isinstance(retry_attempt, int)
+                or isinstance(retry_attempt, bool)
+                or retry_attempt < 1
+            ):
                 return ErrorResponse(
                     error_code="HOST_WORKER_RETRY_ATTEMPT_INVALID",
                     message="Worker 超时 Result 的 spawn_retry_attempt 无效。",
@@ -2096,6 +2230,12 @@ class TickOrchestrator(TickProjectSetupMixin):
             p1_threshold=self._get_p1_threshold(),
             gate_results=self._state.gate_results,
         )
+        if stage in {"critic", "plate_deep_audit", "system_deep_audit"}:
+            extensions["audit_scope_files"] = _collect_implementation_file_targets(
+                self._state,
+                self._batch_state,
+                self._plan,
+            )
         if stage in {"plate_deep_audit", "system_deep_audit"}:
             extensions.update({
                 "audit_revision_key": self._audit_revision_key(stage),
@@ -2523,6 +2663,8 @@ class TickOrchestrator(TickProjectSetupMixin):
         project_setup_recovery: bool = False,
     ) -> dict:
         """Build the action dict for the current stage — delegates to ActionBuilder."""
+        if self._project_setup_service.prepare_developer():
+            return self.build_action()
         if pre_gate is None:
             pre_gate = build_design_structure_preflight_gate(self._state.current_stage, self._design_doc)
         if self._event_store is None:
@@ -2874,7 +3016,27 @@ class TickOrchestrator(TickProjectSetupMixin):
             return
         try:
             usage = self._usage_collector.collect()
-            if usage.get("input_tokens") or usage.get("output_tokens"):
+            if any(
+                isinstance(context, Mapping)
+                and context.get("cumulative_snapshot") is True
+                for context in usage.get("host_contexts", [])
+            ):
+                events = (
+                    self._event_store.load_stream(self._state.thread_id)
+                    if self._event_store is not None and self._state is not None
+                    else []
+                )
+                usage = _reconcile_cumulative_usage(usage, events)
+            has_usage = any(
+                usage.get(field)
+                for field in (
+                    "input_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "output_tokens",
+                )
+            ) or bool(usage.get("host_contexts"))
+            if has_usage:
                 provider = usage.get("provider")
                 usage_source = usage.get("usage_source") or "unsupported"
                 usage["provider"] = provider
@@ -2927,6 +3089,7 @@ class TickOrchestrator(TickProjectSetupMixin):
                                 "host_context_window_units": usage.get(
                                     "host_context_window_units"
                                 ),
+                                "host_contexts": usage.get("host_contexts", []),
                                 "estimator_version": usage.get(
                                     "estimator_version", ""
                                 ),
@@ -2976,6 +3139,34 @@ class TickOrchestrator(TickProjectSetupMixin):
     def _apply_result_to_state(self, result: dict) -> None:
         """只准备 Architect 的瞬时 Candidate；持久结果由 Handler 事件提交。"""
         if result.get("stage") == "architect":
+            if result.get("result_type") != "plan_reconciliation":
+                ledger = DesignDecisionLedger.from_project(self.project_root)
+                source_is_bound = (
+                    isinstance(ledger.source_ref, str)
+                    and bool(ledger.source_ref)
+                    and len(ledger.source_sha256) == 64
+                    and all(
+                        character in "0123456789abcdef"
+                        for character in ledger.source_sha256
+                    )
+                )
+                fully_enforced = (
+                    ledger.enforcement_status == "full" and source_is_bound
+                )
+                raw_impacts = result.get("decision_impacts")
+                self._state._runtime_ctx["design_decision_evidence"] = {
+                    "schema_version": "1.0",
+                    "semantic_enforcement": (
+                        "full" if fully_enforced else "partial"
+                    ),
+                    "source_ref": ledger.source_ref,
+                    "source_sha256": ledger.source_sha256,
+                    "impacts": (
+                        deepcopy(raw_impacts)
+                        if fully_enforced and isinstance(raw_impacts, list)
+                        else []
+                    ),
+                }
             extensions = result.get("extensions")
             raw_coverage = (
                 extensions.get("architect_plan_coverage")
@@ -3123,6 +3314,7 @@ class TickOrchestrator(TickProjectSetupMixin):
                 pending_events=tuple(self._pending_domain_events),
                 result_message_id=self._current_result_message_id,
                 result_causation_id=result_causation_id,
+                result_hash=self._current_result_hash,
             )
             self._execute_pending_effects()
             self._event_store.commit_tick(
@@ -3206,5 +3398,6 @@ class TickOrchestrator(TickProjectSetupMixin):
               file=sys.stderr, flush=True)
 __all__ = [
     "ORCH_BUDGET_MS",
+    "ProjectProfileRevalidationError",
     "TickOrchestrator",
 ]

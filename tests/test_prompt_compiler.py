@@ -37,6 +37,9 @@ def test_gap_scan_prompt_contains_agent_owned_section_refs() -> None:
             "host_design_sections": [
                 {"section_ref": "§C1", "title": "上传"},
             ],
+            "section_findings_template": [
+                {"section_ref": "§C1", "verdict": "", "evidence": []},
+            ],
         },
         expected_format={
             "gaps": "array",
@@ -60,6 +63,9 @@ def test_gap_scan_prompt_keeps_precise_design_clear_when_source_is_missing() -> 
             "requirement": "实现设计中的函数",
             "project_profile_summary": _PROFILE_SUMMARY,
             "host_design_sections": [{"section_ref": "§A1.1", "title": "函数"}],
+            "section_findings_template": [
+                {"section_ref": "§A1.1", "verdict": "", "evidence": []},
+            ],
         },
         expected_format={"gaps": "array", "section_findings": "array"},
     )
@@ -67,6 +73,9 @@ def test_gap_scan_prompt_keeps_precise_design_clear_when_source_is_missing() -> 
     prompt = bundle.coordinator_prompt
     assert "代码尚未实现不是设计缺口" in prompt
     assert "实现缺口必须留给 Architect/Developer" in prompt
+    assert "源码文件尚不存在" in prompt
+    assert "测试文件尚不存在" in prompt
+    assert "不得要求用户决定是否补充设计" in prompt
 
 
 def test_architect_worker_receives_requirement_and_refine_feedback() -> None:
@@ -206,7 +215,11 @@ def test_plate_workers_each_receive_context_and_unique_role() -> None:
     bundle = compile_prompt_bundle(
         contract=contract,
         role_prompt=default_registry().get("plate_deep_audit"),
-        context={"plate": "协议层", "components": ["Envelope", "EventStore"]},
+        context={
+            "plate": "协议层",
+            "components": ["Envelope", "EventStore"],
+            "audit_scope": {"project_root": "/workspace", "files": ["a.py"]},
+        },
         expected_format={"findings": "array"},
     )
 
@@ -217,6 +230,8 @@ def test_plate_workers_each_receive_context_and_unique_role() -> None:
     for worker in bundle.worker_prompts:
         assert "协议层" in worker.prompt
         assert "Envelope" in worker.prompt
+        assert '"files"' in worker.prompt
+        assert '"a.py"' in worker.prompt
         assert worker.role in worker.prompt
     assert len({worker.prompt_hash for worker in bundle.worker_prompts}) == 3
 
@@ -228,7 +243,11 @@ def test_multi_worker_layout_mismatch_fails_closed() -> None:
         compile_prompt_bundle(
             contract=contract,
             role_prompt="协调者\n***\n只有一个 Worker",
-            context={"plate": "协议层", "components": ["Envelope"]},
+            context={
+                "plate": "协议层",
+                "components": ["Envelope"],
+                "audit_scope": {"project_root": "/workspace", "files": ["a.py"]},
+            },
             expected_format={"findings": "array"},
         )
 

@@ -16,6 +16,10 @@
     "project_root": {"type": "string", "minLength": 1},
     "active_action_message_id": {"type": "string", "minLength": 1},
     "setup_failure_streak": {"type": "integer", "minimum": 0},
+    "last_setup_failure_code": {
+      "type": "string",
+      "pattern": "^(|PROJECT_SETUP_[A-Z0-9_]+)$"
+    },
     "tick": {"type": "integer", "minimum": 0},
     "stage": {"type": ["string", "null"]},
     "causation_id": {"type": "string", "minLength": 1},

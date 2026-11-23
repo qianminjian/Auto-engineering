@@ -6,12 +6,13 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import sys
 import tarfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 # The validator is documented as a standalone command from an extracted
 # Release tree.  Make that entrypoint independent of editable installs and
@@ -21,7 +22,57 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from auto_engineering.build_identity import validate_build_info  # noqa: E402
+from auto_engineering.host.action_mapper_contracts import (  # noqa: E402
+    worker_fencing_token,
+)
+from auto_engineering.host.outcome_journal import (  # noqa: E402
+    OutcomeJournal,
+    OutcomeJournalTransitionError,
+)
+from auto_engineering.host.outcome_repair_metrics import (  # noqa: E402
+    manual_reopen_count,
+)
+from auto_engineering.host.path_contract import worker_native_result_path  # noqa: E402
+from auto_engineering.host.usage_attestation import (  # noqa: E402
+    HostUsageAttestationError,
+    read_claude_stream_usage,
+)
+from auto_engineering.host.worker_observation import (  # noqa: E402
+    WorkerObservationContract,
+    WorkerObservationContractError,
+    WorkerObservationRecord,
+    observation_relative_path,
+)
 from auto_engineering.loop.event_store import SQLiteEventStore  # noqa: E402
+from auto_engineering.loop.result_rejection_contract import (  # noqa: E402
+    is_valid_result_rejection_payload,
+)
+from auto_engineering.metrics.event_projection import (  # noqa: E402
+    usage_records_from_events,
+)
+from auto_engineering.metrics.usage import UsageRecord  # noqa: E402
+from scripts.business_gate_contract import (  # noqa: E402
+    BusinessGateContractError,
+    validate_business_gate_commands,
+)
+from scripts.canary_recovery import (  # noqa: E402
+    CanaryRecoveryError,
+    journal_recovery_candidates,
+    validate_terminal_event_order,
+)
+from scripts.event_store_paths import (  # noqa: E402
+    EventStorePathError,
+    project_event_store_path,
+)
+from scripts.host_cli_signature import expected_vendor_identity  # noqa: E402
+from scripts.installation_registry import (  # noqa: E402
+    InstallationRegistryError,
+    probe_installed_plugin,
+)
+from scripts.release_archive import (  # noqa: E402
+    ReleaseArchiveError,
+    release_archive_content_digest,
+)
 
 
 class ProductAcceptanceError(ValueError):
@@ -38,8 +89,22 @@ class UsageEvidence(TypedDict):
 DEFAULT_CLAUDE_COST_LIMIT_USD = 2.0
 _RECOVERY_METHOD_STATUS = {
     "coordinator_repair": "worker_outcomes_committed",
-    "native_outcome_resume": "native_outcomes_ready",
 }
+
+
+def _is_verified_recovery_action(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    method = value.get("method")
+    return (
+        value.get("status") == "verified"
+        and isinstance(method, str)
+        and method in _RECOVERY_METHOD_STATUS
+        and value.get("projection_status") == _RECOVERY_METHOD_STATUS[method]
+        and isinstance(value.get("action_message_id"), str)
+        and bool(value.get("action_message_id"))
+        and value.get("result_causation_id") == value.get("action_message_id")
+    )
 
 
 def _validate_cost_limit(value: float) -> float:
@@ -51,6 +116,14 @@ def _validate_cost_limit(value: float) -> float:
     ):
         raise ProductAcceptanceError("CLAUDE_COST_POLICY_INVALID")
     return float(value)
+
+
+def _resolve_canary_root(canary_root: Path | None) -> Path:
+    """只接受调用方显式提供的 Canary 根目录，不采信证据自报路径。"""
+
+    if canary_root is None:
+        raise ProductAcceptanceError("CANARY_ROOT_REQUIRED")
+    return canary_root
 
 
 def _validate_declared_cost_policy(
@@ -77,7 +150,7 @@ def _validate_declared_cost_policy(
 
 
 def _read_candidate_build_info(archive: Path) -> dict[str, str]:
-    """从候选 archive 读取身份，避免验收证据自带 Build 声明。"""
+    """读取并重算候选 archive 身份，避免只信任包内 Build 声明。"""
 
     try:
         with tarfile.open(archive, "r:gz") as package:
@@ -88,14 +161,20 @@ def _read_candidate_build_info(archive: Path) -> dict[str, str]:
             if stream is None:
                 raise ProductAcceptanceError("CANDIDATE_BUILD_INFO_INVALID")
             payload = json.loads(stream.read().decode("utf-8"))
+            content_digest = release_archive_content_digest(package)
     except ProductAcceptanceError:
         raise
+    except ReleaseArchiveError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, tarfile.TarError) as exc:
         raise ProductAcceptanceError("CANDIDATE_BUILD_INFO_INVALID") from exc
     try:
-        return validate_build_info(payload)
+        identity = validate_build_info(payload)
     except ValueError as exc:
         raise ProductAcceptanceError("CANDIDATE_BUILD_INFO_INVALID") from exc
+    if content_digest != identity["content_sha256"]:
+        raise ProductAcceptanceError("CANDIDATE_BUILD_CONTENT_MISMATCH")
+    return identity
 
 
 def _number(value: Any, code: str) -> int | float:
@@ -138,6 +217,119 @@ def _validate_source_file(
         raise ProductAcceptanceError(missing_code) from exc
     if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise ProductAcceptanceError(mismatch_code)
+
+
+def _validate_project_start_evidence(
+    artifact: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    source_root: Path | None,
+) -> None:
+    """要求验收方从项目根重读宿主启动前捕获的新鲜状态证明。"""
+
+    proof = artifact.get("project_start_evidence")
+    if (
+        source_root is None
+        or not isinstance(proof, dict)
+        or evidence.get("project_start_evidence") != proof
+        or proof.get("path") != ".ae-state/product-evidence/project-start.json"
+        or not isinstance(proof.get("run_receipt"), dict)
+        or proof.get("run_receipt", {}).get("path")
+        != ".ae-state/product-evidence/adapter-run.json"
+    ):
+        raise ProductAcceptanceError("PROJECT_START_EVIDENCE_MISSING")
+    proof_sha256 = proof.get("sha256")
+    proof_bytes = proof.get("bytes")
+    if (
+        not isinstance(proof_sha256, str)
+        or isinstance(proof_bytes, bool)
+        or not isinstance(proof_bytes, int)
+    ):
+        raise ProductAcceptanceError("PROJECT_START_EVIDENCE_INVALID")
+    root = source_root.resolve()
+    state_root = root / ".ae-state"
+    evidence_root = state_root / "product-evidence"
+    proof_path = root / proof["path"]
+    receipt_proof = proof["run_receipt"]
+    receipt_path = root / receipt_proof["path"]
+    if (
+        state_root.is_symlink()
+        or evidence_root.is_symlink()
+        or proof_path.is_symlink()
+        or receipt_path.is_symlink()
+    ):
+        raise ProductAcceptanceError("PROJECT_START_EVIDENCE_INVALID")
+    _validate_source_file(
+        root,
+        relative_path=proof["path"],
+        expected_sha256=proof_sha256,
+        expected_bytes=proof_bytes,
+        missing_code="PROJECT_START_EVIDENCE_MISSING",
+        mismatch_code="PROJECT_START_EVIDENCE_MISMATCH",
+    )
+    _validate_source_file(
+        root,
+        relative_path=receipt_proof["path"],
+        expected_sha256=receipt_proof.get("sha256"),
+        expected_bytes=receipt_proof.get("bytes"),
+        missing_code="ADAPTER_RUN_RECEIPT_MISSING",
+        mismatch_code="ADAPTER_RUN_RECEIPT_MISMATCH",
+    )
+    try:
+        payload = json.loads(proof_path.read_text(encoding="utf-8"))
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        identity = artifact.get("build_identity_preflight")
+        identity_source = identity.get("source") if isinstance(identity, dict) else None
+        identity_source_path = (
+            identity_source.get("path")
+            if isinstance(identity_source, dict)
+            else None
+        )
+        identity_path = (
+            root / identity_source_path
+            if isinstance(identity_source_path, str)
+            else None
+        )
+        identity_mtime = identity_path.stat().st_mtime if identity_path else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ProductAcceptanceError("PROJECT_START_EVIDENCE_INVALID") from exc
+    captured_at = payload.get("captured_at_epoch") if isinstance(payload, dict) else None
+    run_nonce = payload.get("run_nonce") if isinstance(payload, dict) else None
+    receipt_started_at = receipt.get("started_at_epoch") if isinstance(receipt, dict) else None
+    finished_at = receipt.get("finished_at_epoch") if isinstance(receipt, dict) else None
+    exit_code = receipt.get("exit_code") if isinstance(receipt, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {
+            "schema_version", "state_root_preexisting", "captured_at_epoch",
+            "run_nonce",
+        }
+        or payload.get("schema_version") != "2.0"
+        or payload.get("state_root_preexisting") is not False
+        or isinstance(captured_at, bool)
+        or not isinstance(captured_at, int)
+        or captured_at <= 0
+        or identity_mtime is None
+        or captured_at > identity_mtime + 1
+        or not isinstance(run_nonce, str)
+        or re.fullmatch(r"[0-9a-f]{32}", run_nonce) is None
+        or not isinstance(receipt, dict)
+        or set(receipt) != {
+            "schema_version", "run_nonce", "started_at_epoch",
+            "finished_at_epoch", "exit_code",
+        }
+        or receipt.get("schema_version") != "1.0"
+        or receipt.get("run_nonce") != run_nonce
+        or isinstance(receipt_started_at, bool)
+        or receipt_started_at != captured_at
+        or isinstance(finished_at, bool)
+        or not isinstance(finished_at, int)
+        or finished_at < captured_at
+        or isinstance(exit_code, bool)
+        or not isinstance(exit_code, int)
+        or exit_code != 0
+    ):
+        raise ProductAcceptanceError("PROJECT_START_EVIDENCE_INVALID")
 
 
 def _validate_usage(
@@ -213,6 +405,7 @@ def _validate_installation_source(
     installation: dict[str, Any],
     *,
     build_id: str,
+    host: str,
 ) -> None:
     """把真实产品安装来源绑定到完整候选制品摘要。"""
 
@@ -235,9 +428,61 @@ def _validate_installation_source(
         or not build_id.endswith(content_sha256[:16])
     ):
         raise ProductAcceptanceError("INSTALLATION_BUILD_ID_MISMATCH")
+    registry = installation.get("registry_evidence")
+    signature = registry.get("cli_signature") if isinstance(registry, dict) else None
+    try:
+        expected_authority, expected_team = expected_vendor_identity(host)
+    except ValueError:
+        expected_authority, expected_team = "", ""
+    executables = signature.get("executables") if isinstance(signature, dict) else None
+    executable = (
+        executables[0]
+        if isinstance(executables, list) and len(executables) == 1
+        and isinstance(executables[0], dict)
+        else None
+    )
+    if registry is not None and (
+        not isinstance(registry, dict)
+        or registry.get("schema_version") != "1.1"
+        or registry.get("host") != host
+        or not isinstance(registry.get("host_cli_path"), str)
+        or not Path(registry["host_cli_path"]).is_absolute()
+        or registry.get("marketplace_name") != "auto-engineering"
+        or registry.get("marketplace_source_kind")
+        != ("local" if host == "codex" else "directory")
+        or registry.get("plugin_id") != "auto-engineering@auto-engineering"
+        or registry.get("marketplace_root") != source_ref
+        or registry.get("build_id") != source_build_id
+        or registry.get("content_sha256") != content_sha256
+        or not isinstance(registry.get("plugin_root"), str)
+        or not isinstance(registry.get("marketplace_plugin_root"), str)
+        or not isinstance(registry.get("build_info_sha256"), str)
+        or len(registry["build_info_sha256"]) != 64
+        or any(
+            character not in "0123456789abcdef"
+            for character in registry["build_info_sha256"]
+        )
+        or isinstance(registry.get("build_info_bytes"), bool)
+        or not isinstance(registry.get("build_info_bytes"), int)
+        or registry["build_info_bytes"] <= 0
+        or not Path(registry["marketplace_root"]).is_absolute()
+        or not Path(registry["plugin_root"]).is_absolute()
+        or not Path(registry["marketplace_plugin_root"]).is_absolute()
+        or not isinstance(signature, dict)
+        or signature.get("verification_status") != "verified"
+        or signature.get("platform") != "macos"
+        or executable is None
+        or executable.get("authority") != expected_authority
+        or executable.get("team_identifier") != expected_team
+        or not isinstance(executable.get("path"), str)
+        or not Path(executable["path"]).is_absolute()
+        or not isinstance(executable.get("cdhash"), str)
+        or re.fullmatch(r"[a-f0-9]{40,64}", executable["cdhash"]) is None
+    ):
+        raise ProductAcceptanceError("INSTALLATION_REGISTRY_EVIDENCE_INVALID")
 
 
-def _validate_canary_event_store(
+def _validate_canary_event_store_single(
     evidence: dict[str, Any],
     *,
     canary_root: Path,
@@ -258,9 +503,12 @@ def _validate_canary_event_store(
     recovery_id = canary.get("recovery_action_message_id")
     if not isinstance(thread_id, str) or not thread_id or not isinstance(recovery_id, str):
         raise ProductAcceptanceError("CANARY_EVENT_STORE_EVIDENCE_INVALID")
-    database = root / ".ae-state" / "events.db"
     try:
-        with SQLiteEventStore(database) as event_store:
+        database = project_event_store_path(root)
+    except EventStorePathError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+    try:
+        with SQLiteEventStore(database, read_only=True) as event_store:
             if event_store.thread_ids() != [thread_id]:
                 raise ProductAcceptanceError("CANARY_EVENT_THREAD_INVALID")
             signature = event_store.semantic_signature(thread_id)
@@ -271,19 +519,806 @@ def _validate_canary_event_store(
         raise ProductAcceptanceError("CANARY_EVENT_STORE_UNREADABLE") from exc
     if signature is None or list(signature) != source.get("semantic_signature"):
         raise ProductAcceptanceError("CANARY_EVENT_STORE_SIGNATURE_MISMATCH")
-    action_ids = {
-        event.to_dict()["payload"].get("action", {}).get("message_id")
-        for event in stream
-        if event.event_type.value == "ActionIssued"
-        and isinstance(event.to_dict()["payload"].get("action"), dict)
-    }
-    accepted_causations = {
-        event.causation_id
-        for event in stream
-        if event.event_type.value == "ResultAccepted"
-    }
-    if recovery_id not in action_ids or recovery_id not in accepted_causations:
+    if not recovery_id or Path(recovery_id).name != recovery_id or "\\" in recovery_id:
         raise ProductAcceptanceError("CANARY_RECOVERY_EVENT_BINDING_MISSING")
+    actions: list[tuple[int, dict[str, Any]]] = []
+    accepted: list[tuple[int, Any, dict[str, Any]]] = []
+    issued_action_ids: list[str] = []
+    for index, event in enumerate(stream):
+        payload = event.to_dict().get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if event.event_type.value == "ActionIssued":
+            action = payload.get("action")
+            if isinstance(action, dict):
+                action_id = action.get("message_id")
+                if not isinstance(action_id, str) or not action_id:
+                    raise ProductAcceptanceError("CANARY_EVENT_STORE_EVIDENCE_INVALID")
+                issued_action_ids.append(action_id)
+            if isinstance(action, dict) and action.get("message_id") == recovery_id:
+                actions.append((index, action))
+        elif (
+            event.event_type.value == "ResultAccepted"
+            and event.causation_id == recovery_id
+        ):
+            accepted.append((index, event, payload))
+    if len(actions) != 1 or len(accepted) != 1:
+        raise ProductAcceptanceError("CANARY_RECOVERY_EVENT_BINDING_MISSING")
+    action_index, action = actions[0]
+    accepted_index, accepted_event, accepted_payload = accepted[0]
+    accepted_result_id = accepted_payload.get("result_message_id")
+    if (
+        not isinstance(action.get("spawn"), dict)
+        or action_index >= accepted_index
+        or not isinstance(accepted_result_id, str)
+        or not accepted_result_id
+    ):
+        raise ProductAcceptanceError("CANARY_RECOVERY_EVENT_BINDING_MISSING")
+    try:
+        actual_manual_repairs = manual_reopen_count(
+            OutcomeJournal(root), sorted(issued_action_ids)
+        )
+    except OutcomeJournalTransitionError as exc:
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_SOURCE_INVALID") from exc
+    if canary.get("manual_protocol_repairs") != actual_manual_repairs:
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_MISMATCH")
+    if actual_manual_repairs != 0:
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_PRESENT")
+    journal_path = (
+        root / ".ae-state" / "host-runtime" / "outcomes" / f"{recovery_id}.json"
+    )
+    try:
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ProductAcceptanceError("CANARY_RECOVERY_JOURNAL_INVALID") from exc
+    if not isinstance(journal, dict):
+        raise ProductAcceptanceError("CANARY_RECOVERY_JOURNAL_INVALID")
+    history = journal.get("rejection_history")
+    result = journal.get("result")
+    attempt = journal.get("attempt")
+    if (
+        journal.get("schema_version") != "1.1"
+        or journal.get("status") != "accepted"
+        or journal.get("action_message_id") != recovery_id
+        or journal.get("accepted_result_message_id") != accepted_result_id
+        or not isinstance(result, dict)
+        or result.get("message_id") != accepted_result_id
+        or result.get("causation_id") != recovery_id
+        or not isinstance(attempt, int)
+        or isinstance(attempt, bool)
+        or not isinstance(history, list)
+        or not history
+        or attempt != len(history) + 1
+    ):
+        raise ProductAcceptanceError("CANARY_RECOVERY_JOURNAL_INVALID")
+    rejection_payloads: list[dict[str, Any]] = []
+    for index, event in enumerate(stream):
+        if event.event_type.value != "ResultRejectionRecorded":
+            continue
+        if event.causation_id != recovery_id:
+            continue
+        payload = event.to_dict().get("payload")
+        if (
+            index <= action_index
+            or index >= accepted_index
+            or not isinstance(payload, dict)
+            or not is_valid_result_rejection_payload(payload, recovery_id)
+        ):
+            raise ProductAcceptanceError("CANARY_RECOVERY_EVENT_BINDING_MISSING")
+        rejection_payloads.append(payload)
+    if (
+        any(not isinstance(item, dict) for item in history)
+        or len(history) != len(rejection_payloads)
+        or any(
+            sum(
+                all(
+                    item.get(key) == payload.get(key)
+                    for key in (
+                        "error_code",
+                        "violations",
+                        "candidate_sha256",
+                        "candidate_result_message_id",
+                        "rejection_source",
+                    )
+                )
+                for payload in rejection_payloads
+            ) != 1
+            for item in history
+        )
+        or any(
+            sum(
+                all(
+                    item.get(key) == payload.get(key)
+                    for key in (
+                        "error_code",
+                        "violations",
+                        "candidate_sha256",
+                        "candidate_result_message_id",
+                        "rejection_source",
+                    )
+                )
+                for item in history
+            ) != 1
+            for payload in rejection_payloads
+        )
+        or attempt != len(rejection_payloads) + 1
+        or accepted_event.causation_id != recovery_id
+    ):
+        raise ProductAcceptanceError("CANARY_RECOVERY_EVENT_BINDING_MISSING")
+
+
+def _validate_canary_event_store(
+    evidence: dict[str, Any],
+    *,
+    canary_root: Path,
+) -> None:
+    """Re-derive the complete ordered recovery set, then verify each chain."""
+
+    canary = evidence.get("canary")
+    if not isinstance(canary, dict):
+        raise ProductAcceptanceError("CANARY_EVENT_STORE_EVIDENCE_MISSING")
+    declared = canary.get("recovery_actions")
+    if not isinstance(declared, list) or not declared:
+        raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
+
+    root = canary_root.resolve()
+    source = canary.get("event_store_source")
+    declared_root = source.get("root") if isinstance(source, dict) else None
+    if not isinstance(declared_root, str) or Path(declared_root).resolve() != root:
+        raise ProductAcceptanceError("CANARY_EVENT_STORE_ROOT_MISMATCH")
+    try:
+        database = project_event_store_path(root)
+    except EventStorePathError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+    try:
+        with SQLiteEventStore(database, read_only=True) as event_store:
+            thread_ids = event_store.thread_ids()
+            if len(thread_ids) != 1:
+                raise ProductAcceptanceError("CANARY_EVENT_THREAD_INVALID")
+            stream = event_store.load_stream(thread_ids[0])
+    except ProductAcceptanceError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise ProductAcceptanceError("CANARY_EVENT_STORE_UNREADABLE") from exc
+
+    try:
+        validate_terminal_event_order([event.event_type.value for event in stream])
+    except CanaryRecoveryError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+
+    actions: list[dict[str, Any]] = []
+    accepted_results: dict[str, tuple[str, int]] = {}
+    rejection_facts: dict[str, list[dict[str, Any]]] = {}
+    conflicting_ids: set[str] = set()
+    for index, event in enumerate(stream):
+        event_type = event.event_type.value
+        payload = event.to_dict().get("payload")
+        if event_type == "ActionIssued" and isinstance(payload, dict):
+            action = payload.get("action")
+            if isinstance(action, dict):
+                actions.append(action)
+        elif event_type == "ResultRejectionRecorded":
+            action_id = event.causation_id
+            if isinstance(action_id, str):
+                rejection_facts.setdefault(action_id, []).append({
+                    "sequence": getattr(event, "sequence", index),
+                    "causation_id": event.causation_id,
+                    "payload": payload,
+                })
+        elif event_type == "ResultAccepted" and isinstance(payload, dict):
+            action_id = event.causation_id
+            result_id = payload.get("result_message_id")
+            if isinstance(action_id, str) and isinstance(result_id, str) and result_id:
+                previous = accepted_results.get(action_id)
+                if previous is not None and previous[0] != result_id:
+                    conflicting_ids.add(action_id)
+                accepted_results[action_id] = (
+                    result_id, getattr(event, "sequence", index),
+                )
+    for action_id in conflicting_ids:
+        accepted_results.pop(action_id, None)
+    try:
+        candidates = journal_recovery_candidates(
+            root, actions, accepted_results, rejection_facts,
+        )
+    except CanaryRecoveryError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+
+    declared_ids: list[str] = []
+    for item in declared:
+        if not _is_verified_recovery_action(item):
+            raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
+        action_id = item.get("action_message_id")
+        if (
+            not isinstance(action_id, str)
+            or not action_id
+            or item.get("result_causation_id") != action_id
+        ):
+            raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
+        declared_ids.append(action_id)
+    candidate_ids = [item[0] for item in candidates]
+    if len(set(declared_ids)) != len(declared_ids) or declared_ids != candidate_ids:
+        raise ProductAcceptanceError("CANARY_RECOVERY_EVENT_BINDING_MISSING")
+
+    for item in declared:
+        single_evidence = {**evidence, "canary": {
+            **canary,
+            "recovery_method": item["method"],
+            "recovery_action_message_id": item["action_message_id"],
+            "recovery_result_causation_id": item["result_causation_id"],
+        }}
+        _validate_canary_event_store_single(
+            single_evidence, canary_root=root,
+        )
+
+
+def _validate_canary_worker_observations(
+    evidence: dict[str, Any],
+    *,
+    canary_root: Path,
+) -> None:
+    """重验 Canary 的真实 Worker 观察文件及 Action/代际/fence 绑定。"""
+
+    canary = evidence.get("canary")
+    if not isinstance(canary, dict):
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_MISSING")
+    summary = canary.get("worker_observations")
+    host = evidence.get("host")
+    root = canary_root.resolve()
+    if not isinstance(summary, dict) or not isinstance(host, str):
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_MISSING")
+    try:
+        expected_contract = WorkerObservationContract.for_platform(host)
+    except WorkerObservationContractError as exc:
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_HOST_INVALID") from exc
+    records = summary.get("records")
+    if (
+        summary.get("mode") != expected_contract.mode
+        or summary.get("wait_verified") is not True
+        or not isinstance(records, list)
+        or not records
+    ):
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_INVALID")
+    try:
+        database = project_event_store_path(root)
+    except EventStorePathError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+    try:
+        with SQLiteEventStore(database, read_only=True) as event_store:
+            thread_ids = event_store.thread_ids()
+            if len(thread_ids) != 1:
+                raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+            stream = event_store.load_stream(thread_ids[0])
+    except ProductAcceptanceError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID") from exc
+    expected: dict[tuple[str, str], tuple[int, str, str]] = {}
+    expected_native_results: dict[tuple[str, str], tuple[int, str]] = {}
+    outcome_handles: dict[tuple[str, str], str] = {}
+    for event in stream:
+        if event.event_type.value != "ActionIssued":
+            continue
+        payload = event.to_dict()["payload"]
+        action = payload.get("action") if isinstance(payload, dict) else None
+        if not isinstance(action, dict) or not isinstance(action.get("spawn"), dict):
+            continue
+        action_id = action.get("message_id")
+        execution = action.get("host_execution")
+        if not isinstance(action_id, str) or not action_id:
+            raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+        invocations = action["spawn"].get("invocations")
+        if not isinstance(invocations, list) or not invocations:
+            raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+        invocation_ids = [
+            item.get("worker_id") for item in invocations if isinstance(item, dict)
+        ]
+        if (
+            len(invocation_ids) != len(invocations)
+            or any(not isinstance(item, str) for item in invocation_ids)
+            or any(not item for item in invocation_ids)
+            or len(set(invocation_ids)) != len(invocation_ids)
+        ):
+            raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+        action_outcome_handles: dict[str, str] = {}
+        if isinstance(execution, dict):
+            try:
+                contract = WorkerObservationContract.from_dict(
+                    execution.get("worker_observation", {}),
+                )
+            except WorkerObservationContractError as exc:
+                raise ProductAcceptanceError(
+                    "CANARY_WORKER_CONTRACT_INVALID"
+                ) from exc
+            if contract != expected_contract:
+                raise ProductAcceptanceError("CANARY_WORKER_CONTRACT_MISMATCH")
+            workers = execution.get("workers")
+            if not isinstance(workers, list) or len(workers) != len(invocation_ids):
+                raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+        else:
+            identity = action.get("worker_execution_identity")
+            if (
+                not isinstance(identity, dict)
+                or identity.get("role") != "worker"
+                or identity.get("stage") != action.get("stage")
+                or identity.get("inherit_parent_context") is not False
+                or identity.get("may_drive_loop") is not False
+                or identity.get("may_spawn_workers") is not False
+            ):
+                raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+            try:
+                journal = OutcomeJournal(root).load(action_id)
+            except OutcomeJournalTransitionError as exc:
+                raise ProductAcceptanceError(
+                    "CANARY_WORKER_OUTCOME_JOURNAL_INVALID"
+                ) from exc
+            outcomes = journal.get("outcomes") if isinstance(journal, dict) else None
+            if (
+                not isinstance(journal, dict)
+                or journal.get("action_message_id") != action_id
+                or journal.get("status") not in {"accepted", "committed"}
+                or not isinstance(outcomes, list)
+                or len(outcomes) != len(invocation_ids)
+            ):
+                raise ProductAcceptanceError("CANARY_WORKER_OUTCOME_JOURNAL_INVALID")
+            workers = []
+            for outcome in outcomes:
+                if not isinstance(outcome, dict):
+                    raise ProductAcceptanceError(
+                        "CANARY_WORKER_OUTCOME_JOURNAL_INVALID"
+                    )
+                worker_id = outcome.get("worker_id")
+                generation = outcome.get("execution_generation")
+                fence = outcome.get("fencing_token")
+                handle = outcome.get("native_worker_handle")
+                if (
+                    not isinstance(worker_id, str)
+                    or worker_id in action_outcome_handles
+                    or worker_id not in invocation_ids
+                    or not isinstance(generation, int)
+                    or isinstance(generation, bool)
+                    or generation < 1
+                    or not isinstance(fence, str)
+                    or fence != worker_fencing_token(
+                        action_id, worker_id, generation,
+                    )
+                    or outcome.get("status") != "completed"
+                    or not isinstance(handle, str)
+                    or not handle
+                ):
+                    raise ProductAcceptanceError(
+                        "CANARY_WORKER_OUTCOME_JOURNAL_INVALID"
+                    )
+                action_outcome_handles[worker_id] = handle
+                workers.append({
+                    "worker_id": worker_id,
+                    "execution_generation": generation,
+                    "fencing_token": fence,
+                    "observation_path": observation_relative_path(
+                        action_id, worker_id, generation,
+                    ).as_posix(),
+                })
+            if set(action_outcome_handles) != set(invocation_ids):
+                raise ProductAcceptanceError("CANARY_WORKER_OUTCOME_JOURNAL_INVALID")
+            outcome_handles.update({
+                (action_id, worker_id): handle
+                for worker_id, handle in action_outcome_handles.items()
+            })
+        worker_ids: set[str] = set()
+        for worker in workers:
+            if not isinstance(worker, dict):
+                raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+            worker_id = worker.get("worker_id")
+            generation = worker.get("execution_generation")
+            fence = worker.get("fencing_token")
+            relative = worker.get("observation_path")
+            if (
+                not isinstance(worker_id, str)
+                or worker_id in worker_ids
+                or not isinstance(generation, int)
+                or isinstance(generation, bool)
+                or not isinstance(fence, str)
+            ):
+                raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+            worker_ids.add(worker_id)
+            try:
+                expected_path = observation_relative_path(
+                    action_id, worker_id, generation,
+                ).as_posix()
+            except WorkerObservationContractError as exc:
+                raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID") from exc
+            if relative != expected_path:
+                raise ProductAcceptanceError("CANARY_WORKER_PATH_MISMATCH")
+            expected[(action_id, worker_id)] = (generation, fence, relative)
+            expected_native_results[(action_id, worker_id)] = (
+                generation,
+                worker_native_result_path(action_id, worker_id, generation),
+            )
+        if worker_ids != set(invocation_ids):
+            raise ProductAcceptanceError("CANARY_WORKER_ACTION_INVALID")
+    declared: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in records:
+        if not isinstance(item, dict):
+            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_INVALID")
+        action_id = item.get("action_message_id")
+        worker_id = item.get("worker_id")
+        if (
+            not isinstance(action_id, str) or not action_id
+            or not isinstance(worker_id, str) or not worker_id
+        ):
+            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_INVALID")
+        key = (action_id, worker_id)
+        if key in declared:
+            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_INVALID")
+        declared[key] = item
+    if set(declared) != set(expected):
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_BINDING_MISMATCH")
+    observed_wait = host != "codex"
+    for key, (generation, fence, relative) in expected.items():
+        item = declared[key]
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_MISSING")
+        try:
+            raw = path.read_bytes()
+            record = WorkerObservationRecord.from_dict(
+                json.loads(raw.decode("utf-8")),
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError,
+                WorkerObservationContractError) as exc:
+            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_INVALID") from exc
+        if (
+            hashlib.sha256(raw).hexdigest() != item.get("sha256")
+            or len(raw) != item.get("bytes")
+            or item.get("path") != relative
+            or item.get("execution_generation") != generation
+            or item.get("fencing_token") != fence
+            or record.action_message_id != key[0]
+            or record.worker_id != key[1]
+            or record.execution_generation != generation
+            or record.fencing_token != fence
+            or record.native_status != "completed"
+            or not record.owner_known
+            or not record.native_worker_handle
+            or (
+                key in outcome_handles
+                and record.native_worker_handle != outcome_handles[key]
+            )
+            or (host == "claude-code" and record.wait_attempt != 0)
+            or item.get("native_status") != record.native_status
+            or item.get("wait_attempt") != record.wait_attempt
+        ):
+            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_MISMATCH")
+        observed_wait = observed_wait or (host == "codex" and record.wait_attempt >= 2)
+    if not observed_wait:
+        raise ProductAcceptanceError("CANARY_WAIT_NOT_OBSERVED")
+
+    native_manifest = canary.get("native_result_manifest")
+    canary_source = evidence.get("canary_source")
+    if (
+        not isinstance(native_manifest, list)
+        or not isinstance(canary_source, dict)
+        or canary_source.get("native_result_manifest") != native_manifest
+    ):
+        raise ProductAcceptanceError("CANARY_NATIVE_RESULT_EVIDENCE_INVALID")
+    declared_native: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in native_manifest:
+        if not isinstance(item, dict):
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_EVIDENCE_INVALID")
+        action_id = item.get("action_message_id")
+        worker_id = item.get("worker_id")
+        if (
+            not isinstance(action_id, str)
+            or not action_id
+            or not isinstance(worker_id, str)
+            or not worker_id
+        ):
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_EVIDENCE_INVALID")
+        key = (action_id, worker_id)
+        if key in declared_native:
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_EVIDENCE_INVALID")
+        declared_native[key] = item
+    if set(declared_native) != set(expected_native_results):
+        raise ProductAcceptanceError("CANARY_NATIVE_RESULT_BINDING_MISMATCH")
+    for key, (_, expected_path) in expected_native_results.items():
+        item = declared_native[key]
+        relative = item.get("path")
+        digest = item.get("sha256")
+        size = item.get("bytes")
+        if (
+            relative != expected_path
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size <= 0
+        ):
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_EVIDENCE_INVALID")
+        path = (root / relative).resolve()
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_MISSING")
+        try:
+            raw = path.read_bytes()
+            json.loads(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_INVALID") from exc
+        if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
+            raise ProductAcceptanceError("CANARY_NATIVE_RESULT_MISMATCH")
+
+
+def _event_stream_digest(facts: list[dict[str, Any]]) -> str:
+    """只对 EventStore 事实序列取摘要，不把业务 payload 放入验收报告。"""
+
+    encoded = json.dumps(
+        facts, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _is_valid_golden_terminal_event(
+    terminal: Any,
+    issued: list[dict[str, Any]],
+    completed: list[dict[str, Any]],
+) -> bool:
+    """按 Loop 核心事件契约校验终止 Action 与 LoopCompleted 因果绑定。"""
+
+    if not isinstance(terminal, dict) or not issued or issued[-1] != terminal:
+        return False
+    if len(completed) != 1 or terminal.get("action") != "done":
+        return False
+    if terminal.get("verdict") != "GOAL_ACHIEVED":
+        return False
+    payload = completed[0].get("payload")
+    return (
+        completed[0].get("causation_id") == terminal.get("message_id")
+        and isinstance(payload, dict)
+        and payload.get("action") == "done"
+        and payload.get("verdict") == "GOAL_ACHIEVED"
+        and payload.get("verdict") == terminal.get("verdict")
+        and type(payload.get("tick")) is int
+        and payload.get("tick") == terminal.get("tick")
+    )
+
+
+def _read_design_decision_evidence(project_root: Path) -> dict[str, Any]:
+    """从 EventStore 重建 Architect 决策证据，并核对原始设计文件。"""
+
+    from auto_engineering.loop.design_decision_ledger import (
+        DesignDecisionError,
+        DesignDecisionLedger,
+    )
+    from auto_engineering.loop.events import LoopEventType
+
+    root = project_root.resolve()
+    state_dir = root / ".ae-state"
+    try:
+        database = project_event_store_path(root)
+    except EventStorePathError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+    ledger_path = state_dir / "design-decision-ledger.json"
+    if any(
+        path.is_symlink() or not path.resolve().is_relative_to(root)
+        for path in (ledger_path,)
+    ):
+        raise ProductAcceptanceError("PROJECT_EVENT_STORE_PATH_INVALID")
+    try:
+        with SQLiteEventStore(database, read_only=True) as store:
+            thread_ids = store.thread_ids()
+            if len(thread_ids) != 1:
+                raise ProductAcceptanceError("DESIGN_DECISION_EVENT_THREAD_INVALID")
+            events = store.load_stream(thread_ids[0])
+    except ProductAcceptanceError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise ProductAcceptanceError("DESIGN_DECISION_EVENT_STORE_UNREADABLE") from exc
+
+    accepted = [
+        event for event in events
+        if event.event_type is LoopEventType.ARCHITECTURE_BASELINE_ACCEPTED
+    ]
+    if not accepted:
+        raise ProductAcceptanceError("DESIGN_DECISION_BASELINE_MISSING")
+    baseline = accepted[-1].payload.get("baseline")
+    raw_evidence = (
+        baseline.get("design_decision_evidence")
+        if isinstance(baseline, Mapping) else None
+    )
+    if not isinstance(raw_evidence, Mapping):
+        raise ProductAcceptanceError("DESIGN_DECISION_EVIDENCE_MISSING")
+    source_ref = raw_evidence.get("source_ref")
+    source_sha256 = raw_evidence.get("source_sha256")
+    impacts = raw_evidence.get("impacts")
+    if (
+        raw_evidence.get("semantic_enforcement") != "full"
+        or not isinstance(source_ref, str)
+        or not source_ref
+        or Path(source_ref).is_absolute()
+        or not isinstance(source_sha256, str)
+        or len(source_sha256) != 64
+        or not isinstance(impacts, Sequence)
+        or isinstance(impacts, (str, bytes))
+        or not isinstance(baseline, Mapping)
+        or not isinstance(baseline.get("baseline_id"), str)
+    ):
+        raise ProductAcceptanceError("DESIGN_DECISION_EVIDENCE_PARTIAL")
+
+    source_candidate = root / source_ref
+    source_path = source_candidate.resolve()
+    if (
+        ledger_path.is_symlink()
+        or source_candidate.is_symlink()
+        or not source_path.is_relative_to(root)
+        or not source_path.is_file()
+    ):
+        raise ProductAcceptanceError("DESIGN_DECISION_SOURCE_INVALID")
+    try:
+        source_digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        ledger = DesignDecisionLedger.from_project(root)
+        if ledger.source_ref != source_ref or ledger.source_sha256 != source_digest:
+            raise ProductAcceptanceError("DESIGN_DECISION_SOURCE_MISMATCH")
+        approved = DesignDecisionLedger.project_approved_changes(events)
+        ledger.validate_source_binding(
+            source_sha256=source_digest,
+            binding_decision_ids=(
+                decision.decision_id for decision in ledger.decisions
+                if decision.classification == "binding"
+            ),
+        )
+        ledger.validate_impacts(impacts, approved_changes=approved)
+    except DesignDecisionError as exc:
+        raise ProductAcceptanceError("DESIGN_DECISION_LEDGER_INVALID") from exc
+    except ProductAcceptanceError:
+        raise
+    except OSError as exc:
+        raise ProductAcceptanceError("DESIGN_DECISION_SOURCE_UNREADABLE") from exc
+    if (
+        ledger.source_ref != source_ref
+        or source_digest != source_sha256
+        or ledger.enforcement_status != "full"
+    ):
+        raise ProductAcceptanceError("DESIGN_DECISION_SOURCE_MISMATCH")
+
+    binding_ids = {
+        decision.decision_id for decision in ledger.decisions
+        if decision.classification == "binding"
+        and decision.scope.value == "current"
+    }
+    impact_ids = {
+        item.get("decision_id") for item in impacts
+        if isinstance(item, Mapping)
+    }
+    return {
+        "schema_version": "1.0",
+        "thread_id": thread_ids[0],
+        "baseline_id": baseline["baseline_id"],
+        "semantic_enforcement": "full",
+        "source_ref": source_ref,
+        "source_sha256": source_sha256,
+        "binding_decision_count": len(binding_ids),
+        "covered_binding_decision_count": len(binding_ids & impact_ids),
+        # validate_impacts 仅接受 preserve 或有 EventStore 批准事实的 change；
+        # 因而该零值有决策账本与事件流作为依据，不是默认填充值。
+        "unapproved_changes": 0,
+        "impacts": [dict(item) for item in impacts if isinstance(item, Mapping)],
+    }
+
+
+def _validate_golden_event_store(
+    artifact: dict[str, Any], *, project_root: Path,
+) -> tuple[list[UsageRecord], set[str], set[tuple[str, str]]]:
+    """从黄金项目事实流重验 L4 终态，不能只相信采集 artifact。"""
+
+    source = artifact.get("event_store_source")
+    root = project_root.resolve()
+    if not isinstance(source, dict):
+        raise ProductAcceptanceError("GOLDEN_EVENT_STORE_EVIDENCE_MISSING")
+    thread_id = source.get("thread_id")
+    if (
+        not isinstance(thread_id, str) or not thread_id
+        or not isinstance(source.get("root"), str)
+        or Path(source["root"]).resolve() != root
+        or source.get("event_store_path") != ".ae-state/events.db"
+        or not isinstance(source.get("semantic_signature"), list)
+        or not isinstance(source.get("stream_sha256"), str)
+    ):
+        raise ProductAcceptanceError("GOLDEN_EVENT_STORE_EVIDENCE_INVALID")
+    try:
+        try:
+            database = project_event_store_path(root)
+        except EventStorePathError as exc:
+            raise ProductAcceptanceError(str(exc)) from exc
+        with SQLiteEventStore(database, read_only=True) as store:
+            if store.thread_ids() != [thread_id]:
+                raise ProductAcceptanceError("GOLDEN_EVENT_THREAD_INVALID")
+            signature = store.semantic_signature(thread_id)
+            stream = store.load_stream(thread_id)
+    except ProductAcceptanceError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise ProductAcceptanceError("GOLDEN_EVENT_STORE_UNREADABLE") from exc
+    if signature is None or list(signature) != source["semantic_signature"]:
+        raise ProductAcceptanceError("GOLDEN_EVENT_STORE_SIGNATURE_MISMATCH")
+    facts = [
+        {
+            "sequence": event.sequence,
+            "thread_id": event.thread_id,
+            "event_type": event.event_type.value,
+            "causation_id": event.causation_id,
+            "payload": event.to_dict()["payload"],
+        }
+        for event in stream
+    ]
+    if _event_stream_digest(facts) != source["stream_sha256"]:
+        raise ProductAcceptanceError("GOLDEN_EVENT_STORE_DIGEST_MISMATCH")
+    if sorted({fact["event_type"] for fact in facts}) != artifact.get("event_types"):
+        raise ProductAcceptanceError("GOLDEN_EVENT_TYPES_MISMATCH")
+    try:
+        validate_terminal_event_order([fact["event_type"] for fact in facts])
+    except CanaryRecoveryError as exc:
+        code = (
+            "GOLDEN_EVENTS_AFTER_TERMINAL"
+            if str(exc) == "CANARY_EVENTS_AFTER_TERMINAL"
+            else "GOLDEN_TERMINAL_EVENT_INVALID"
+        )
+        raise ProductAcceptanceError(code) from exc
+    terminal = artifact.get("terminal_action")
+    completed = [fact for fact in facts if fact["event_type"] == "LoopCompleted"]
+    issued = [
+        fact["payload"].get("action") for fact in facts
+        if fact["event_type"] == "ActionIssued"
+        and isinstance(fact["payload"].get("action"), dict)
+    ]
+    issued_action_ids = {
+        action.get("message_id") for action in issued
+        if isinstance(action.get("message_id"), str)
+    }
+    worker_action_ids = {
+        action["message_id"] for action in issued
+        if isinstance(action.get("message_id"), str)
+        and isinstance(action.get("spawn"), dict)
+    }
+    worker_identities: set[tuple[str, str]] = set()
+    for action in issued:
+        spawn = action.get("spawn")
+        if not isinstance(spawn, dict):
+            continue
+        invocations = spawn.get("invocations")
+        if not isinstance(invocations, list) or not invocations:
+            raise ProductAcceptanceError("GOLDEN_WORKER_INVOCATIONS_INVALID")
+        action_id = action.get("message_id")
+        invocation_ids: set[str] = set()
+        for invocation in invocations:
+            worker_id = (
+                invocation.get("worker_id")
+                if isinstance(invocation, dict)
+                else None
+            )
+            if (
+                not isinstance(action_id, str)
+                or not isinstance(worker_id, str)
+                or not worker_id
+                or worker_id in invocation_ids
+            ):
+                raise ProductAcceptanceError("GOLDEN_WORKER_INVOCATIONS_INVALID")
+            invocation_ids.add(worker_id)
+            worker_identities.add((action_id, worker_id))
+    receipts = artifact.get("action_receipts")
+    receipt_action_ids = {
+        receipt.get("action_message_id") for receipt in receipts
+        if isinstance(receipt, dict)
+    } if isinstance(receipts, list) else set()
+    if (
+        not worker_action_ids.issubset(receipt_action_ids)
+        or not receipt_action_ids.issubset(issued_action_ids)
+    ):
+        raise ProductAcceptanceError("ACTION_RECEIPT_ACTION_BINDING_MISMATCH")
+    if (
+        not _is_valid_golden_terminal_event(terminal, issued, completed)
+        or any(fact["event_type"] == "LoopFailed" for fact in facts)
+    ):
+        raise ProductAcceptanceError("GOLDEN_TERMINAL_EVENT_INVALID")
+    return usage_records_from_events(stream), issued_action_ids, worker_identities
 
 
 def _validate_build_identity_preflight(
@@ -331,6 +1366,9 @@ def evaluate_product_evidence(
     max_claude_cost_usd: float = DEFAULT_CLAUDE_COST_LIMIT_USD,
 ) -> dict[str, Any]:
     max_claude_cost_usd = _validate_cost_limit(max_claude_cost_usd)
+    validation_level = evidence.get("validation_level", "L4")
+    if validation_level not in {"L3", "L4"}:
+        raise ProductAcceptanceError("VALIDATION_LEVEL_INVALID")
     if evidence.get("host") not in {"claude-code", "codex"}:
         raise ProductAcceptanceError("HOST_INVALID")
     build_id = evidence.get("build_id")
@@ -342,10 +1380,11 @@ def evaluate_product_evidence(
         raise ProductAcceptanceError("SEMANTIC_ENFORCEMENT_PARTIAL")
     if evidence.get("usage_status") != "complete":
         raise ProductAcceptanceError("USAGE_INCOMPLETE")
-    if evidence.get("unexpected_stops") != 0:
+    unexpected_stops = evidence.get("unexpected_stops")
+    if isinstance(unexpected_stops, bool) or not isinstance(unexpected_stops, int):
+        raise ProductAcceptanceError("UNEXPECTED_STOP_COUNT_INVALID")
+    if unexpected_stops != 0:
         raise ProductAcceptanceError("UNEXPECTED_STOP")
-    if evidence.get("unapproved_changes") != 0:
-        raise ProductAcceptanceError("UNAPPROVED_DESIGN_CHANGE")
     installation = evidence.get("installation")
     if (
         not isinstance(installation, dict)
@@ -353,7 +1392,11 @@ def evaluate_product_evidence(
         or installation.get("discovered") is not True
     ):
         raise ProductAcceptanceError("PRODUCT_INSTALL_NOT_VERIFIED")
-    _validate_installation_source(installation, build_id=build_id)
+    _validate_installation_source(
+        installation,
+        build_id=build_id,
+        host=str(evidence.get("host")),
+    )
     _validate_runtime_source(installation, evidence_root=evidence_root)
     _validate_usage(evidence, max_claude_cost_usd=max_claude_cost_usd)
 
@@ -361,16 +1404,26 @@ def evaluate_product_evidence(
     if not isinstance(canary, dict) or canary.get("status") != "pass":
         raise ProductAcceptanceError("CANARY_NOT_PASSED")
     required_stages = {"architect", "developer", "critic"}
-    if not required_stages.issubset(set(canary.get("stages", []))):
+    stages = canary.get("stages")
+    if (
+        not isinstance(stages, list)
+        or any(not isinstance(stage, str) for stage in stages)
+        or not required_stages.issubset(set(stages))
+    ):
         raise ProductAcceptanceError("CANARY_STAGES_INCOMPLETE")
+    recovery_actions = canary.get("recovery_actions")
     if (
         canary.get("recovery_verified") is not True
-        or canary.get("recovery_method") not in _RECOVERY_METHOD_STATUS
-        or not isinstance(canary.get("recovery_action_message_id"), str)
-        or not canary["recovery_action_message_id"]
-        or canary.get("recovery_result_causation_id")
-        != canary.get("recovery_action_message_id")
+        or not isinstance(recovery_actions, list)
+        or not recovery_actions
     ):
+        raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
+    recovery_ids: list[str] = []
+    for item in recovery_actions:
+        if not _is_verified_recovery_action(item):
+            raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
+        recovery_ids.append(item["action_message_id"])
+    if len(set(recovery_ids)) != len(recovery_ids):
         raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
     source = canary.get("event_store_source")
     if (
@@ -385,17 +1438,61 @@ def evaluate_product_evidence(
         or not source["semantic_signature"]
     ):
         raise ProductAcceptanceError("CANARY_EVENT_STORE_EVIDENCE_INVALID")
+    canary_manual_repairs = canary.get("manual_protocol_repairs")
+    if (
+        not isinstance(canary_manual_repairs, int)
+        or isinstance(canary_manual_repairs, bool)
+        or canary_manual_repairs < 0
+    ):
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_UNVERIFIED")
+    if canary_manual_repairs != 0:
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_PRESENT")
     if canary_root is not None:
         _validate_canary_event_store(evidence, canary_root=canary_root)
+
+    manual_repairs = evidence.get("manual_protocol_repairs")
+    if (
+        not isinstance(manual_repairs, int)
+        or isinstance(manual_repairs, bool)
+    ):
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_UNVERIFIED")
+    if manual_repairs != 0:
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_PRESENT")
+
+    if validation_level == "L3":
+        return {
+            "status": "pass",
+            "host": evidence["host"],
+            "build_id": build_id,
+            "policy": {"max_claude_cost_usd": max_claude_cost_usd},
+            "levels": {"L3": "pass"},
+        }
 
     golden = evidence.get("golden_project")
     if not isinstance(golden, dict) or golden.get("status") != "pass":
         raise ProductAcceptanceError("GOLDEN_PROJECT_NOT_PASSED")
     gates = {"typecheck", "unit_test", "build"}
-    if not gates.issubset(set(golden.get("business_gates", []))):
+    business_gates = golden.get("business_gates")
+    if (
+        not isinstance(business_gates, list)
+        or any(not isinstance(gate, str) for gate in business_gates)
+        or not gates.issubset(set(business_gates))
+    ):
         raise ProductAcceptanceError("BUSINESS_GATES_INCOMPLETE")
     if golden.get("final_verdict") != "pass":
         raise ProductAcceptanceError("FINAL_VERDICT_NOT_PASSED")
+    if validation_level == "L4":
+        unapproved_changes = evidence.get("unapproved_changes")
+        if unapproved_changes is None:
+            raise ProductAcceptanceError("UNAPPROVED_CHANGE_COUNT_UNVERIFIED")
+        if (
+            not isinstance(unapproved_changes, int)
+            or isinstance(unapproved_changes, bool)
+            or unapproved_changes < 0
+        ):
+            raise ProductAcceptanceError("UNAPPROVED_CHANGE_COUNT_INVALID")
+        if unapproved_changes != 0:
+            raise ProductAcceptanceError("UNAPPROVED_DESIGN_CHANGE")
     return {
         "status": "pass",
         "host": evidence["host"],
@@ -410,6 +1507,7 @@ def _validate_receipts(
     evidence: dict[str, Any],
     *,
     max_claude_cost_usd: float = DEFAULT_CLAUDE_COST_LIMIT_USD,
+    event_usage_records: Sequence[UsageRecord] | None = None,
 ) -> None:
     receipts = artifact.get("action_receipts")
     if not isinstance(receipts, list) or not receipts:
@@ -423,6 +1521,7 @@ def _validate_receipts(
         "output_tokens": 0.0,
         "cost_usd": 0.0,
     }
+    round_trip_total = 0
     for receipt in receipts:
         if not isinstance(receipt, dict):
             raise ProductAcceptanceError("ACTION_RECEIPTS_INVALID")
@@ -432,6 +1531,8 @@ def _validate_receipts(
         if (
             not isinstance(action_id, str)
             or not isinstance(context_id, str)
+            or not isinstance(receipt.get("provider_context_id"), str)
+            or not receipt["provider_context_id"]
             or not isinstance(stage, str)
             or receipt.get("build_id") != evidence.get("build_id")
             or receipt.get("status") != "completed"
@@ -445,6 +1546,14 @@ def _validate_receipts(
         receipt_usage = receipt.get("usage")
         if not isinstance(receipt_usage, dict):
             raise ProductAcceptanceError("ACTION_RECEIPTS_INVALID")
+        round_trips = receipt_usage.get("round_trips")
+        if (
+            isinstance(round_trips, bool)
+            or not isinstance(round_trips, int)
+            or round_trips < 0
+        ):
+            raise ProductAcceptanceError("ACTION_RECEIPTS_INVALID")
+        round_trip_total += round_trips
         for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
             totals[key] += float(
                 _number(receipt_usage.get(key), "ACTION_RECEIPTS_INVALID")
@@ -459,6 +1568,20 @@ def _validate_receipts(
         evidence,
         max_claude_cost_usd=max_claude_cost_usd,
     )
+    usage_evidence = evidence.get("usage")
+    if not isinstance(usage_evidence, dict):
+        raise ProductAcceptanceError("USAGE_NUMERIC_EVIDENCE_MISSING")
+    expected_contexts = usage_evidence.get("host_context_count")
+    expected_round_trips = usage_evidence.get("round_trips")
+    if (
+        isinstance(expected_contexts, bool)
+        or not isinstance(expected_contexts, int)
+        or isinstance(expected_round_trips, bool)
+        or not isinstance(expected_round_trips, int)
+        or expected_contexts != len(receipts)
+        or expected_round_trips != round_trip_total
+    ):
+        raise ProductAcceptanceError("ACTION_USAGE_TOTAL_MISMATCH")
     expected_totals = {
         "input_tokens": float(expected["input_tokens"]),
         "cached_input_tokens": float(expected["cached_input_tokens"]),
@@ -471,13 +1594,88 @@ def _validate_receipts(
         totals["cost_usd"], float(expected["cost_usd"]), abs_tol=0.001
     ):
         raise ProductAcceptanceError("ACTION_USAGE_TOTAL_MISMATCH")
+    if event_usage_records is not None:
+        grouped: dict[tuple[str, str], list[UsageRecord]] = {}
+        for record in event_usage_records:
+            if (
+                not isinstance(record.action_message_id, str)
+                or not record.action_message_id
+                or not isinstance(record.host_context_id, str)
+                or not record.host_context_id
+            ):
+                raise ProductAcceptanceError("ACTION_USAGE_EVENT_MISMATCH")
+            grouped.setdefault(
+                (record.action_message_id, record.host_context_id), []
+            ).append(record)
+
+        receipt_context_keys = [
+            (receipt["action_message_id"], receipt["provider_context_id"])
+            for receipt in receipts
+        ]
+        if len(receipt_context_keys) != len(set(receipt_context_keys)):
+            raise ProductAcceptanceError("ACTION_USAGE_EVENT_MISMATCH")
+        receipt_by_context = dict(zip(receipt_context_keys, receipts, strict=True))
+        if set(grouped) != set(receipt_by_context):
+            raise ProductAcceptanceError("ACTION_USAGE_EVENT_MISMATCH")
+        for context_key, records_for_context in grouped.items():
+            receipt = receipt_by_context[context_key]
+            if any(
+                record.stage != receipt["stage"]
+                or record.input_units is None
+                or isinstance(record.input_units, bool)
+                or not isinstance(record.input_units, int)
+                or record.input_units < 0
+                or record.cache_read_units is None
+                or isinstance(record.cache_read_units, bool)
+                or not isinstance(record.cache_read_units, int)
+                or record.cache_read_units < 0
+                or record.output_units is None
+                or isinstance(record.output_units, bool)
+                or not isinstance(record.output_units, int)
+                or record.output_units < 0
+                or record.round_trips is None
+                or isinstance(record.round_trips, bool)
+                or not isinstance(record.round_trips, int)
+                or record.round_trips < 0
+                or record.estimated
+                or record.usage_source in {"", "unsupported"}
+                for record in records_for_context
+            ):
+                raise ProductAcceptanceError("ACTION_USAGE_EVENT_MISMATCH")
+            expected_values = {
+                "input_tokens": sum(
+                    cast(int, record.input_units)
+                    for record in records_for_context
+                ),
+                "cached_input_tokens": sum(
+                    cast(int, record.cache_read_units)
+                    for record in records_for_context
+                ),
+                "output_tokens": sum(
+                    cast(int, record.output_units)
+                    for record in records_for_context
+                ),
+                "round_trips": sum(
+                    cast(int, record.round_trips)
+                    for record in records_for_context
+                ),
+            }
+            if (
+                receipt["host_context_id"]
+                != f"{context_key[1]}:{context_key[0]}"
+                or any(
+                    receipt["usage"].get(field) != value
+                    for field, value in expected_values.items()
+                )
+            ):
+                raise ProductAcceptanceError("ACTION_USAGE_EVENT_MISMATCH")
 
 
 def _validate_attempt_receipts(
     artifact: dict[str, Any],
     evidence: dict[str, Any],
 ) -> None:
-    """校验完整尝试流，不能只保留成功回执来隐藏失败历史。"""
+    """校验 Action 级尝试回执；宿主进程级重启由原始清单单独证明。"""
     attempts = artifact.get("attempt_receipts")
     if attempts is None:
         raise ProductAcceptanceError("ACTION_ATTEMPTS_INVALID")
@@ -496,6 +1694,8 @@ def _validate_attempt_receipts(
         ):
             raise ProductAcceptanceError("ACTION_ATTEMPTS_INVALID")
         contexts.add(context_id)
+    if attempts != artifact.get("action_receipts"):
+        raise ProductAcceptanceError("ACTION_ATTEMPTS_INVALID")
 
 
 def _validate_machine_claims(
@@ -516,9 +1716,25 @@ def _validate_machine_claims(
     trajectory = artifact.get("trajectory")
     if not isinstance(trajectory, dict):
         raise ProductAcceptanceError("EVIDENCE_MACHINE_CLAIMS_INVALID")
+    for source in (trajectory, claims, evidence):
+        if "unexpected_stops" not in source:
+            continue
+        count = source.get("unexpected_stops")
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ProductAcceptanceError("EVIDENCE_MACHINE_CLAIMS_INVALID")
+    repairs = trajectory.get("manual_protocol_repairs")
+    if artifact.get("validation_level", "L4") == "L4" and (
+        repairs is None or not isinstance(repairs, int) or isinstance(repairs, bool)
+    ):
+        raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_UNVERIFIED")
     if (
         claims.get("usage_status") != evidence.get("usage_status")
         or claims.get("unexpected_stops") != evidence.get("unexpected_stops")
+        or (
+            "unexpected_stops" in trajectory
+            and trajectory.get("unexpected_stops")
+            != evidence.get("unexpected_stops")
+        )
         or claims.get("manual_protocol_repairs")
         != trajectory.get("manual_protocol_repairs")
         or claims.get("traceability_complete")
@@ -531,6 +1747,7 @@ def _validate_native_result_manifest(
     artifact: dict[str, Any],
     *,
     source_root: Path | None = None,
+    expected_worker_identities: set[tuple[str, str]] | None = None,
 ) -> None:
     """校验采集器写入的原生 Worker 回包清单结构。
 
@@ -580,6 +1797,11 @@ def _validate_native_result_manifest(
                 missing_code="NATIVE_RESULT_EVIDENCE_MISSING",
                 mismatch_code="NATIVE_RESULT_EVIDENCE_MISMATCH",
             )
+    if (
+        expected_worker_identities is not None
+        and identities != expected_worker_identities
+    ):
+        raise ProductAcceptanceError("NATIVE_RESULT_MANIFEST_BINDING_MISMATCH")
 
 
 def _validate_business_evidence(
@@ -594,6 +1816,8 @@ def _validate_business_evidence(
         raise ProductAcceptanceError("BUSINESS_EVIDENCE_MISSING")
     if not isinstance(business, dict):
         raise ProductAcceptanceError("BUSINESS_EVIDENCE_INVALID")
+    if business.get("scenario_id") != "auto-engineering-loop-v1":
+        raise ProductAcceptanceError("BUSINESS_EVIDENCE_SCENARIO_INVALID")
     if (
         business.get("schema_version") != "1.0"
         or not isinstance(business.get("build_id"), str)
@@ -604,6 +1828,32 @@ def _validate_business_evidence(
     required = {"typecheck", "unit_test", "build"}
     if not isinstance(gates, dict) or not required.issubset(gates):
         raise ProductAcceptanceError("BUSINESS_GATE_INCOMPLETE")
+    if source_root is None:
+        raise ProductAcceptanceError("BUSINESS_GATE_COMMANDS_UNVERIFIED")
+    submitted_commands: dict[str, list[str]] = {}
+    for name, gate in gates.items():
+        command = gate.get("command") if isinstance(gate, dict) else None
+        if (
+            name in required
+            and isinstance(command, list)
+            and all(isinstance(part, str) for part in command)
+        ):
+            submitted_commands[name] = command
+    try:
+        validate_business_gate_commands(submitted_commands)
+    except BusinessGateContractError as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+    gate_source = business.get("gate_source")
+    preflight = artifact.get("build_identity_preflight")
+    expected_content_sha256 = (
+        preflight.get("content_sha256") if isinstance(preflight, dict) else None
+    )
+    if gate_source != {
+        "project": "auto-engineering",
+        "build_id": business["build_id"],
+        "content_sha256": expected_content_sha256,
+    }:
+        raise ProductAcceptanceError("BUSINESS_GATE_SOURCE_INVALID")
     for name in required:
         gate = gates.get(name)
         if (
@@ -612,6 +1862,8 @@ def _validate_business_evidence(
             or not isinstance(gate.get("command"), list)
             or not gate["command"]
             or not all(isinstance(part, str) and part for part in gate["command"])
+            or isinstance(gate.get("exit_code"), bool)
+            or not isinstance(gate.get("exit_code"), int)
             or gate.get("exit_code") != 0
             or not isinstance(gate.get("evidence_path"), str)
             or Path(gate["evidence_path"]).is_absolute()
@@ -656,6 +1908,7 @@ def _validate_host_usage_attestation(
     *,
     required: bool = False,
     source_root: Path | None = None,
+    declared_cost_usd: Any = None,
 ) -> None:
     """校验 Claude 成本来自原始宿主输出，而不是人工输入数字。"""
 
@@ -669,6 +1922,7 @@ def _validate_host_usage_attestation(
     path = attestation.get("path")
     digest = attestation.get("sha256")
     size = attestation.get("bytes")
+    attempt_manifest = attestation.get("attempt_manifest")
     if (
         not isinstance(path, str)
         or not path
@@ -684,6 +1938,19 @@ def _validate_host_usage_attestation(
         or attestation.get("source") != "claude-cli-result"
     ):
         raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_INVALID")
+    if required:
+        if not isinstance(attempt_manifest, dict):
+            raise ProductAcceptanceError("HOST_ATTEMPT_MANIFEST_INVALID")
+        if (
+            attempt_manifest.get("path") != f"{path}.attempts.json"
+            or not isinstance(attempt_manifest.get("sha256"), str)
+            or len(attempt_manifest["sha256"]) != 64
+            or any(char not in "0123456789abcdef" for char in attempt_manifest["sha256"])
+            or isinstance(attempt_manifest.get("bytes"), bool)
+            or not isinstance(attempt_manifest.get("bytes"), int)
+            or attempt_manifest["bytes"] <= 0
+        ):
+            raise ProductAcceptanceError("HOST_ATTEMPT_MANIFEST_INVALID")
     if source_root is not None:
         _validate_source_file(
             source_root,
@@ -693,10 +1960,37 @@ def _validate_host_usage_attestation(
             missing_code="HOST_USAGE_ATTESTATION_MISSING",
             mismatch_code="HOST_USAGE_ATTESTATION_MISMATCH",
         )
+        if required:
+            if not isinstance(attempt_manifest, dict):
+                raise ProductAcceptanceError("HOST_ATTEMPT_MANIFEST_INVALID")
+            _validate_source_file(
+                source_root,
+                relative_path=attempt_manifest["path"],
+                expected_sha256=attempt_manifest["sha256"],
+                expected_bytes=attempt_manifest["bytes"],
+                missing_code="HOST_ATTEMPT_MANIFEST_MISSING",
+                mismatch_code="HOST_ATTEMPT_MANIFEST_INVALID",
+            )
+            try:
+                actual_cost = read_claude_stream_usage(
+                    source_root / path,
+                    attempt_manifest_path=source_root / attempt_manifest["path"],
+                ).cost_usd
+            except HostUsageAttestationError as exc:
+                raise ProductAcceptanceError(str(exc)) from exc
+            declared_cost = _number(declared_cost_usd, "HOST_USAGE_COST_MISMATCH")
+            if not math.isclose(actual_cost, declared_cost, rel_tol=0, abs_tol=1e-6):
+                raise ProductAcceptanceError("HOST_USAGE_COST_MISMATCH")
 
 
 def _validate_terminal_acceptance_summary(terminal_action: dict[str, Any]) -> None:
     """终态必须携带 Core/产品验收边界，防止 done 被冒充发布完成。"""
+    core_checks = {
+        "design_coverage",
+        "system_deep_audit",
+        "project_gates",
+        "task_verification",
+    }
     summary = terminal_action.get("acceptance_summary")
     if not isinstance(summary, dict):
         raise ProductAcceptanceError("TERMINAL_ACCEPTANCE_SUMMARY_MISSING")
@@ -715,10 +2009,68 @@ def _validate_terminal_acceptance_summary(terminal_action: dict[str, Any]) -> No
     coverage = summary["coverage"]
     verified = summary["verified_checks"]
     unverified = summary["unverified_items"]
-    if coverage.get("verified") != len(verified) or coverage.get("total") != (
-        len(verified) + len(unverified)
+    if not all(isinstance(item, str) for item in (*verified, *unverified)):
+        raise ProductAcceptanceError("TERMINAL_ACCEPTANCE_SUMMARY_INVALID")
+    coverage_verified = coverage.get("verified")
+    coverage_total = coverage.get("total")
+    if (
+        not isinstance(coverage_verified, int)
+        or isinstance(coverage_verified, bool)
+        or not isinstance(coverage_total, int)
+        or isinstance(coverage_total, bool)
     ):
         raise ProductAcceptanceError("TERMINAL_ACCEPTANCE_SUMMARY_INVALID")
+    verified_set = set(verified)
+    unverified_set = set(unverified)
+    if (
+        len(verified_set) != len(verified)
+        or len(unverified_set) != len(unverified)
+        or not verified_set.issubset(core_checks)
+        or not unverified_set.issubset(
+            core_checks | {"core_completion", "product_business_acceptance"}
+        )
+        or "product_business_acceptance" not in unverified_set
+        or verified_set & unverified_set
+        or verified_set | (unverified_set & core_checks) != core_checks
+        or coverage_verified != len(verified)
+        or coverage_total != len(core_checks)
+    ):
+        raise ProductAcceptanceError("TERMINAL_ACCEPTANCE_SUMMARY_INVALID")
+    is_core_complete = (
+        verified_set == core_checks and "core_completion" not in unverified_set
+    )
+    expected_status = (
+        "core_verified_product_unverified" if is_core_complete else "core_incomplete"
+    )
+    if summary["status"] != expected_status:
+        raise ProductAcceptanceError("TERMINAL_ACCEPTANCE_SUMMARY_INVALID")
+    if not is_core_complete:
+        raise ProductAcceptanceError("TERMINAL_CORE_CHECKS_INCOMPLETE")
+
+
+def _read_evidence_artifact(
+    evidence: dict[str, Any], *, evidence_root: Path
+) -> dict[str, Any]:
+    root = evidence_root.resolve()
+    artifact = evidence.get("evidence_artifact")
+    if not isinstance(artifact, dict):
+        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_MISSING")
+    relative = artifact.get("path")
+    expected = artifact.get("sha256")
+    if not isinstance(relative, str) or not isinstance(expected, str):
+        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID")
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID")
+    if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_MISMATCH")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID") from exc
+    if not isinstance(payload, dict):
+        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID")
+    return payload
 
 
 def evaluate_host_evidence(
@@ -733,55 +2085,81 @@ def evaluate_host_evidence(
     """验证单宿主声明与同一内容寻址 artifact，禁止绕过事实证据。"""
     max_claude_cost_usd = _validate_cost_limit(max_claude_cost_usd)
     root = evidence_root.resolve()
-    artifact = evidence.get("evidence_artifact")
-    if not isinstance(artifact, dict):
-        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_MISSING")
-    relative = artifact.get("path")
-    expected = artifact.get("sha256")
-    if not isinstance(relative, str) or not isinstance(expected, str):
-        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID")
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root) or not path.is_file():
-        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID")
-    actual = hashlib.sha256(path.read_bytes()).hexdigest()
-    if actual != expected:
-        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_MISMATCH")
-    try:
-        artifact_payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID") from exc
-    if not isinstance(artifact_payload, dict):
-        raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID")
+    artifact_payload = _read_evidence_artifact(
+        evidence, evidence_root=evidence_root
+    )
+    validation_level = artifact_payload.get("validation_level", "L4")
+    if (
+        validation_level not in {"L3", "L4"}
+        or evidence.get("validation_level", "L4") != validation_level
+    ):
+        raise ProductAcceptanceError("VALIDATION_LEVEL_INVALID")
+    if validation_level == "L3":
+        if source_root is None or canary_root is None:
+            raise ProductAcceptanceError("L3_PROJECT_ROOT_REQUIRED")
+        if source_root.resolve() != canary_root.resolve():
+            raise ProductAcceptanceError("L3_PROJECT_ROOT_MISMATCH")
+    has_canary_artifact = "canary" in artifact_payload
+    if has_canary_artifact and (
+        artifact_payload.get("canary") != evidence.get("canary_source")
+    ):
+        raise ProductAcceptanceError("CANARY_ARTIFACT_BINDING_MISMATCH")
     required_events = {"ActionIssued", "ResultAccepted", "LoopCompleted"}
+    event_types = artifact_payload.get("event_types")
     terminal_action = artifact_payload.get("terminal_action")
     trajectory = artifact_payload.get("trajectory")
     installation = evidence.get("installation")
     if (
-        artifact_payload.get("schema_version") != "1.1"
+        artifact_payload.get("schema_version") != "1.3"
         or artifact_payload.get("host") != evidence.get("host")
         or artifact_payload.get("build_id") != evidence.get("build_id")
         or artifact_payload.get("installed_build_id") != evidence.get("build_id")
-        or artifact_payload.get("plugin_discovered") is not True
+        or artifact_payload.get("project_start_evidence")
+        != evidence.get("project_start_evidence")
         or not isinstance(installation, dict)
+        or (
+            artifact_payload.get("schema_version") == "1.3"
+            and (
+                not isinstance(installation.get("registry_evidence"), dict)
+                or artifact_payload.get("installation_registry")
+                != installation.get("registry_evidence")
+            )
+        )
+        or artifact_payload.get("plugin_discovered") is not True
         or Path(str(artifact_payload.get("runtime_root"))).resolve()
         != Path(str(installation.get("runtime_root"))).resolve()
         or not isinstance(terminal_action, dict)
         or terminal_action.get("action") != "done"
-        or not required_events.issubset(set(artifact_payload.get("event_types", [])))
+        or not isinstance(event_types, list)
+        or any(not isinstance(event_type, str) for event_type in event_types)
+        or not required_events.issubset(set(event_types))
         or not isinstance(trajectory, dict)
         or trajectory.get("final_disposition") != "TERMINAL"
+        or isinstance(trajectory.get("unexpected_stops"), bool)
+        or not isinstance(trajectory.get("unexpected_stops"), int)
         or trajectory.get("unexpected_stops") != 0
-        or trajectory.get("manual_protocol_repairs") != 0
-        or trajectory.get("traceability_complete") is not True
-        or trajectory.get("invocation_count")
+        or isinstance(trajectory.get("host_context_count"), bool)
+        or not isinstance(trajectory.get("host_context_count"), int)
+        or trajectory.get("host_context_count")
         != len(artifact_payload.get("action_receipts", []))
+        or trajectory.get("traceability_complete") is not True
+        or isinstance(trajectory.get("invocation_count"), bool)
+        or not isinstance(trajectory.get("invocation_count"), int)
+        or trajectory.get("invocation_count")
+        != 1
         or (
             "attempt_receipts" in artifact_payload
-            and trajectory.get("attempt_count")
-            != len(artifact_payload.get("attempt_receipts", []))
+            and (
+                isinstance(trajectory.get("attempt_count"), bool)
+                or not isinstance(trajectory.get("attempt_count"), int)
+                or trajectory.get("attempt_count")
+                != len(artifact_payload.get("attempt_receipts", []))
+            )
         )
     ):
         raise ProductAcceptanceError("EVIDENCE_ARTIFACT_CLAIMS_INVALID")
+    if not has_canary_artifact:
+        raise ProductAcceptanceError("CANARY_ARTIFACT_MISSING")
     if candidate_build_info is not None and (
         evidence.get("build_id") != candidate_build_info["build_id"]
         or artifact_payload.get("build_id") != candidate_build_info["build_id"]
@@ -795,35 +2173,107 @@ def evaluate_host_evidence(
             candidate_build_info,
             source_root=source_root,
         )
-    _validate_business_evidence(artifact_payload, source_root=source_root)
-    business_evidence = artifact_payload.get("business_evidence")
-    if isinstance(business_evidence, dict) and business_evidence.get("build_id") != evidence.get("build_id"):
-        raise ProductAcceptanceError("BUSINESS_EVIDENCE_BUILD_MISMATCH")
     _validate_declared_cost_policy(
         artifact_payload,
         max_claude_cost_usd=max_claude_cost_usd,
-        required=artifact_payload.get("schema_version") == "1.1",
+        required=True,
     )
-    _validate_terminal_acceptance_summary(terminal_action)
-    _validate_machine_claims(artifact_payload, evidence)
-    _validate_native_result_manifest(artifact_payload, source_root=source_root)
+    declared_usage = evidence.get("usage")
     _validate_host_usage_attestation(
         artifact_payload,
         required=evidence.get("host") == "claude-code",
         source_root=source_root,
+        declared_cost_usd=declared_usage.get("cost_usd")
+        if isinstance(declared_usage, dict) else None,
     )
-    _validate_attempt_receipts(artifact_payload, evidence)
+    if validation_level == "L4":
+        _validate_business_evidence(artifact_payload, source_root=source_root)
+        if source_root is None:
+            raise ProductAcceptanceError("PROJECT_ROOT_REQUIRED")
+        try:
+            actual_decision_evidence = _read_design_decision_evidence(source_root)
+        except ProductAcceptanceError:
+            raise
+        claimed_decision_evidence = artifact_payload.get(
+            "design_decision_evidence"
+        )
+        if claimed_decision_evidence != actual_decision_evidence:
+            raise ProductAcceptanceError("DESIGN_DECISION_EVIDENCE_MISMATCH")
+        if evidence.get("unapproved_changes") != actual_decision_evidence[
+            "unapproved_changes"
+        ]:
+            raise ProductAcceptanceError("UNAPPROVED_CHANGE_COUNT_MISMATCH")
+        business_evidence = artifact_payload.get("business_evidence")
+        if (
+            isinstance(business_evidence, dict)
+            and business_evidence.get("build_id") != evidence.get("build_id")
+        ):
+            raise ProductAcceptanceError("BUSINESS_EVIDENCE_BUILD_MISMATCH")
+    elif "business_evidence" in artifact_payload or "golden_project" in evidence:
+        raise ProductAcceptanceError("L3_EVIDENCE_CONTAINS_L4_CLAIMS")
+    _validate_terminal_acceptance_summary(terminal_action)
+    if source_root is None:
+        raise ProductAcceptanceError("PROJECT_ROOT_REQUIRED")
+    (
+        event_usage_records,
+        issued_action_ids,
+        expected_worker_identities,
+    ) = _validate_golden_event_store(
+        artifact_payload,
+        project_root=source_root,
+    )
+    effective_canary_root = _resolve_canary_root(canary_root)
+    _validate_canary_event_store(evidence, canary_root=effective_canary_root)
+    _validate_canary_worker_observations(
+        evidence,
+        canary_root=effective_canary_root,
+    )
+    _validate_native_result_manifest(
+        artifact_payload,
+        source_root=source_root,
+        expected_worker_identities=expected_worker_identities,
+    )
     _validate_receipts(
         artifact_payload,
         evidence,
         max_claude_cost_usd=max_claude_cost_usd,
+        event_usage_records=event_usage_records,
     )
-    return evaluate_product_evidence(
+    _validate_attempt_receipts(artifact_payload, evidence)
+    if source_root is not None:
+        _validate_project_start_evidence(
+            artifact_payload,
+            evidence,
+            source_root=source_root,
+        )
+    verdict = evaluate_product_evidence(
         evidence,
         evidence_root=root,
         canary_root=canary_root,
         max_claude_cost_usd=max_claude_cost_usd,
     )
+    _validate_machine_claims(artifact_payload, evidence)
+    if validation_level == "L4":
+        trajectory = artifact_payload.get("trajectory")
+        claims = artifact_payload.get("machine_claims")
+        if not isinstance(trajectory, dict) or not isinstance(claims, dict):
+            raise ProductAcceptanceError("EVIDENCE_MACHINE_CLAIMS_INVALID")
+        try:
+            actual_manual_repairs = manual_reopen_count(
+                OutcomeJournal(source_root),
+                sorted(issued_action_ids),
+            )
+        except OutcomeJournalTransitionError as exc:
+            raise ProductAcceptanceError(
+                "MANUAL_PROTOCOL_REPAIRS_SOURCE_INVALID"
+            ) from exc
+        if (
+            trajectory.get("manual_protocol_repairs") != actual_manual_repairs
+            or claims.get("manual_protocol_repairs") != actual_manual_repairs
+            or evidence.get("manual_protocol_repairs") != actual_manual_repairs
+        ):
+            raise ProductAcceptanceError("MANUAL_PROTOCOL_REPAIRS_MISMATCH")
+    return verdict
 
 
 def evaluate_release_evidence(
@@ -859,13 +2309,25 @@ def evaluate_release_evidence(
         }
     if canary_roots is not None and set(canary_roots) != {"claude-code", "codex"}:
         raise ProductAcceptanceError("CANARY_ROOTS_INCOMPLETE")
+    for evidence in evidences:
+        payload = _read_evidence_artifact(evidence, evidence_root=evidence_root)
+        if payload.get("schema_version") != "1.3":
+            continue
+        usage = evidence.get("usage")
+        _validate_host_usage_attestation(
+            payload,
+            required=evidence.get("host") == "claude-code",
+            declared_cost_usd=(
+                usage.get("cost_usd") if isinstance(usage, dict) else None
+            ),
+        )
     results: list[dict[str, Any]] = []
     for evidence in evidences:
         host = evidence.get("host")
         if not isinstance(host, str):
             raise ProductAcceptanceError("HOST_INVALID")
-        results.append(
-            evaluate_host_evidence(
+        try:
+            host_result = evaluate_host_evidence(
                 evidence,
                 evidence_root=evidence_root,
                 source_root=source_roots.get(host),
@@ -877,7 +2339,25 @@ def evaluate_release_evidence(
                 candidate_build_info=candidate_build_info,
                 max_claude_cost_usd=max_claude_cost_usd,
             )
-        )
+        except ProductAcceptanceError as exc:
+            if (
+                str(exc) == "BUSINESS_GATE_COMMANDS_UNVERIFIED"
+                and set(source_roots) != {"claude-code", "codex"}
+            ):
+                raise ProductAcceptanceError("RELEASE_PROJECT_ROOTS_REQUIRED") from exc
+            raise
+        if host_result.get("levels", {}).get("golden_project") != "pass":
+            raise ProductAcceptanceError("RELEASE_L4_EVIDENCE_REQUIRED")
+        results.append(host_result)
+    if canary_roots is None:
+        raise ProductAcceptanceError("CANARY_ROOTS_REQUIRED")
+    roots = [
+        project_root.resolve()
+        for host in ("codex", "claude-code")
+        for project_root in (source_roots[host], canary_roots[host])
+    ]
+    if len(set(roots)) != 4:
+        raise ProductAcceptanceError("RELEASE_PROJECT_ROOT_REUSED")
     return {
         "status": "pass",
         "build_id": next(iter(build_ids)),
@@ -925,7 +2405,12 @@ def main() -> int:
         help="本次验收声明的 Claude 成本上限；默认保持 2.0 美元兼容策略",
     )
     args = parser.parse_args()
-    payloads = [json.loads(path.read_text(encoding="utf-8")) for path in args.evidence]
+    payloads = []
+    for path in args.evidence:
+        try:
+            payloads.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ProductAcceptanceError("EVIDENCE_UNREADABLE") from exc
     if not all(isinstance(payload, dict) for payload in payloads):
         raise ProductAcceptanceError("EVIDENCE_INVALID")
     project_roots = _parse_project_roots(args.project_root)
@@ -940,13 +2425,14 @@ def main() -> int:
     else:
         source_root = None
         canary_root = None
+    candidate_build_info = _read_candidate_build_info(args.archive)
     verdict = (
         evaluate_host_evidence(
             payloads[0],
             evidence_root=args.evidence_root,
             source_root=source_root,
             canary_root=canary_root,
-            candidate_build_info=_read_candidate_build_info(args.archive),
+            candidate_build_info=candidate_build_info,
             max_claude_cost_usd=args.max_claude_cost_usd,
         )
         if len(payloads) == 1
@@ -955,13 +2441,66 @@ def main() -> int:
             evidence_root=args.evidence_root,
             source_roots=project_roots,
             canary_roots=canary_roots,
-            candidate_build_info=_read_candidate_build_info(args.archive),
+            candidate_build_info=candidate_build_info,
             max_claude_cost_usd=args.max_claude_cost_usd,
         )
     )
+    for evidence in payloads:
+        artifact_ref = evidence.get("evidence_artifact")
+        installation = evidence.get("installation")
+        if (
+            not isinstance(artifact_ref, dict)
+            or not isinstance(installation, dict)
+            or not isinstance(artifact_ref.get("path"), str)
+            or not isinstance(artifact_ref.get("sha256"), str)
+        ):
+            raise ProductAcceptanceError("INSTALLATION_REGISTRY_EVIDENCE_MISSING")
+        artifact_root = args.evidence_root.resolve()
+        artifact_path = (artifact_root / artifact_ref["path"]).resolve()
+        if (
+            not artifact_path.is_relative_to(artifact_root)
+            or not artifact_path.is_file()
+            or hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+            != artifact_ref["sha256"]
+        ):
+            raise ProductAcceptanceError("EVIDENCE_ARTIFACT_MISMATCH")
+        try:
+            artifact_payload = json.loads(artifact_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProductAcceptanceError("EVIDENCE_ARTIFACT_INVALID") from exc
+        if (
+            not isinstance(artifact_payload, dict)
+            or artifact_payload.get("schema_version") != "1.3"
+        ):
+            raise ProductAcceptanceError("INSTALLATION_REGISTRY_EVIDENCE_MISSING")
+        registry_evidence = installation.get("registry_evidence")
+        host = evidence.get("host")
+        if not isinstance(registry_evidence, dict) or not isinstance(host, str):
+            raise ProductAcceptanceError("INSTALLATION_REGISTRY_EVIDENCE_MISSING")
+        try:
+            observed_registry = probe_installed_plugin(
+                host,
+                expected_build_id=candidate_build_info["build_id"],
+                expected_content_sha256=candidate_build_info["content_sha256"],
+            )
+        except InstallationRegistryError as exc:
+            raise ProductAcceptanceError(str(exc)) from exc
+        if (
+            registry_evidence != observed_registry
+            or artifact_payload.get("installation_registry") != observed_registry
+        ):
+            raise ProductAcceptanceError("INSTALLATION_REGISTRY_EVIDENCE_MISMATCH")
     print(json.dumps(verdict, ensure_ascii=False))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except ProductAcceptanceError as exc:
+        if str(exc) == "EVIDENCE_UNREADABLE":
+            message = "验收证据文件无法读取或不是有效 JSON。"
+        else:
+            message = f"产品验收失败（{exc}）。"
+        print(message, file=sys.stderr)
+        raise SystemExit(2) from exc

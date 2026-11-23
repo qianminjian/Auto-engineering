@@ -80,7 +80,6 @@ class ArchitectHandler:
             events=tuple(events),
             next_stage=target,
             lifecycle_effects=LifecycleEffects(
-                collect_token_usage=True,
                 offload_stage=self.stage,
             ),
         )
@@ -117,10 +116,8 @@ class CriticHandler:
         if not isinstance(state, Mapping):
             raise TypeError("state 必须为 Mapping")
         verdict = result.get("verdict", "")
-        findings = [
-            *list(result.get("findings", [])),
-            *list(result.get("cross_batch_findings", [])),
-        ]
+        cross_batch_findings = list(result.get("cross_batch_findings", []))
+        findings = [*list(result.get("findings", [])), *cross_batch_findings]
         blocking_findings = [
             finding for finding in findings
             if isinstance(finding, Mapping)
@@ -135,7 +132,6 @@ class CriticHandler:
         )
         common: dict[str, Any] = {}
         lifecycle_effects = LifecycleEffects(
-            collect_token_usage=True,
             offload_stage=self.stage,
         )
         progress_event = transition_event(
@@ -215,6 +211,10 @@ class CriticHandler:
             str(path) for path in allowed_raw
         } if isinstance(allowed_raw, (list, tuple, set, frozenset)) else set()
         requires_refine = any(
+            isinstance(finding, Mapping)
+            and str(finding.get("severity", "")).upper() in {"P0", "P1"}
+            for finding in cross_batch_findings
+        ) or any(
             isinstance(finding, Mapping)
             and (
                 finding.get("kind") in {"plan_gap", "contract_gap"}

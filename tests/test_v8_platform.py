@@ -9,9 +9,13 @@ TDD protocol: 写测试 → 确认 FAIL → 写实现 → 确认 PASS.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
+
+from tests.subprocess_env import build_test_subprocess_env
 
 
 def _project_root() -> Path:
@@ -101,6 +105,12 @@ class TestV8_2_HookRegistrationSplitting:
         session_end_hooks = manifest["hooks"]["SessionEnd"]
         assert "hooks/stop.sh" in json.dumps(session_end_hooks)
 
+    def test_claude_native_hook_manifest_registers_subagent_stop_observation(self) -> None:
+        root = _project_root()
+        manifest = json.loads((root / "hooks/hooks.json").read_text())
+        subagent_hooks = manifest["hooks"]["SubagentStop"]
+        assert "hooks/post-tool.sh" in json.dumps(subagent_hooks)
+
     def test_claude_native_hook_manifest_registers_stop_failure_boundary(self) -> None:
         root = _project_root()
         manifest = json.loads((root / "hooks/hooks.json").read_text())
@@ -120,8 +130,7 @@ class TestV8_2_HookRegistrationSplitting:
             "tool_name": "Bash",
             "tool_input": {"command": f"rm -rf {tmp_path}/.ae-state"},
         })
-        environ = os.environ.copy()
-        environ.update({
+        environ = build_test_subprocess_env({
             "PLUGIN_ROOT": str(root),
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_ENTRYPOINT": "cli",
@@ -141,6 +150,58 @@ class TestV8_2_HookRegistrationSplitting:
         assert response["decision"] == "block"
         assert ".ae-state" in response["reason"]
 
+    def test_pre_tool_guard_blocks_missing_event_input(self) -> None:
+        root = _project_root()
+        handler = root / "hooks" / "pre-tool.sh"
+        environ = build_test_subprocess_env({
+            "PLUGIN_ROOT": str(root),
+            "AE_HOST_PLATFORM": "claude-code",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+        })
+
+        result = subprocess.run(
+            [str(handler)],
+            input="",
+            env=environ,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        response = json.loads(result.stdout)
+        assert response["decision"] == "block"
+        assert response["reason_code"] == "NATIVE_GUARD_INVALID"
+
+    @pytest.mark.parametrize(
+        "payload",
+        ["not-json", "[]", '{"tool_name":"Bash"}', '{"tool_input":{}}'],
+    )
+    def test_pre_tool_guard_blocks_malformed_event_input(
+        self,
+        payload: str,
+    ) -> None:
+        root = _project_root()
+        environ = build_test_subprocess_env({
+            "PLUGIN_ROOT": str(root),
+            "AE_HOST_PLATFORM": "claude-code",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+        })
+
+        result = subprocess.run(
+            [str(root / "hooks" / "pre-tool.sh")],
+            input=payload,
+            env=environ,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        response = json.loads(result.stdout)
+        assert response["decision"] == "block"
+        assert response["reason_code"] == "NATIVE_GUARD_INVALID"
+
     def test_pre_tool_guard_allows_bootstrap_command_from_event_cwd(
         self, tmp_path: Path
     ) -> None:
@@ -151,8 +212,7 @@ class TestV8_2_HookRegistrationSplitting:
             "tool_name": "Bash",
             "tool_input": {"command": "ls -la"},
         })
-        environ = os.environ.copy()
-        environ.update({
+        environ = build_test_subprocess_env({
             "PLUGIN_ROOT": str(root),
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_ENTRYPOINT": "cli",
@@ -170,6 +230,60 @@ class TestV8_2_HookRegistrationSplitting:
         assert result.returncode == 0
         response = json.loads(result.stdout)
         assert response["decision"] == "approve"
+
+    @pytest.mark.parametrize(
+        ("guard_response", "guard_exit_code"),
+        [('{"decision":"approve"}', 1), ("not-json", 0)],
+    )
+    def test_pre_tool_guard_blocks_when_native_guard_fails_or_is_invalid(
+        self,
+        tmp_path: Path,
+        guard_response: str,
+        guard_exit_code: int,
+    ) -> None:
+        root = _project_root()
+        runtime_python = (
+            tmp_path / ".ae-state" / ".ae-runtime" / "bin" / "python"
+        )
+        runtime_python.parent.mkdir(parents=True)
+        runtime_python.write_text(
+            "#!/bin/sh\n"
+            "case \"$*\" in\n"
+            "  *native_launch_guard*)\n"
+            f"    printf '%s\\n' '{guard_response}'\n"
+            f"    exit {guard_exit_code}\n"
+            "    ;;\n"
+            "  *) exec \"$AE_TEST_REAL_PYTHON\" \"$@\" ;;\n"
+            "esac\n",
+            encoding="utf-8",
+        )
+        runtime_python.chmod(0o755)
+        payload = json.dumps({
+            "cwd": str(tmp_path),
+            "tool_name": "Agent",
+            "tool_input": {"prompt": "test"},
+        })
+        environ = build_test_subprocess_env({
+            "PLUGIN_ROOT": str(root),
+            "AE_HOST_PLATFORM": "claude-code",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
+            "AE_INVOCATION_PROJECT_ROOT": str(tmp_path),
+            "AE_TEST_REAL_PYTHON": sys.executable,
+        })
+
+        result = subprocess.run(
+            [str(root / "hooks" / "pre-tool.sh")],
+            input=payload,
+            env=environ,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0
+        response = json.loads(result.stdout)
+        assert response["decision"] == "block"
+        assert response["reason_code"] == "NATIVE_GUARD_INVALID"
 
     def test_hooks_codex_json_exists(self) -> None:
         """hooks-codex.json (Codex) 存在."""
@@ -219,7 +333,19 @@ class TestV8_2_HookRegistrationSplitting:
         assert "scripts/ae-run" in session_start
         assert "scripts/ae-run" in pre_tool
         assert "--print-runtime-root" in session_start
-        assert "--print-runtime-root" in pre_tool
+        assert "--print-runtime-python" in session_start
+        assert "--print-runtime-python" in pre_tool
+        assert "/usr/bin/python3" not in pre_tool
+        assert "command -v python3" in pre_tool
+        assert 'RUNTIME_BIN="${RUNTIME_PYTHON%/*}"' in session_start
+        for relative in (
+            "hooks/stop.sh",
+            "hooks/post-tool.sh",
+            "hooks/codex-hook.sh",
+        ):
+            hook = (root / relative).read_text(encoding="utf-8")
+            assert "--print-runtime-python" in hook
+            assert "RUNTIME_ROOT/bin/python" not in hook
 
 
 class TestV8_7_DoctorAndPyproject:

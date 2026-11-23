@@ -23,9 +23,10 @@ Command 适配层进入同一协议。所有平台都必须通过 bundled `ae-ru
 宿主启动时还必须把真实 cwd 固定为 `AE_INVOCATION_PROJECT_ROOT`；后续 runner
 拒绝显式 `--project-root` 或 cwd 偏离该值的请求，并报告 `AE_PROJECT_ROOT_DRIFT`。
 本文后续每个 `ae-run` 都是
-`env AE_HOST_PLATFORM=codex AE_HOST_ACTION_VIEW=compact <plugin-root>/bin/ae-run` 的缩写；实际工具调用必须保留该环境
-前缀和绝对路径，不得把文中缩写当成实际命令；不得把包含 `env ...` 的整段字符串保存到变量后再用 `$VAR` 执行，
-必须直接写成 `env AE_HOST_PLATFORM=codex AE_HOST_ACTION_VIEW=compact "<plugin-root>/bin/ae-run" ...`；不得调用裸 `ae-run` 或另一宿主传入的 runner，不得依赖 PATH，
+`env AE_HOST_PLATFORM=<host-platform> AE_HOST_ACTION_VIEW=compact "<plugin-root>/bin/ae-run"` 的缩写；
+`<host-platform>` 必须按当前宿主替换：Codex 使用 `codex`，Claude Code 使用 `claude-code`，不得把两者混用。
+实际工具调用必须保留该环境前缀和绝对路径，不得把文中缩写当成实际命令；不得把包含 `env ...` 的整段字符串保存到变量后再用 `$VAR` 执行，
+必须直接以当前宿主标识调用 runner；不得调用裸 `ae-run` 或另一宿主传入的 runner，不得依赖 PATH，
 也不得搜索开发工作区或插件缓存来猜测入口。解析出的 runner 不存在或不可执行时，
 以 `HOST_RUNNER_UNAVAILABLE` fail-closed。
 
@@ -37,6 +38,8 @@ NO STAGE ADVANCEMENT WITHOUT `ae-run dev-loop --tick` VALIDATION.
 You may NOT edit code before Python outputs {"action":"developer"}.
 You may NOT declare done before Python outputs {"action":"done"}.
 Violating the letter of this rule is violating the spirit of this rule.
+
+适用范围：本铁律约束通过 Auto-Engineering 执行用户项目任务的阶段推进。维护 Auto-Engineering 本身时，不要求 Loop 给自己派单；应按本仓库 AGENTS.md、TDD 和测试流程修改并验证源码。仍不得把插件源码目录作为产品运行目标，也不得伪造 Loop Action 或完成证据。
 <!-- FRAGMENT:iron_law_gatekeeper END -->
 
 Git commit、push 和 PR 是外部副作用，只有获得用户明确授权后才能执行；宿主具备
@@ -91,8 +94,10 @@ Action 必须是 `gate`（`gate.id=design_structure_preflight`），不得启动
 当前执行控制视图；完整 Canonical Action 仍由 Core 持久化。若存在
 `coordinator_prompt_ref`，只读取其 `path` 一次并核验 `sha256`，不得扫描 Action Store，
 不得要求 CLI 重新内联 `instruction` 或 `context`。spawn Action 只把
-`spawn.invocations[i].prompt_ref` 交给对应 fresh Worker；Coordinator 不读取 Worker
-prompt 正文，也不接受 `subagent_prompt` 旧字段。
+对应 `action.host_execution.workers[i].native_launch_prompt` 原样传给原生 Worker 工具。
+不得把 `spawn.invocations[i].prompt_ref` 当作原生 Worker 工具输入；该路径只供 fresh Worker
+在自己的隔离上下文内读取 Prompt Artifact。Coordinator 不读取 Worker prompt 正文，也不接受
+`subagent_prompt` 旧字段。
 
 对每个 spawn invocation，Coordinator 必须把对应
 `action.host_execution.workers[i].native_launch_prompt` **原样**作为原生 Worker 工具的
@@ -104,9 +109,20 @@ prompt/message。不得先读取、`sed`、复制、总结或拼接 `prompt_ref`
 `invocation_project_root`。首个 Core 命令必须是带用户原始参数的
 `dev-loop --init`；该入口会自动检测已有 thread 并返回 active Action，
 禁止先用 `status`、`find`、`rg` 或扫描 `.ae-state` 推测 Action。若仅执行
-状态查询，必须原样消费 `status.next_operation`：其 operation 为
-`resume_active_action` 时立即执行其 `argv`，不得自行改用无 Result 的 Tick。
+状态查询时，若 Core 返回 `status.next_operation`，必须原样执行其 `argv`，不得自行改用无 Result 的 Tick。
+这条协议要求实际执行：必须真实调用宿主工具执行命令并读取退出码和机器输出；不得只输出命令示例或代码块让用户代为执行。若当前会话无法调用所需工具，立即停止并明确报告入口未执行；不得改用 `status` 探测或声称 Loop 已启动。
+但 Setup `WAIT_RESOURCE/PROJECT_SETUP_RETRY_EXHAUSTED` 在环境恢复前不得暴露
+`next_operation`；修复环境后，按当前等待 Action 的 `expected_format` 和绑定 operations
+提交一次 `project_setup_completed`，不要先调用 `--resume`。
 若误调 Tick，只允许执行错误返回的同一 `next_operation`。
+恢复后若 `active_action.action == "resource_wait"` 且
+`host_execution.recovery.required_operation` 为 `wait_for_owner_termination_proof`，当前主 Agent
+就是待证明的协调会话，必须立即结束当前宿主会话；不得等待 Worker、重复 resume、重启 Worker
+或自行调用 `process_exit`。只展示状态中的 `message`/`suggestion`，由外层适配器在确认进程真实退出后
+尝试记录匹配的 `HostProcessExit`；若活动租约缺失或身份不匹配，保留 `WAIT_RESOURCE` 并停止，
+不得伪造或手工补写退出证明。下一次宿主入口只在 Core 接受 Action/会话/Build 绑定的证明后恢复同一 Action。
+若 `required_operation` 为 `wait_for_terminal_worker_observation`，才等待原 Worker 的终态观察；
+取得与 Action/Worker/generation/fence 匹配的证明后，才按恢复合同 resume 同一 Action。
 
 宿主入口参数必须同时包含可执行的具体 requirement；设计驱动请求还必须明确给出设计文档
 路径，并把它原样映射为 `--design-doc <path>`。如果用户输入只有“按设计执行”“执行闭环”
@@ -156,7 +172,7 @@ Loop 成功。必须先消费当前 Action 的 `host_execution.continuation` 合
 返回 `active_action + resume_active_action + CONTINUE lease` 时重新启动同一宿主命令，
 不创建 Action、不调用 Tick、不启动 Worker；`--max-resumes` 提供有界上限。达到上限时
 保留 active Action 并以失败退出，禁止无限重启。直接运行宿主 CLI 只能作为诊断，不作为
-"不中断"验收入口。适配器默认还对宿主有意义 stdout 设置 300 秒无进展上限；Claude 仅有 `system/thinking_tokens`、重复工具调用或工具回执时只保留审计，不刷新该上限；未提交候选 work 文件改写也不得刷新；可用
+"不中断"验收入口。适配器默认还对宿主有意义 stdout 设置 300 秒无进展上限；Claude 有非空 `assistant` 文本消息时刷新进展，只有 `system/thinking_tokens`、`tool_use` 调用或 `tool_result` 回执时只保留审计，不刷新该上限；未提交候选 work 文件改写也不得刷新；可用
 `--max-idle-seconds` 显式调整。无输出超时只记录 `HOST_PROCESS_IDLE_TIMEOUT`，随后仍按
 同一 status→resume 规则决定是否续跑，禁止把卡死宿主当作成功。
 该适配器是外层唯一宿主进程边界；宿主命令继承 `AE_HOST_ADAPTER_ACTIVE=1`，不得再嵌套
@@ -183,8 +199,13 @@ Action 身份必须以 `thread_id + message_id` 判断；`stage`、`tick` 或自
 根内预创建当前 Action 的受控父目录。宿主必须使用 Action 给出的完整相对路径，禁止自行
 拼接旧路径、固定文件名或项目外路径。
 
-`CONTINUE` 不允许向用户交回控制；`WAIT_RESOURCE` 由宿主回收已完成 Worker、等待容量
-变化后自动重试原 active Action，不询问用户；`WAIT_USER` 只询问 `reason_code` 对应的真实决策；
+`CONTINUE` 不允许向用户交回控制；`WAIT_RESOURCE` 按具体恢复合同处理，不询问用户。
+`required_operation=wait_for_owner_termination_proof` 时，必须立即结束当前宿主会话，
+由外层适配器确认进程退出并尝试记录 `HostProcessExit`；若没有匹配租约，安全停在 `WAIT_RESOURCE`，
+不得等待 Worker、重复 resume、重启 Worker 或自行调用 `process_exit`。这不是普通 Worker/容量等待。
+Setup 重试耗尽时，先修复环境，再提交同一等待 Action 绑定的 `project_setup_completed`；
+不得反复 resume 或提交 `resource_wait`。其他资源等待由宿主回收已完成 Worker、等待容量
+变化后重试原 active Action。`WAIT_USER` 只询问 `reason_code` 对应的真实决策；
 `TERMINAL`、`ERROR`、`HANDOFF_REQUIRED` 分别表示正常终态、稳定错误和异常接管。
 不得根据 stage 名、自然语言 recap 或“已经输出 Action”自行停止。
 
@@ -214,7 +235,22 @@ Worker 已终止时必须进入 `WAIT_RESOURCE/WORKER_OWNERSHIP_UNCERTAIN`，禁
   Core 恢复的 `outcomes_ref` 并原样执行 `operations.finalize.argv`，再验证和提交。
   这是同一个 active Action 的唯一修复操作名；禁止创建、等待或回收新 Worker，禁止改写
   outcomes；恢复合同不完整则 fail-closed。
-- `action == "error"`：报告 `error_code` 和 `message`，停止。
+- `error_code == "PROJECT_PROFILE_REVALIDATION_REQUIRED"`：这是可修复的项目工程能力缺口，不是
+  用户决策，也不能直接按一般 `error` 停止。先确认 `state_preserved == true`，保留 `.ae-state`、当前文件、原 Action 身份和已提交
+  Worker outcomes；只读取并补齐返回的 `missing_capabilities`，不得改业务实现、重置 EventStore、重新
+  `--init`、手工清理证据或重启已完成 Worker。若缺少 `python_packaging`，按当前项目设计检查并补齐
+  PEP 517 `build-system`、Hatch wheel package 映射和 sdist 隔离配置；Hatchling 配置表必须以
+  `[tool.hatch...]` 开头，`[tool.hatchling...]` 无效；src 布局的 wheel `packages` 必须映射到
+  `src/<真实包目录>`。优先精确列出源码根、测试根及 `pyproject.toml` 的 `include` 白名单；例如根目录为
+  `src/` 与 `tests/` 时使用 `include = ["src/", "tests/", "pyproject.toml"]`，不得只列单个文件。
+  禁止通配符、项目根或越界路径；白名单目录不得含运行态目录或 symlink，也要避免绝对路径 symlink；
+  也可使用完整运行态排除项。随后运行设计要求的真实构建。
+  只做一次针对性的环境修复，再执行 `--status` 重新验证 ProjectProfile；若仍有缺口，立即停止并保留状态。只有状态
+  不再返回该错误、活动 Action 是同一 `message_id`（等于报错中的 `active_action_message_id`）、Build
+  Identity 匹配，且 Core 明确返回 `next_operation=resume_active_action` 时，才执行其原样 `argv`
+  恢复同一 Action；不得自行拼接 `--resume` 或推进 Tick。
+- 其他 `action == "error"`：报告 `error_code` 和 `message`，停止；不得用通用错误分支吞掉上面的
+  `PROJECT_PROFILE_REVALIDATION_REQUIRED` 恢复流程。
 - `action == "project_setup_required"`：这是一个可继续的项目搭建 Action，不是错误也不是
   Python 脚手架入口。只在 `action.project_root` 下读取当前设计与 `missing_capabilities`，
   仅补齐这些明确缺失的工程能力；不得猜测未写入设计的框架、不得修改插件目录、不得调用
@@ -224,15 +260,19 @@ Worker 已终止时必须进入 `WAIT_RESOURCE/WORKER_OWNERSHIP_UNCERTAIN`，禁
   成功 Result 必须为 `stage=project_setup`、`result_type=project_setup_completed` 和实际
   `artifacts`；若命令或门禁在最多一次就地修复后仍失败，必须提交
   `result_type=project_setup_failed`、`failure_code`、有界 `failure_summary` 和
-  `attempts_in_action`（1 或 2），把失败交回 Core，禁止继续在当前 Action 内循环。若缺失项包含 `setup_gate:*`，必须先在项目根建立并同步项目自己的工具环境
-  （Python 通常是 `.venv`，Node 使用项目 package manager），将实际需要的测试/lint/type/build
-  工具声明到项目配置，再在同一项目环境执行门禁。Python 项目的最小动作是：若不存在
-  `.venv/bin/python`，执行 `env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv venv .venv`；在
-  `pyproject.toml` 的 PEP 735 `[dependency-groups]` 下声明 `dev = ["pytest", "ruff", "mypy"]`，
-  并用 `[tool.pytest.ini_options]` 声明项目测试根；不得用 `[project.optional-dependencies]`
-  冒充 dev group；执行
-  `env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv sync --dev --project .`；随后用
-  `.venv/bin/python`、`.venv/bin/ruff`、`.venv/bin/mypy` 实际运行对应门禁。不得把插件的
+  `attempts_in_action`（1 或 2），把失败交回 Core，禁止继续在当前 Action 内循环。Setup 前必须读取设计文档与现有项目配置，遵守明确的测试运行器、依赖边界和联网/离线限制，不得为满足通用门禁而改写这些约束。若缺失项包含 `setup_gate:*`，先在项目根建立自己的工具环境
+  （Python 通常是 `.venv`，Node 使用项目 package manager）。Python 若不存在
+  `.venv/bin/python`，执行 `env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv venv .venv`；
+  仅当设计允许新增开发依赖、且对应门禁确实缺少工具时，才在 PEP 735
+  `[dependency-groups] dev` 声明所需工具；只有 pytest 是设计指定的测试器时才配置
+  `[tool.pytest.ini_options]`；不得用 `[project.optional-dependencies]` 冒充 dev group。仅在
+  获准的开发依赖发生变更时，执行 `env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv sync --dev --project .`；
+  若设计要求标准库测试或零开发依赖，必须遵守，不得强加 pytest/ruff/mypy 或换用 pytest。
+  Python 项目必须提供可识别的 `pyproject.toml` `[project]` 元数据；标准库 unittest 的确切 argv
+  写入 `[tool.auto-engineering.commands]` 下的 `test` 数组并与设计一致。不得为识别 Profile
+  而添加第三方依赖或不需要的 build-system。
+  如果设计要求的门禁工具无法在不违约的条件下运行，提交
+  `project_setup_failed`/`PROJECT_SETUP_TOOLCHAIN_FAILED`，列明缺少的命令并等待用户决策；不得自作主张联网或降低门禁。随后按设计与项目已声明的环境运行对应门禁。不得把插件的
   `.ae-state/.ae-runtime` 当作项目环境；调用 `uv` 前不得继承插件的运行时变量。
   Ruff 的源码路径直接通过 `ruff check src tests` 命令参数提供；不要生成 `src_paths`、
   `[tool.ruff.lint] src`，也不要把源码路径数组写到 `extend`，否则当前 Ruff 会在首个门禁
@@ -240,8 +280,8 @@ Worker 已终止时必须进入 `WAIT_RESOURCE/WORKER_OWNERSHIP_UNCERTAIN`，禁
   Ruff 不需要源码路径配置；若确需 Ruff 配置，只写当前版本支持的标量字段，并先在项目环境
   中执行一次真实解析和 lint 验证。
   Setup Gate 失败时只修正项目声明或工具环境后重跑；不得执行 `rm -rf .venv`、删除项目状态或
-  重新初始化项目来掩盖失败。项目打包只纳入源码和必要元数据，必须排除 `.ae-state`、`_scratch`、
-  `.venv`、`dist`、`build` 等运行态/构建产物，避免绝对路径 symlink 进入 sdist；同一 Action 内
+  重新初始化项目来掩盖失败。项目打包只纳入源码和必要元数据；运行态目录不得进入 sdist，可用
+  精确安全 `include` 白名单或完整排除项，并避免绝对路径 symlink；同一 Action 内
   同一失败命令最多就地修复后重跑一次，仍失败就提交当前 Result，让 Core 生成下一 Action 或
   `resource_wait`，不得在宿主内部无限循环。
   只有门禁在项目环境中真实通过后才能提交完成；若门禁失败，继续处理 Core 返回的新 setup
@@ -282,6 +322,9 @@ Worker 已终止时必须进入 `WAIT_RESOURCE/WORKER_OWNERSHIP_UNCERTAIN`，禁
 和空包可执行，不得导入、创建或引用设计中的业务模块、类、函数或行为；不得为了让 smoke
 通过而创建业务模块桩代码，若 smoke 需要业务模块则应删除或改为非业务 smoke。该边界由 Core 基于 init
 文件基线和当前工作区事实复核，不能用 `artifacts` 或文字声明替代；发现新增业务源码/测试时
+  source_roots 缺失时只创建空源码目录：优先采用设计或项目配置声明的路径；没有声明时遵循
+  现有项目惯例。Setup 不得创建 `src/index.ts`、业务模块、占位/桩文件或业务测试来补源码根；
+  如无法安全确定路径，提交明确的 `project_setup_failed` 交回 Core，不得猜路径或实现业务代码。
   Python 项目可固定使用声明测试根中的最小 `test_smoke.py`；Node 项目可使用
   `test_smoke.js/.jsx/.ts/.tsx`。放入 source root 的最小入口必须使用明确的 `AE_SETUP_SMOKE`
   标记（或 `minimal smoke`/`setup smoke` 标记），除非它符合 Core 认可的标准 Vite React
@@ -314,11 +357,9 @@ finalize/validate/submit。若原生 handle 已丢失，必须停止并报告
 Agent/Task 原生返回必须从结构化 `task_started.task_id` 或 `agentId` 取得句柄；这是唯一的
 native worker handle 来源。缺少句柄时必须停止，不得启动回显 Agent、不得伪造 completed Worker，
 也不得把自然语言、worker_id 或摘要当作句柄。若原生 spawn 返回空句柄、空目标列表或
-无法确认的句柄，立即调用当前 bundled runner 的
-`ae-run --run-module auto_engineering.host.process_exit --project-root <root>
---host-output <不存在或当前宿主输出文件> --exit-code 75
---reason-code HOST_WORKER_ATTESTATION_MISSING` 记录一次 Stop Report，然后结束当前宿主会话；
-不得进入 wait、重启 Worker 或提交伪造 Result。
+无法确认的句柄，报告 `HOST_WORKER_ATTESTATION_MISSING` 后立即停止后续工具调用并结束当前宿主会话；
+不得自行调用 `process_exit`、status 或 resume。只有外层 `ae-host-run` 在实际等待宿主进程退出后，
+才能记录 HostProcessExit Stop Report；不得伪造退出事实、进入 wait、重启 Worker 或提交伪造 Result。
 
 默认使用满足任务的最低经济推理强度；只有复杂架构、安全问题、跨模块失败或
 action 明确要求时才提高。若 `HostCapabilities.subagents` 不可用，或要求并行但
@@ -352,6 +393,10 @@ Codex 适配层以当前会话实际暴露的工具清单为能力事实源：
   `WAIT_RESOURCE` 出口保留 Action；不得把 Developer、Critic、Architect 或 Verifier
   工作改在 Coordinator 会话内执行。若是合同复制错误，只能重新读取当前 Action 的
   `native_launch_prompt` 原文后重试，不得手改 hash、路径、Worker ID 或 JSON。
+- Claude `Agent` 默认已经在 fresh context 中执行；当前 Action 的 `isolation` 是
+  `fresh_context`，因此原生调用必须省略可选 `isolation` 字段。禁止指定
+  `isolation=worktree`：它会改变 Worker 的文件树，并可能因目标仓库没有可解析 `HEAD`
+  在工具真正启动时才失败。Hook 会在启动前拒绝该字段；不得通过改项目状态来绕过拒绝。
 - 若 spawn 工具返回结果中没有结构化 Worker 句柄，按上面的
   `HOST_WORKER_ATTESTATION_MISSING` Stop Report 出口结束；空句柄不是可等待的 Worker。
 - 原生调用返回 Agent 线程/并发容量耗尽时，先等待已知 Worker 完成并通过宿主原生能力
@@ -381,8 +426,10 @@ Codex 适配层以当前会话实际暴露的工具清单为能力事实源：
   次用户启动中继续驱动，不得先向用户输出终态消息或请求无关确认。
 
 等待策略的唯一机器事实源是 `action.host_execution.worker_observation`，不得从本段文字或
-`instruction` 重新推导预算。Codex/Claude 分别消费 `mode`；每次 wait、owner 查询或原生
-返回后，宿主必须按当前 Worker 的 `observation_path` 调用
+`instruction` 重新推导预算。Codex 的 `wait_agent` 由 PreToolUse/PostToolUse Hook
+自动完成逐 Worker 的 wait-intent 预留和同 attempt 观察更新；同一次 wait 后禁止再手动调用
+`--record-worker-observation`，避免重复记账。Claude 同步原生返回，以及 Codex/Claude
+在独立 owner 查询后取得的新观察，仍由宿主按当前 Worker 的 `observation_path` 调用
 `dev-loop --record-worker-observation --worker-id <id> --observation-status <status>
 --observation-wait-attempt <n> --owner-known|--owner-unknown`。该命令只原子写入 Host
 Runtime 诊断文件，不推进 Tick、不生成 Result、不授予重启权限。`unknown` 且 owner 不可
@@ -405,8 +452,10 @@ validate、tick、status、resume）都必须显式附加
    `action.host_execution.workers[i]` 物化同一 invocation 的证明模板；严格合同下必须
    使用该模板，不得根据原生 Agent 返回值重新推导协议字段。
 2. 当前运行路径不兼容旧 `subagent_prompt` / `spawn.agents[]` 执行语义；缺少严格
-   `contract_version` 与 `spawn.invocations[]` 时必须 fail-closed。历史 Action 只能由显式
-   replay/import 迁移入口处理，不得从普通 Worker 编译器自动降级。
+   `contract_version` 与 `spawn.invocations[]` 时必须 fail-closed。历史 Action 只能由当前
+   EventStore/Reducer 按现行事件合同恢复；旧 Host shape 走当前 Core 的
+   `state_reconciliation` Gate，不得增加 replay/import 迁移入口或从普通 Worker 编译器自动降级。
+   旧事件流若无法按现行 Reducer 投影，必须 fail-closed 并保留原始数据，不得自动改写、丢弃或绕过唯一事实链。
 3. 按 `action.spawn.count` 和 `action.spawn.parallel` 创建隔离执行。
 4. 每个 Action 只使用 `action.host_execution.work_files` 给出的三个绝对绑定工作文件
    （相对 `action.project_root`）：`outcomes`、`coordinator_result`、`result`。这些路径由
@@ -449,18 +498,19 @@ validate、tick、status、resume）都必须显式附加
   任何提示词元字段都不得复制进业务 payload。
   Codex PostToolUse Hook 会把 spawn 原始返回固化到当前 invocation 的
   `native_result_path`，并把 wait 返回中当前 invocation 对应 target 的完成正文自动桥接到同一路径；
-  如果 Hook 未拿到原始字符串，必须保留当前 Action 并报告证据缺失。Codex 的 `wait_agent` 返回中，只有当前 invocation 对应 target 的完成正文才是 native
-  envelope：按当前工具族返回形状取 `agents_states[agent_id].message`，或取
-  `status[agent_id].completed`；必须将该字符串原样（不摘要、不重排、不重新 JSON 序列化）通过
-  `--native-result-stdin` 或 `--native-result-file` 交给同一个 record-worker-outcome 边界。
+  如果 Hook 未拿到原始字符串，必须保留当前 Action 并报告证据缺失。对于 Codex，Hook 已负责
+  从 `wait_agent` 的当前 target 中提取完成正文并写入绑定的 `native_result_path`；record
+  命令直接消费该文件。Coordinator 不得再从 `agents_states[agent_id].message` 或
+  `status[agent_id].completed` 复制、重排或重新序列化，也不得通过
+  `--native-result-stdin` 重传；缺少 Hook 捕获文件时 fail closed。
   外层 `status`/`agents_states` 映射、空 wait、其他 target、Coordinator 自己的自然语言和
   Worker 私有 outcome 都不是 native envelope，禁止把等待包装整体回写。
   Codex 原生结构化回包允许精确单层 `{"result": <business-object>}` 包装；Host 只解这一层，
    不递归解包，也不采纳返回内容中的 handle/model/isolation 等宿主事实。
   Codex 的 `wait_agent` 还可能合法返回目标状态 `completed` 但 `message: null`。这表示
   原生 Worker 已终态、但宿主没有正文 envelope；此时不得把 Worker 判为 running，也不得
-  把 `agents_states`/`status` 外层 JSON 当作业务结果。宿主必须用同一 target 句柄调用
-  `--record-worker-observation --observation-status completed --owner-known`，再按当前
+  把 `agents_states`/`status` 外层 JSON 当作业务结果。Codex PostToolUse Hook 已按当前
+  wait-intent 自动记录同一 target 的 `completed` observation；宿主不得重复手动记账，而应按当前
   `record_worker_outcome.argv_template` 原样调用其中的 `--native-status-only` 分支；该分支
   只在 Action-scoped completed observation、代际/围栏、native handle 和 isolation evidence
   全部匹配时消费 Worker 私有 `outcome_path`。若 observation 缺失或不匹配，仍然

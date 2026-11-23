@@ -15,6 +15,7 @@ from auto_engineering.loop.reducer_registry import (
     Reducer,
     ReducerRegistry,
 )
+from auto_engineering.loop.result_rejection_contract import is_valid_result_rejection_payload
 from auto_engineering.loop.task_factory import ROLE_FIELD_DEFAULTS, ROLE_FIELD_MAP
 
 EVENT_CHANNELS: dict[LoopEventType, frozenset[str]] = {
@@ -91,9 +92,10 @@ EVENT_CHANNELS: dict[LoopEventType, frozenset[str]] = {
         "project_profile",
         "project_profile_id",
         "missing_project_capabilities",
-        "project_setup_failure_streak",
+        "project_setup_failure_streak", "project_setup_last_failure_code",
         "project_setup_failure_fingerprint",
         "project_setup_baseline_files",
+        "project_setup_baseline_hashes",
     }),
     LoopEventType.PROJECT_ANCHORS_WITNESSED: frozenset({
         "project_anchor_baseline",
@@ -147,6 +149,13 @@ def _payload(event: LoopEvent) -> dict[str, Any]:
 
 
 def _no_projection_change(state: EngineState, event: LoopEvent) -> EngineState:
+    return _copy(state)
+
+
+def _result_rejection_recorded(state: EngineState, event: LoopEvent) -> EngineState:
+    payload = _payload(event)
+    if not is_valid_result_rejection_payload(payload, event.causation_id):
+        raise EventChannelViolation("ResultRejectionRecorded payload 无效")
     return _copy(state)
 
 
@@ -459,6 +468,7 @@ def default_reducer_registry() -> ReducerRegistry:
         LoopEventType.BATCH_COMPLETED: _batch_completed,
         LoopEventType.WORK_REOPENED: _work_reopened,
         LoopEventType.WORK_REPAIR_COMPLETED: _work_repair_completed,
+        LoopEventType.RESULT_REJECTION_RECORDED: _result_rejection_recorded,
     }
     for event_type in LoopEventType:
         registry.register(event_type, special.get(event_type, _no_projection_change))

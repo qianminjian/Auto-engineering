@@ -77,6 +77,19 @@ class TickGateRunner:
         from auto_engineering.loop.guardrails.stateful import aggregate_files_sha
         snapshot_sha = aggregate_files_sha(files_changed, self._project_root)
         gate_names = tuple(g.name for g in self._gates)
+        not_applicable_names = tuple(
+            gate.name
+            for gate in self._gates
+            if stage in {"project_setup", "developer"}
+            and isinstance(gate, ProfileCommandGate)
+            and gate.name in {"lint", "type_check", "build"}
+            and gate.command is None
+        )
+        not_applicable_set = set(not_applicable_names)
+        executable_gates = [
+            gate for gate in self._gates if gate.name not in not_applicable_set
+        ]
+        executable_names = tuple(gate.name for gate in executable_gates)
 
         gate_span = None
         if self._tracer is not None:
@@ -85,19 +98,26 @@ class TickGateRunner:
 
         t_g = time.perf_counter()
         if self._injected_runner:
-            raw = self._injected_runner(gate_names, self._project_root)
+            raw = self._injected_runner(executable_names, self._project_root)
         else:
             from auto_engineering.gates.contract import ContractGate
-            for gate in self._gates:
+            for gate in executable_gates:
                 if isinstance(gate, ContractGate):
                     gate.contracts = contracts
             from auto_engineering.gates.runner import run_gate_instances
             raw = run_gate_instances(
-                self._gates,
+                executable_gates,
                 self._project_root,
                 files_changed=files_changed,
             )
-        per_gate = raw.get("gate_summary", raw)
+        per_gate = dict(raw.get("gate_summary", raw))
+        for name in not_applicable_names:
+            per_gate[name] = {
+                "passed": None,
+                "message": "项目未声明此可选质量命令，因此不适用",
+                "status": "not_applicable",
+                "not_applicable": True,
+            }
         duration_ms = (time.perf_counter() - t_g) * 1000
 
         after_snapshot_sha = aggregate_files_sha(files_changed, self._project_root)

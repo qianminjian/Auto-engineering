@@ -41,6 +41,60 @@ def _spawn_action(tmp_path: Path) -> dict[str, object]:
 
 
 @pytest.mark.parametrize(
+    "action",
+    [
+        {"message_id": "action-1", "spawn": {}},
+        {"message_id": "action-1", "spawn": {"invocations": "invalid"}},
+        {"message_id": "action-1", "spawn": {"count": 1, "invocations": []}},
+        {"message_id": "action-1", "spawn": {"invocations": [{}]}},
+        {
+            "message_id": "action-1",
+            "spawn": {"invocations": [{"worker_id": ""}]},
+        },
+        {
+            "message_id": "action-1",
+            "spawn": {"invocations": [{"worker_id": "worker-1"}, {}]},
+        },
+        {
+            "message_id": "action-1",
+            "spawn": {
+                "invocations": [
+                    {"worker_id": "worker-1"},
+                    {"worker_id": "worker-1"},
+                ]
+            },
+        },
+    ],
+)
+def test_malformed_worker_manifest_is_not_treated_as_no_workers(
+    tmp_path: Path, action: dict[str, object]
+) -> None:
+    from auto_engineering.cli.host_worker_ownership import (
+        WorkerManifestContractError,
+        workers_without_terminal_observation,
+    )
+
+    with pytest.raises(
+        WorkerManifestContractError, match="HOST_WORKER_MANIFEST_INVALID"
+    ):
+        workers_without_terminal_observation(action, tmp_path, 1)
+
+
+def test_empty_worker_manifest_is_valid_for_zero_worker_action(
+    tmp_path: Path,
+) -> None:
+    from auto_engineering.cli.host_worker_ownership import (
+        workers_without_terminal_observation,
+    )
+
+    assert workers_without_terminal_observation(
+        {"message_id": "action-1", "spawn": {"invocations": []}},
+        tmp_path,
+        1,
+    ) == []
+
+
+@pytest.mark.parametrize(
     ("platform_name", "mode", "wait_timeout_ms", "max_waits", "heartbeat"),
     [
         ("CODEX", "native_wait", 300_000, 3, [300_000, 600_000, 900_000]),
@@ -179,6 +233,16 @@ def test_observation_store_returns_missing_and_rejects_corrupt_or_mismatched_rec
     assert store.load(record) is None
     path = store.save(record)
     path.write_text("not-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="WORKER_OBSERVATION_RECORD_CORRUPT"):
+        store.load(record)
+    store.save(record)
+    observation_bytes = path.read_bytes()
+    ambiguous_observation = observation_bytes.replace(
+        b'"native_status":"running"',
+        b'"native_status":"failed","native_status":"running"',
+    )
+    assert ambiguous_observation != observation_bytes
+    path.write_bytes(ambiguous_observation)
     with pytest.raises(ValueError, match="WORKER_OBSERVATION_RECORD_CORRUPT"):
         store.load(record)
     store.save(record)

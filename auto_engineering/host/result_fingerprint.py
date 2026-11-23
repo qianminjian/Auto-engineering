@@ -39,6 +39,32 @@ def assembly_rejection_fingerprint(
     ).encode("utf-8")).hexdigest()
 
 
+def outcomes_fingerprint(
+    action_message_id: str,
+    outcomes: Sequence[Mapping[str, Any]],
+) -> str:
+    """返回 Action 绑定 Worker outcomes 的确定性指纹。"""
+
+    return hashlib.sha256(_canonical_bytes({
+        "action_message_id": action_message_id,
+        "outcomes": [dict(item) for item in outcomes],
+    })).hexdigest()
+
+
+def result_payloads_match(
+    left: object,
+    right: object,
+) -> bool:
+    """用 JSON 规范编码比较候选，保留 bool、int、float 等 JSON 类型差异。"""
+
+    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+        return False
+    try:
+        return _canonical_bytes(dict(left)) == _canonical_bytes(dict(right))
+    except (TypeError, ValueError):
+        return False
+
+
 def serialize_and_fingerprint_outcomes(
     *,
     action_message_id: str,
@@ -65,4 +91,9 @@ def serialize_and_fingerprint_outcomes(
     return serialized_outcomes, outcomes_fingerprint, fingerprint
 
 
-__all__ = ["assembly_rejection_fingerprint", "serialize_and_fingerprint_outcomes"]
+__all__ = [
+    "assembly_rejection_fingerprint",
+    "outcomes_fingerprint",
+    "result_payloads_match",
+    "serialize_and_fingerprint_outcomes",
+]

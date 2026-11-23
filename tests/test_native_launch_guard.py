@@ -102,6 +102,64 @@ def test_native_spawn_must_use_exact_action_bound_prompt() -> None:
         )
 
 
+def test_claude_agent_must_not_override_action_fresh_context_with_worktree() -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_system_message,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    assert "不得指定 `isolation=worktree`" in guard_system_message(
+        "NATIVE_WORKER_ISOLATION_MISMATCH"
+    )
+
+    with pytest.raises(
+        NativeLaunchGuardError, match="NATIVE_WORKER_ISOLATION_MISMATCH"
+    ):
+        validate_native_tool_call(
+            platform="claude-code",
+            tool_name="Agent",
+            tool_input={
+                "prompt": worker["native_launch_prompt"],
+                "isolation": "worktree",
+            },
+            workers=[worker],
+            project_root=Path("/tmp/project"),
+        )
+
+
+def test_claude_pretool_guard_blocks_worktree_before_agent_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_active_native_tool_call,
+    )
+
+    worker = _worker_template()
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [worker],
+    )
+
+    with pytest.raises(
+        NativeLaunchGuardError, match="NATIVE_WORKER_ISOLATION_MISMATCH"
+    ):
+        guard_active_native_tool_call(
+            {
+                "tool_name": "Agent",
+                "tool_input": {
+                    "prompt": worker["native_launch_prompt"],
+                    "isolation": "worktree",
+                },
+            },
+            project_root=tmp_path,
+            platform=HostPlatform.CLAUDE_CODE,
+        )
+
+
 def test_setup_test_bypass_flag_is_blocked_before_execution(tmp_path: Path) -> None:
     from auto_engineering.host.native_launch_guard import (
         NativeLaunchGuardError,
@@ -143,6 +201,27 @@ def test_codex_wait_must_consume_action_observation_timeout() -> None:
         validate_native_tool_call(
             platform="codex",
             tool_name="collaboration.wait_agent",
+            tool_input={"targets": ["agent-1"], "timeout_ms": 30_000},
+            workers=[worker],
+            project_root=Path("/tmp/project"),
+        )
+
+
+def test_codex_actual_wait_alias_enforces_action_timeout() -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    worker["worker_observation"] = {
+        "mode": "native_wait",
+        "wait_timeout_ms": 300_000,
+    }
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WAIT_TIMEOUT_MISMATCH"):
+        validate_native_tool_call(
+            platform="codex",
+            tool_name="wait",
             tool_input={"targets": ["agent-1"], "timeout_ms": 30_000},
             workers=[worker],
             project_root=Path("/tmp/project"),
@@ -287,9 +366,11 @@ def test_native_prompt_requires_worker_to_read_bound_prompt_artifact() -> None:
     )
 
     assert "read prompt_ref exactly" in prompt
-    assert "no summary/reconstruction" in prompt
-    assert "write exactly one JSON object;" in prompt
     assert "no bare payload" in prompt
+    assert (
+        "native JSON=outcome_path.payload exactly"
+        in prompt
+    )
 
 
 def test_coordinator_must_not_read_worker_prompt_artifact() -> None:
@@ -531,6 +612,22 @@ def test_diagnostic_stderr_redirection_is_not_state_mutation() -> None:
     )
 
 
+def test_read_only_worker_outcome_file_listing_is_allowed() -> None:
+    from auto_engineering.host.native_launch_guard import validate_native_tool_call
+
+    validate_native_tool_call(
+        platform="codex",
+        tool_name="Bash",
+        tool_input={
+            "command": (
+                "rg --files -g '.ae-state/host-runtime/worker-outcomes/*' | head -80"
+            )
+        },
+        workers=[_worker_template()],
+        project_root=Path("/tmp/project"),
+    )
+
+
 def test_active_worker_cannot_edit_loop_state_files() -> None:
     from auto_engineering.host.native_launch_guard import (
         NativeLaunchGuardError,
@@ -596,6 +693,157 @@ def test_worker_private_outcome_write_is_not_confused_with_shared_state() -> Non
         project_root=Path("/tmp/project"),
         worker_context=True,
     )
+
+
+def test_worker_can_copy_bound_outcome_then_list_its_parent(tmp_path: Path) -> None:
+    from auto_engineering.host.native_launch_guard import validate_native_tool_call
+
+    worker = _worker_template()
+    target = tmp_path / str(worker["outcome_path"])
+    validate_native_tool_call(
+        platform="claude-code",
+        tool_name="Bash",
+        tool_input={
+            "command": f'cp /tmp/outcome.json "{target}" && ls -la "{target.parent}/"'
+        },
+        workers=[worker],
+        project_root=tmp_path,
+        worker_context=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "other-action.json",
+        "",
+    ],
+)
+def test_worker_copy_then_list_still_rejects_wrong_destination(
+    tmp_path: Path, suffix: str
+) -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    parent = (tmp_path / str(worker["outcome_path"])).parent
+    destination = parent / suffix
+    with pytest.raises(
+        NativeLaunchGuardError, match="NATIVE_WORKER_OUTCOME_PATH_MISMATCH"
+    ):
+        validate_native_tool_call(
+            platform="claude-code",
+            tool_name="Bash",
+            tool_input={
+                "command": (
+                    f'cp /tmp/outcome.json "{destination}" && ls -la "{parent}/"'
+                )
+            },
+            workers=[worker],
+            project_root=tmp_path,
+            worker_context=True,
+        )
+
+
+def test_worker_listing_cannot_hide_redirect_to_wrong_outcome(tmp_path: Path) -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    target = tmp_path / str(worker["outcome_path"])
+    with pytest.raises(
+        NativeLaunchGuardError, match="NATIVE_WORKER_OUTCOME_PATH_MISMATCH"
+    ):
+        validate_native_tool_call(
+            platform="claude-code",
+            tool_name="Bash",
+            tool_input={
+                "command": (
+                    f'cp /tmp/outcome.json "{target}" && '
+                    f'ls -la "{target.parent}/" > "{target.parent / "other.json"}"'
+                )
+            },
+            workers=[worker],
+            project_root=tmp_path,
+            worker_context=True,
+        )
+
+
+def test_worker_apply_patch_can_write_bound_private_outcome() -> None:
+    from auto_engineering.host.native_launch_guard import validate_native_tool_call
+
+    worker = _worker_template()
+    outcome_path = str(worker["outcome_path"])
+    validate_native_tool_call(
+        platform="codex",
+        tool_name="apply_patch",
+        tool_input={
+            "patch": (
+                "*** Begin Patch\n"
+                f"*** Add File: {outcome_path}\n"
+                '+{"worker_id":"developer-0","status":"completed",'
+                '"payload":{},"summary":"done"}\n'
+                "*** End Patch"
+            ),
+        },
+        workers=[worker],
+        project_root=Path("/tmp/project"),
+        worker_context=True,
+    )
+
+
+def test_codex_apply_patch_command_field_can_write_bound_private_outcome() -> None:
+    from auto_engineering.host.native_launch_guard import validate_native_tool_call
+
+    worker = _worker_template()
+    outcome_path = Path("/tmp/project") / str(worker["outcome_path"])
+    patch = (
+        "*** Begin Patch\n"
+        f"*** Add File: {outcome_path}\n"
+        '+{"worker_id":"developer-0","status":"completed",'
+        '"payload":{},"summary":"done"}\n'
+        "*** End Patch"
+    )
+
+    validate_native_tool_call(
+        platform="codex",
+        tool_name="apply_patch",
+        tool_input={"command": patch},
+        workers=[worker],
+        project_root=Path("/tmp/project"),
+        worker_context=True,
+    )
+
+
+def test_worker_apply_patch_cannot_write_unbound_private_outcome() -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    with pytest.raises(
+        NativeLaunchGuardError, match="NATIVE_WORKER_OUTCOME_PATH_MISMATCH"
+    ):
+        validate_native_tool_call(
+            platform="codex",
+            tool_name="apply_patch",
+            tool_input={
+                "patch": (
+                    "*** Begin Patch\n"
+                    "*** Add File: .ae-state/host-runtime/worker-outcomes/other.json\n"
+                    '+{"worker_id":"developer-0","status":"completed",'
+                    '"payload":{},"summary":"done"}\n'
+                    "*** End Patch"
+                ),
+            },
+            workers=[_worker_template()],
+            project_root=Path("/tmp/project"),
+            worker_context=True,
+        )
 
 
 def test_worker_context_cannot_write_another_action_outcome() -> None:
@@ -701,6 +949,244 @@ def test_unplanned_native_worker_is_rejected_when_action_has_no_workers(
             {
                 "tool_name": "Agent",
                 "tool_input": {"prompt": "unplanned worker"},
+            },
+            project_root=tmp_path,
+            platform=HostPlatform.CLAUDE_CODE,
+        )
+
+
+@pytest.mark.parametrize("evidence_field", ["native_result_path", "observation_path"])
+def test_worker_cannot_be_spawned_again_after_native_result_is_captured(
+    evidence_field: str, monkeypatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_active_native_tool_call,
+    )
+
+    worker = _worker_template()
+    worker["observation_path"] = (
+        ".ae-state/host-runtime/worker-observations/action-developer-0-g1.json"
+    )
+    evidence_file = tmp_path / str(worker[evidence_field])
+    evidence_file.parent.mkdir(parents=True)
+    evidence_file.write_text('{"captured":true}', encoding="utf-8")
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [worker],
+    )
+
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_ALREADY_STARTED"):
+        guard_active_native_tool_call(
+            {
+                "tool_name": "Agent",
+                "tool_input": {"prompt": worker["native_launch_prompt"]},
+            },
+            project_root=tmp_path,
+            platform=HostPlatform.CLAUDE_CODE,
+        )
+
+
+def test_captured_worker_evidence_does_not_block_another_parallel_worker(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import guard_active_native_tool_call
+
+    first = _worker_template()
+    second = {
+        **first,
+        "worker_id": "developer-1",
+        "native_launch_prompt": str(first["native_launch_prompt"]).replace(
+            "prompt_sha256", "worker-one-prompt-sha256"
+        ),
+        "native_result_path": (
+            ".ae-state/host-runtime/native-results/action-developer-1-g1.json"
+        ),
+        "outcome_path": (
+            ".ae-state/host-runtime/worker-outcomes/action-developer-1-g1.json"
+        ),
+    }
+    first_result = tmp_path / str(first["native_result_path"])
+    first_result.parent.mkdir(parents=True)
+    first_result.write_text('{"content":[]}', encoding="utf-8")
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [first, second],
+    )
+
+    guard_active_native_tool_call(
+        {
+            "tool_name": "Agent",
+            "tool_input": {"prompt": second["native_launch_prompt"]},
+        },
+        project_root=tmp_path,
+        platform=HostPlatform.CLAUDE_CODE,
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ae-run dev-loop --finalize-result .ae-state/host-runtime/work/a/outcomes.json",
+        "ae-run dev-loop --validate-result .ae-state/host-runtime/work/a/result.json",
+        "ae-run dev-loop --tick --result .ae-state/host-runtime/work/a/result.json",
+        "ae-run dev-loop --resume thread-1",
+    ],
+)
+def test_irreparable_result_journal_blocks_same_action_driver_commands(
+    command: str, monkeypatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_active_native_tool_call,
+    )
+    from auto_engineering.host.outcome_journal import OutcomeJournal
+
+    journal = OutcomeJournal(tmp_path)
+    for index in range(3):
+        journal.prepare(
+            "action-1",
+            {"message_id": f"result-{index}"},
+            fingerprint=f"fingerprint-{index}",
+        )
+        journal.reject("action-1", error_code="HOST_RESULT_INVALID")
+
+    lease = SimpleNamespace(
+        action_message_id="action-1",
+        disposition="CONTINUE",
+        platform=HostPlatform.CLAUDE_CODE.value,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
+        lambda _: lease,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [],
+    )
+
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_RESULT_REPAIR_EXHAUSTED"):
+        guard_active_native_tool_call(
+            {"tool_name": "Bash", "tool_input": {"command": command}},
+            project_root=tmp_path,
+            platform=HostPlatform.CLAUDE_CODE,
+        )
+    unchanged = journal.load("action-1")
+    assert unchanged is not None
+    assert unchanged["status"] == "rejected"
+    assert unchanged["attempt"] == 3
+    assert unchanged["repairable"] is False
+
+
+def test_irreparable_result_journal_does_not_block_read_only_status(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import guard_active_native_tool_call
+    from auto_engineering.host.outcome_journal import OutcomeJournal
+
+    journal = OutcomeJournal(tmp_path)
+    for index in range(3):
+        journal.prepare(
+            "action-1",
+            {"message_id": f"result-{index}"},
+            fingerprint=f"fingerprint-{index}",
+        )
+        journal.reject("action-1", error_code="HOST_RESULT_INVALID")
+    lease = SimpleNamespace(
+        action_message_id="action-1",
+        disposition="CONTINUE",
+        platform=HostPlatform.CLAUDE_CODE.value,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
+        lambda _: lease,
+    )
+
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [],
+    )
+    guard_active_native_tool_call(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "ae-run dev-loop --status --format json"},
+        },
+        project_root=tmp_path,
+        platform=HostPlatform.CLAUDE_CODE,
+    )
+
+
+def test_repairable_result_journal_does_not_block_same_action_driver(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import guard_active_native_tool_call
+    from auto_engineering.host.outcome_journal import OutcomeJournal
+
+    journal = OutcomeJournal(tmp_path)
+    journal.prepare("action-1", {"message_id": "result-1"}, fingerprint="fingerprint-1")
+    journal.reject("action-1", error_code="HOST_RESULT_INVALID")
+    lease = SimpleNamespace(
+        action_message_id="action-1",
+        disposition="CONTINUE",
+        platform=HostPlatform.CLAUDE_CODE.value,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
+        lambda _: lease,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [],
+    )
+
+    guard_active_native_tool_call(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "ae-run dev-loop --tick --result result.json"},
+        },
+        project_root=tmp_path,
+        platform=HostPlatform.CLAUDE_CODE,
+    )
+
+
+def test_unreadable_result_journal_blocks_same_action_driver(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_active_native_tool_call,
+    )
+
+    journal_file = tmp_path / ".ae-state/host-runtime/outcomes/action-1.json"
+    journal_file.parent.mkdir(parents=True)
+    journal_file.write_text("{", encoding="utf-8")
+    lease = SimpleNamespace(
+        action_message_id="action-1",
+        disposition="CONTINUE",
+        platform=HostPlatform.CLAUDE_CODE.value,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
+        lambda _: lease,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [],
+    )
+
+    with pytest.raises(
+        NativeLaunchGuardError, match="NATIVE_RESULT_REPAIR_STATE_INVALID"
+    ):
+        guard_active_native_tool_call(
+            {
+                "tool_name": "Bash",
+                "tool_input": {"command": "ae-run dev-loop --tick"},
             },
             project_root=tmp_path,
             platform=HostPlatform.CLAUDE_CODE,
@@ -1010,6 +1496,74 @@ def test_record_command_rejects_missing_identity_and_project_mismatch() -> None:
         )
 
 
+def test_record_command_rejects_native_handle_not_bound_to_observation() -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    worker["native_worker_handle"] = "native-observed-1"
+    command = (
+        "ae-run dev-loop --record-worker-outcome --worker-id developer-0 "
+        "--worker-status completed --native-worker-handle native-forged-2 "
+        "--native-result-file .ae-state/host-runtime/native-results/"
+        "action-developer-0-g1.json --project-root /tmp/project"
+    )
+
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_HANDLE_MISMATCH"):
+        validate_native_tool_call(
+            platform="codex",
+            tool_name="Bash",
+            tool_input={"command": command},
+            workers=[worker],
+            project_root=Path("/tmp/project"),
+        )
+
+
+def test_record_command_requires_observed_completed_status_and_handle() -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    command = (
+        "ae-run dev-loop --record-worker-outcome --worker-id developer-0 "
+        "--worker-status completed --native-worker-handle native-1 "
+        "--native-result-file .ae-state/host-runtime/native-results/"
+        "action-developer-0-g1.json --project-root /tmp/project"
+    )
+    args = {
+        "platform": "codex",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "project_root": Path("/tmp/project"),
+    }
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_OBSERVATION_MISSING"):
+        validate_native_tool_call(workers=[worker], **args)
+
+    worker.update(
+        native_worker_handle="native-1",
+        native_worker_status="failed",
+    )
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_STATUS_MISMATCH"):
+        validate_native_tool_call(workers=[worker], **args)
+
+    worker["native_worker_status"] = "completed"
+    validate_native_tool_call(workers=[worker], **args)
+
+    failed_without_observation = command.replace(
+        "--worker-status completed --native-worker-handle native-1",
+        "--worker-status failed --native-worker-handle invented-handle",
+    )
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_OBSERVATION_MISSING"):
+        validate_native_tool_call(
+            workers=[_worker_template()],
+            **{**args, "tool_input": {"command": failed_without_observation}},
+        )
+
+
 def test_record_command_requires_literal_paths_before_shell_expansion() -> None:
     from auto_engineering.host.native_launch_guard import (
         NativeLaunchGuardError,
@@ -1209,6 +1763,182 @@ def test_active_native_workers_maps_current_action_and_fails_closed(
     monkeypatch.setattr("auto_engineering.host.adapters.adapter_for", lambda _platform: InvalidWorkersAdapter())
     with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_TEMPLATE_UNAVAILABLE"):
         active_native_workers(project_root=tmp_path, platform=HostPlatform.CODEX)
+
+
+def test_active_native_workers_rejects_action_snapshot_not_matching_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from auto_engineering.engine.state import EngineState
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        active_native_workers,
+    )
+    from auto_engineering.loop.event_store import SQLiteEventStore
+    from auto_engineering.loop.events import LoopEvent, LoopEventType
+
+    state_root = tmp_path / ".ae-state"
+    state_root.mkdir()
+    action = {
+        "schema_version": "1.1",
+        "message_type": "action",
+        "message_id": "action-native-snapshot",
+        "thread_id": "thread-native-snapshot",
+        "tick": 0,
+        "stage": "architect",
+        "correlation_id": "thread-native-snapshot",
+        "project_root": str(tmp_path.resolve()),
+        "extensions": {},
+        "action": "architect",
+    }
+    state = EngineState(
+        thread_id=action["thread_id"],
+        requirement="拒绝未绑定规范事件流的宿主 Action",
+        current_stage="architect",
+    )
+    events = [
+        LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=0,
+            event_type=LoopEventType.LOOP_INITIALIZED,
+            payload={"state": state.to_dict()},
+            correlation_id=state.thread_id,
+        ),
+        LoopEvent.create(
+            thread_id=state.thread_id,
+            sequence=1,
+            event_type=LoopEventType.ACTION_ISSUED,
+            payload={"action": action},
+            correlation_id=state.thread_id,
+        ),
+    ]
+    with SQLiteEventStore(state_root / "events.db") as store:
+        store.commit_tick(events=events, state=state, action=action)
+        store._conn.execute(
+            "UPDATE action_snapshots SET action_json = ? WHERE thread_id = ?",
+            (
+                json.dumps({**action, "extensions": {"untrusted": True}}),
+                state.thread_id,
+            ),
+        )
+
+    lease = SimpleNamespace(
+        disposition="CONTINUE",
+        platform="codex",
+        thread_id=state.thread_id,
+        action_message_id=action["message_id"],
+        execution_generation=1,
+    )
+
+    class LeaseStore:
+        def __init__(self, _root: Path) -> None:
+            pass
+
+        def load(self) -> object:
+            return lease
+
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore", LeaseStore
+    )
+
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_ACTIVE_ACTION_UNAVAILABLE"):
+        active_native_workers(project_root=tmp_path, platform=HostPlatform.CODEX)
+
+
+def test_active_native_workers_binds_recorded_native_handle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_runtime import active_native_workers
+    from auto_engineering.host.runtime_driver import fencing_token_for
+    from auto_engineering.host.worker_observation import (
+        WorkerObservationRecord,
+        observation_relative_path,
+    )
+
+    state = tmp_path / ".ae-state"
+    state.mkdir()
+    (state / "events.db").touch()
+    action_id = "action-1"
+    worker_id = "developer-0"
+    generation = 2
+    fencing_token = "f" * 64
+    host_fencing_token = fencing_token_for(action_id, "session-1", generation)
+    assert host_fencing_token != fencing_token
+    lease = SimpleNamespace(
+        disposition="CONTINUE", platform="codex", thread_id="thread-1",
+        action_message_id=action_id, execution_generation=generation,
+        fencing_token=host_fencing_token,
+    )
+
+    class LeaseStore:
+        def __init__(self, _root: Path) -> None:
+            pass
+
+        def load(self) -> object:
+            return lease
+
+    class Events:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def load_action_snapshot(self, _thread_id: str) -> object:
+            return {"message_id": action_id, "project_root": str(tmp_path)}
+
+        def close(self) -> None:
+            pass
+
+    class Adapter:
+        capabilities = object()
+
+        def profile(self, **_kwargs: object) -> object:
+            return object()
+
+        def map_action(self, _action: object, *, profile: object) -> object:
+            return SimpleNamespace(payload={"host_execution": {
+                "workers": [{
+                    "worker_id": worker_id,
+                    "native_worker_handle": None,
+                    "execution_generation": generation,
+                    "fencing_token": fencing_token,
+                    "observation_path": str(observation_relative_path(
+                        action_id, worker_id, generation,
+                    )),
+                }],
+            }})
+
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore", LeaseStore,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.loop.event_store.SQLiteEventStore", Events,
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.adapters.adapter_for", lambda _platform: Adapter(),
+    )
+    record = WorkerObservationRecord(
+        schema_version="1.0",
+        action_message_id=action_id,
+        worker_id=worker_id,
+        execution_generation=generation,
+        fencing_token=fencing_token,
+        observed_at="2026-10-06T00:00:00+00:00",
+        native_status="completed",
+        wait_attempt=1,
+        owner_known=True,
+        native_worker_handle="native-observed-1",
+    )
+    path = tmp_path / observation_relative_path(action_id, worker_id, generation)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record.to_dict()), encoding="utf-8")
+
+    workers = active_native_workers(
+        project_root=tmp_path, platform=HostPlatform.CODEX,
+    )
+
+    assert workers is not None
+    assert workers[0]["native_worker_handle"] == "native-observed-1"
+    assert workers[0]["native_worker_status"] == "completed"
 
 
 def test_spawn_action_requires_lease_uses_event_store_without_checkpoint(

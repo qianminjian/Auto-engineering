@@ -95,6 +95,45 @@ def test_resolver_returns_setup_required_for_empty_project(tmp_path: Path) -> No
     )
 
 
+def test_python_profile_preserves_explicit_standard_library_test_command(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+    command = [
+        ".venv/bin/python", "-m", "unittest", "discover", "-s", "tests", "-v",
+    ]
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='stdlib-demo'\nversion='0.1.0'\n"
+        "requires-python='>=3.11'\ndependencies=[]\n"
+        "[tool.auto-engineering.commands]\n"
+        f"test={json.dumps(command)}\n",
+        encoding="utf-8",
+    )
+
+    result = ProjectProfileResolver((LocalProbeProvider(),)).resolve(tmp_path)
+
+    assert result.status is ResolutionStatus.RESOLVED
+    assert result.profile is not None
+    assert result.profile.commands["test"] == tuple(command)
+
+
+def test_python_profile_rejects_non_array_command_declarations(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='stdlib-demo'\nversion='0.1.0'\n"
+        "[tool.auto-engineering.commands]\ntest='python -m unittest'\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ProjectProfileError) as exc_info:
+        LocalProbeProvider().inspect(tmp_path)
+
+    assert exc_info.value.code is ProjectProfileErrorCode.PROJECT_COMMAND_UNVERIFIED
+
+
 def test_python_profile_does_not_type_check_an_empty_source_root(
     tmp_path: Path,
 ) -> None:
@@ -203,6 +242,39 @@ def test_local_probe_reads_node_entry_files_and_declared_scripts(tmp_path: Path)
         "package.json",
         "tsconfig.json",
     }
+
+
+@pytest.mark.parametrize(
+    ("version", "lockfile", "expected_missing"),
+    [
+        ("latest", None, True),
+        ("next", None, True),
+        ("*", None, True),
+        ("^4.7.0", None, False),
+        ("latest", "package-lock.json", False),
+        ("latest", "pnpm-lock.yaml", False),
+        ("latest", "yarn.lock", False),
+    ],
+)
+def test_unlocked_floating_node_dependency_requires_setup(
+    tmp_path: Path,
+    version: str,
+    lockfile: str | None,
+    expected_missing: bool,
+) -> None:
+    """Without a lockfile, Node dist-tags and wildcards are not reproducible."""
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": {"@vitejs/plugin-react": version}}),
+        encoding="utf-8",
+    )
+    if lockfile is not None:
+        (tmp_path / lockfile).write_text("lockfileVersion: 1\n", encoding="utf-8")
+
+    contribution = LocalProbeProvider().inspect(tmp_path)
+
+    assert (
+        "node_dependency_versions_unpinned" in contribution.missing_capabilities
+    ) is expected_missing
 
 
 def test_local_probe_keeps_node_commands_when_python_metadata_is_also_present(

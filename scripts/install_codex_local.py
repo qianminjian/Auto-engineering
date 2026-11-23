@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import os
@@ -31,6 +32,10 @@ _SUPPORT_PACKAGE = __package__ or ""
 _BUILD_RELEASE = importlib.import_module(
     f"{_SUPPORT_PACKAGE}.build_release" if _SUPPORT_PACKAGE else "build_release"
 )
+_RELEASE_ARCHIVE = importlib.import_module(
+    f"{_SUPPORT_PACKAGE}.release_archive"
+    if _SUPPORT_PACKAGE else "release_archive"
+)
 _INSTALL_ACCEPTANCE = importlib.import_module(
     f"{_SUPPORT_PACKAGE}.install_acceptance"
     if _SUPPORT_PACKAGE
@@ -39,6 +44,10 @@ _INSTALL_ACCEPTANCE = importlib.import_module(
 _release_content_digest = cast(
     Callable[[Path], str], vars(_BUILD_RELEASE)["_release_content_digest"]
 )
+_release_archive_content_digest = cast(
+    Callable[[tarfile.TarFile], str],
+    vars(_RELEASE_ARCHIVE)["release_archive_content_digest"],
+)
 build_archive = cast(
     Callable[[Path, Path], Path], vars(_BUILD_RELEASE)["build_archive"]
 )
@@ -46,10 +55,46 @@ _safe_extract_archive = cast(
     Callable[[tarfile.TarFile, Path], None],
     vars(_INSTALL_ACCEPTANCE)["_safe_extract_archive"],
 )
+_platform_command = cast(
+    Callable[..., list[str]],
+    vars(_INSTALL_ACCEPTANCE)["_command_for_platform"],
+)
+
+
+def _host_command(command: list[str]) -> list[str]:
+    """按当前系统启动随包提供的 POSIX 宿主入口。"""
+
+    return _platform_command(command, platform=sys.platform)
+
+
+def _runtime_python_path(runtime_root: Path) -> Path:
+    """返回 uv 在当前平台创建的虚拟环境解释器路径。"""
+
+    if sys.platform == "win32":
+        return runtime_root / "Scripts/python.exe"
+    return runtime_root / "bin/python"
 
 PLUGIN_ID = "auto-engineering@auto-engineering"
 MARKETPLACE_NAME = "auto-engineering"
+INSTALL_COMMAND_TIMEOUT_SECONDS = 120
 DEFAULT_MARKETPLACE_SOURCE = "qianminjian/Auto-engineering"
+MINIMUM_PYTHON_VERSION = (3, 12)
+
+
+def _python_version() -> tuple[int, int]:
+    return sys.version_info[:2]
+
+
+def _require_project_python(
+    parser: argparse.ArgumentParser,
+    *,
+    command: str,
+) -> None:
+    if _python_version() < MINIMUM_PYTHON_VERSION:
+        parser.error(
+            "安装器需要 Python 3.12 或更高版本；请使用 `"
+            f"{command}` 运行，避免在安装过程中途失败。"
+        )
 
 
 @dataclass(frozen=True)
@@ -87,6 +132,10 @@ def _seal_release_tree(root: Path) -> None:
         if path.is_dir():
             path.chmod(0o555)
     root.chmod(0o555)
+    for path in (*paths, root):
+        if path.stat().st_mode & 0o222:
+            relative = path.relative_to(root).as_posix() or "."
+            raise RuntimeError(f"安装制品封存后仍可写: {relative}")
 
 
 def _read_build_info(root: Path) -> StagedRelease:
@@ -101,6 +150,47 @@ def _read_build_info(root: Path) -> StagedRelease:
         build_id=identity["build_id"],
         content_sha256=identity["content_sha256"],
     )
+
+
+def _plugin_tree_digest(root: Path) -> str:
+    """计算插件目录实际文件内容摘要，拒绝符号链接逃逸。"""
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError("插件目录不可验证")
+    digest = hashlib.sha256()
+    ignored_parts = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+    files = sorted(root.rglob("*"))
+    for path in files:
+        if path.is_symlink():
+            raise RuntimeError("插件目录包含符号链接")
+        if (
+            not path.is_file()
+            or any(part in ignored_parts for part in path.relative_to(root).parts)
+            or path.name.endswith((".pyc", ".pyo"))
+            or path.name == ".DS_Store"
+        ):
+            continue
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        digest.update(relative)
+        digest.update(b"\0")
+        digest.update(b"x" if path.stat().st_mode & 0o111 else b"-")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def verify_installed_plugin_projection(
+    plugin_root: Path,
+    release: StagedRelease,
+) -> None:
+    """确保宿主加载的目录与候选 Release 内的插件投影逐文件一致。"""
+    candidate_root = release.root / "plugins/auto-engineering"
+    try:
+        candidate_digest = _plugin_tree_digest(candidate_root)
+        installed_digest = _plugin_tree_digest(plugin_root)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("插件 Build Identity 无法由实际文件验证") from exc
+    if candidate_digest != installed_digest:
+        raise RuntimeError("已安装插件内容与候选 Release Build Identity 不一致")
 
 
 def _verify_staged_release(root: Path) -> StagedRelease:
@@ -167,6 +257,8 @@ def stage_archive(
     source_archive = archive.expanduser().resolve()
     if not source_archive.is_file():
         raise FileNotFoundError(f"Release archive 不存在: {source_archive}")
+    with tarfile.open(source_archive, "r:gz") as package:
+        archive_digest = _release_archive_content_digest(package)
     destination_parent = staging_root.expanduser().resolve()
     if development_root is not None and _is_within(
         destination_parent, development_root.resolve()
@@ -180,17 +272,32 @@ def stage_archive(
         extracted.mkdir()
         with tarfile.open(source_archive, "r:gz") as package:
             _safe_extract_archive(package, extracted)
-        return _store_staged_release(extracted, destination_parent)
+        release = _store_staged_release(extracted, destination_parent)
+        if archive_digest != release.content_sha256:
+            raise RuntimeError("archive 内容摘要与 build-info.json 不一致")
+        return release
 
 
 def _default_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=INSTALL_COMMAND_TIMEOUT_SECONDS,
+    )
 
 
 def _run_required(
     runner: CommandRunner, command: list[str], *, allow_missing: bool = False
 ) -> None:
-    result = runner(command)
+    try:
+        result = runner(command)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Marketplace 命令超过 {INSTALL_COMMAND_TIMEOUT_SECONDS} 秒，已中止: "
+            f"{' '.join(command)}"
+        ) from exc
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
         normalized = detail.lower()
@@ -267,6 +374,7 @@ def _validate_codex_plugin_build(
             "Codex 已加载插件 Build Identity 与候选 Release 不一致: "
             f"expected={release.build_id}, actual={installed_release.build_id}"
         )
+    verify_installed_plugin_projection(plugin_root, release)
 
 
 def install_codex_marketplace(
@@ -344,7 +452,7 @@ def verify_codex_hook_wire_contract(
     hook_environment["PLUGIN_ROOT"] = str(plugin_root)
     try:
         result = subprocess.run(
-            [str(handler)],
+            _host_command([str(handler), "PreToolUse"]),
             cwd=project_root,
             env=hook_environment,
             input=json.dumps(payload),
@@ -379,6 +487,65 @@ def verify_codex_hook_wire_contract(
     ) != "deny":
         raise RuntimeError("Codex Hook 未返回有效的 PreToolUse deny Wire 响应")
 
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.runtime_driver import (
+        HostRunLease,
+        HostRunLeaseStore,
+        host_session_id_from_environ,
+    )
+
+    hook_environment["CODEX_THREAD_ID"] = "local-install-hook-verification"
+    hook_environment["CODEX_SESSION_ID"] = "local-install-hook-verification"
+    HostRunLeaseStore(project_root).save(HostRunLease(
+        schema_version="1.0",
+        thread_id="local-install-hook-verification",
+        action_message_id="local-install-active-action",
+        platform=HostPlatform.CODEX.value,
+        host_session_id=host_session_id_from_environ(
+            HostPlatform.CODEX, hook_environment,
+        ) or "",
+        build_id="local-install-hook-verification",
+        disposition="CONTINUE",
+        continuation_required=True,
+        yield_allowed=False,
+    ))
+    stop_payload = {
+        "hook_event_name": "Stop",
+        "cwd": str(project_root),
+        "session_id": hook_environment["CODEX_SESSION_ID"],
+        "stop_hook_active": False,
+    }
+    try:
+        stop_result = subprocess.run(
+            _host_command([str(handler), "Stop"]),
+            cwd=project_root,
+            env=hook_environment,
+            input=json.dumps(stop_payload),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("Codex Stop Hook Wire Contract 执行失败") from exc
+    if stop_result.returncode != 0:
+        raise RuntimeError(
+            "Codex Stop Hook Wire Contract 执行失败: "
+            f"{stop_result.stderr.strip() or stop_result.stdout.strip()}"
+        )
+    try:
+        stop_response = json.loads(stop_result.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Codex Stop Hook 未返回 JSON Wire 响应") from exc
+    if (
+        not isinstance(stop_response, dict)
+        or set(stop_response) != {"decision", "reason", "systemMessage"}
+        or stop_response.get("decision") != "block"
+        or not isinstance(stop_response.get("reason"), str)
+        or not stop_response["reason"].strip()
+    ):
+        raise RuntimeError("Codex Stop Hook 未返回有效的 continuation Wire 响应")
+
 
 def verify_codex_install(release: StagedRelease, development_root: Path) -> None:
     """运行真实 Codex 枚举和插件内 Python，形成安装后来源证明。"""
@@ -402,11 +569,14 @@ def verify_codex_install(release: StagedRelease, development_root: Path) -> None
     environment.pop("VIRTUAL_ENV", None)
     environment.pop("PYTHONPATH", None)
     environment["CODEX_THREAD_ID"] = "local-install-verification"
+    environment["CODEX_SESSION_ID"] = "local-install-verification"
     with tempfile.TemporaryDirectory(prefix="ae-install-verify-") as project:
         project_root = Path(project)
         (project_root / ".ae-state").mkdir()
         doctor = subprocess.run(
-            [str(plugin_root / "bin/ae-run"), "doctor", "--project-root", project],
+            _host_command([
+                str(plugin_root / "bin/ae-run"), "doctor", "--project-root", project,
+            ]),
             cwd=project_root,
             env=environment,
             capture_output=True,
@@ -423,7 +593,7 @@ def verify_codex_install(release: StagedRelease, development_root: Path) -> None
             environment=environment,
         )
         runtime_root = project_root / ".ae-state/.ae-runtime"
-        runtime_python = runtime_root / "bin/python"
+        runtime_python = _runtime_python_path(runtime_root)
         origin = subprocess.run(
             [
                 str(runtime_python),
@@ -474,6 +644,10 @@ def main() -> int:
     )
     parser.add_argument("--stage-only", action="store_true")
     args = parser.parse_args()
+    _require_project_python(
+        parser,
+        command="uv run python scripts/install_codex_local.py",
+    )
 
     if args.stage_only:
         release = (
@@ -485,7 +659,7 @@ def main() -> int:
             if args.archive is not None
             else stage_release(args.root, args.staging_root)
         )
-        payload = {
+        payload: dict[str, object] = {
             "status": "staged",
             "version": release.version,
             "build_id": release.build_id,
@@ -515,6 +689,11 @@ def main() -> int:
             "source": args.source,
             "ref": args.ref,
             "plugin": PLUGIN_ID,
+        }
+    if payload["status"] == "installed":
+        payload["hook_activation"] = {
+            "status": "not_verified",
+            "message": "Codex Hook 尚未验证启用；请在 Codex 输入 /hooks，审查并信任 Auto-Engineering 钩子。",
         }
     print(
         json.dumps(payload, ensure_ascii=False)

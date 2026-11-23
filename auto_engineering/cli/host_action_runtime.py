@@ -15,9 +15,16 @@ from auto_engineering.cli.host_action_identity import (
     bind_worker_execution_identity,
     resume_host_platform,  # noqa: F401
 )
+from auto_engineering.cli.host_action_lease_recovery import (
+    should_preserve_active_continue_lease,
+)
 from auto_engineering.cli.host_action_work_files import (
     ensure_action_work_file_parents,
     root_bound_path,
+)
+from auto_engineering.cli.host_worker_ownership import (
+    ExecutionOwnershipUncertainError,
+    execution_ownership_wait_action,
 )
 from auto_engineering.host.outcome_file import (
     OutcomeFileError,
@@ -89,11 +96,29 @@ def prepare_action_for_host(
 ) -> dict:
     """映射 Action，并为当前原生宿主会话原子记录执行义务。"""
 
-    action = bind_worker_execution_identity_fn(
-        action,
-        root,
-        include_failure_journal=include_failure_journal,
-    )
+    try:
+        action = bind_worker_execution_identity_fn(
+            action,
+            root,
+            include_failure_journal=include_failure_journal,
+        )
+    except ExecutionOwnershipUncertainError as exc:
+        waiting = execution_ownership_wait_action(action, exc)
+        use_compact = (
+            os.environ.get("AE_HOST_ACTION_VIEW", "").strip().lower() == "compact"
+            if compact_view is None
+            else compact_view
+        )
+        return compact_action(waiting, root) if use_compact else waiting
+    except ValueError as exc:
+        if not str(exc).startswith((
+            "HOST_STOP_REPORT_",
+            "HOST_WORKER_MANIFEST_INVALID:",
+        )):
+            raise
+        import click
+
+        raise click.ClickException(str(exc)) from exc
     mapped = map_action_fn(action)
     ensure_action_work_file_parents(mapped, root)
     host_execution = mapped.get("host_execution")
@@ -289,6 +314,11 @@ def prepare_action_for_host(
                                         else "attestation"
                                     )
                                 ),
+                                missing_fields=classification.missing_fields,
+                                artifact_refs=classification.artifact_refs,
+                                native_result_rejection=(
+                                    classification.native_result_rejection
+                                ),
                             )
     from auto_engineering.host import HostPlatform, detect_host
     from auto_engineering.host.runtime_driver import (
@@ -299,7 +329,9 @@ def prepare_action_for_host(
     )
 
     detection = detect_host()
-    session_id = host_session_id_from_environ(detection.platform)
+    session_id = host_session_id_from_environ(
+        detection.platform, project_root=root,
+    )
     extensions = mapped.get("extensions")
     ae = extensions.get("ae") if isinstance(extensions, Mapping) else None
     control = ae.get("execution_control") if isinstance(ae, Mapping) else None
@@ -311,6 +343,10 @@ def prepare_action_for_host(
         isinstance(control, Mapping)
         and control.get("disposition") == "TERMINAL"
     )
+    requires_resource_lease = (
+        isinstance(control, Mapping)
+        and control.get("disposition") == "WAIT_RESOURCE"
+    )
     if (
         detection.platform is not HostPlatform.UNKNOWN
         and session_id is None
@@ -321,7 +357,11 @@ def prepare_action_for_host(
     if (
         detection.platform is not HostPlatform.UNKNOWN
         and session_id is not None
-        and (requires_continuous_lease or requires_terminal_lease)
+        and (
+            requires_continuous_lease
+            or requires_terminal_lease
+            or requires_resource_lease
+        )
         and isinstance(mapped.get("message_id"), str)
     ):
         lease = HostRunLease.from_action(
@@ -335,18 +375,25 @@ def prepare_action_for_host(
         and session_id is not None
         and isinstance(mapped.get("message_id"), str)
     ):
-        # WAIT_USER/WAIT_RESOURCE/ERROR/HANDOFF 已允许宿主让出控制权；清掉
-        # 同一会话上一 Action 的 CONTINUE 租约，避免 Stop Hook 把正常等待
-        # 误报成“仍有必须继续执行的 Action”。不触碰其他会话的租约。
+        # WAIT_USER/ERROR/HANDOFF 通常允许宿主让出控制权；但错误投影可能仍绑定
+        # EventStore 中的同一 CONTINUE Action，所以清理前必须核验权威状态。
+        # WAIT_RESOURCE 保留自己的租约，供外层退出边界记录 owner 终止证明。
         lease_store = HostRunLeaseStore(root)
         previous_lease = lease_store.load()
-        if previous_lease is None or previous_lease.host_session_id == session_id:
+        preserve_active_continue_lease = should_preserve_active_continue_lease(
+            mapped,
+            root,
+            previous_lease,
+            session_id=session_id,
+            platform=detection.platform.value,
+        )
+        if not preserve_active_continue_lease and (
+            previous_lease is None or previous_lease.host_session_id == session_id
+        ):
             lease_store.clear()
     use_compact = (
         os.environ.get("AE_HOST_ACTION_VIEW", "").strip().lower() == "compact"
         if compact_view is None
         else compact_view
     )
-    if use_compact:
-        return compact_action(mapped, root)
-    return mapped
+    return compact_action(mapped, root) if use_compact else mapped

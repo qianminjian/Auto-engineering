@@ -40,6 +40,7 @@ FALLBACK_CHANNEL_EVENTS: dict[str, LoopEventType] = {
     "project_profile": LoopEventType.PROJECT_STATE_UPDATED,
     "project_profile_id": LoopEventType.PROJECT_STATE_UPDATED,
     "project_setup_failure_streak": LoopEventType.PROJECT_STATE_UPDATED,
+    "project_setup_last_failure_code": LoopEventType.PROJECT_STATE_UPDATED,
     "project_setup_failure_fingerprint": LoopEventType.PROJECT_STATE_UPDATED,
     "project_setup_baseline_files": LoopEventType.PROJECT_STATE_UPDATED,
     "project_anchor_baseline": LoopEventType.PROJECT_ANCHORS_WITNESSED,
@@ -93,6 +94,7 @@ class TickKernel:
         pending_events: Sequence[LoopEvent],
         result_message_id: str | None,
         result_causation_id: str | None,
+        result_hash: str | None = None,
     ) -> TickCommitCandidate:
         thread_id = current_state.thread_id
         sequence = next_sequence
@@ -121,12 +123,17 @@ class TickKernel:
                 {"state": current_state.to_dict()},
             )
         elif result_message_id is not None:
-            if previous_state is None or result_causation_id is None:
+            if (
+                previous_state is None
+                or result_causation_id is None
+                or result_hash is None
+            ):
                 raise ValueError("Result commit 缺少 previous_state 或 causation")
             append(
                 LoopEventType.RESULT_ACCEPTED,
                 {
                     "result_message_id": result_message_id,
+                    "result_hash": result_hash,
                 },
                 causation_id=result_causation_id,
             )

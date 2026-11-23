@@ -12,11 +12,12 @@ from auto_engineering.loop.project_setup_scope import (
     is_minimal_setup_source,
     is_minimal_setup_test,
     is_setup_safe_local_import,
+    project_setup_file_hashes,
     project_setup_files,
     project_setup_scope_violations,
-    project_setup_snapshot_files,
 )
 from auto_engineering.loop.project_setup_service import ProjectSetupService
+from auto_engineering.loop.project_setup_snapshot import project_setup_snapshot_files
 from auto_engineering.project_profile import (
     ProjectProfile,
     ProjectProfileResolution,
@@ -63,6 +64,9 @@ class TickProjectSetupMixin(ProjectSetupScopeOwner):
 
     def _project_setup_files(self) -> list[str]:
         return project_setup_files(self)
+
+    def _project_setup_file_hashes(self) -> dict[str, str]:
+        return project_setup_file_hashes(self)
 
     def _project_setup_snapshot_files(self, profile: ProjectProfile) -> list[str]:
         return project_setup_snapshot_files(self, profile)

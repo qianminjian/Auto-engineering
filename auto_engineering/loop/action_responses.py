@@ -9,6 +9,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+CORE_VERIFICATION_CHECKS = (
+    "design_coverage",
+    "system_deep_audit",
+    "project_gates",
+    "task_verification",
+)
+
 
 @dataclass
 class ActionDone:
@@ -59,36 +66,50 @@ def build_terminal_acceptance_summary(
             return state.get(name, default)
         return getattr(state, name, default) if state is not None else default
 
-    verified: list[str] = []
-    if design_coverage_ok:
-        verified.append("design_coverage")
-    if system_deep_audit_ok:
-        verified.append("system_deep_audit")
+    check_results = {
+        "design_coverage": design_coverage_ok,
+        "system_deep_audit": system_deep_audit_ok,
+    }
     gate_results = value("gate_results", {})
-    if isinstance(gate_results, Mapping) and gate_results and all(
+    check_results["project_gates"] = (
+        isinstance(gate_results, Mapping)
+        and bool(gate_results)
+        and all(
         isinstance(item, Mapping)
         and (item.get("not_applicable") is True or item.get("passed") is True)
         for item in gate_results.values()
-    ):
-        verified.append("project_gates")
+        )
+    )
     task_evidence = value("task_verification_evidence", {})
-    if isinstance(task_evidence, Mapping) and task_evidence:
-        verified.append("task_verification")
+    check_results["task_verification"] = (
+        isinstance(task_evidence, Mapping)
+        and bool(task_evidence)
+        and all(
+            isinstance(item, Mapping) and item.get("gate_passed") is True
+            for item in task_evidence.values()
+        )
+    )
 
-    unverified = ["product_business_acceptance"]
+    verified = [name for name in CORE_VERIFICATION_CHECKS if check_results[name]]
+    unverified = [name for name in CORE_VERIFICATION_CHECKS if not check_results[name]]
+    core_complete = not unverified and verdict == "GOAL_ACHIEVED"
     if verdict != "GOAL_ACHIEVED":
         unverified.insert(0, "core_completion")
-    total = len(verified) + len(unverified)
+    unverified.append("product_business_acceptance")
+
     return {
         "scope": "core",
         "status": (
             "core_verified_product_unverified"
-            if verdict == "GOAL_ACHIEVED"
+            if core_complete
             else "core_incomplete"
         ),
         "verified_checks": verified,
         "unverified_items": unverified,
-        "coverage": {"verified": len(verified), "total": total},
+        "coverage": {
+            "verified": len(verified),
+            "total": len(CORE_VERIFICATION_CHECKS),
+        },
         "release_eligible": False,
     }
 

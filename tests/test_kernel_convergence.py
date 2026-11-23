@@ -63,6 +63,7 @@ def test_result_commit_uses_bounded_delta_and_preserves_domain_event_order() -> 
         pending_events=(stage_event,),
         result_message_id="result-1",
         result_causation_id="action-1",
+        result_hash="a" * 64,
     )
 
     assert [event.event_type for event in candidate.events] == [
@@ -71,6 +72,7 @@ def test_result_commit_uses_bounded_delta_and_preserves_domain_event_order() -> 
         LoopEventType.STAGE_ADVANCED,
         LoopEventType.ACTION_ISSUED,
     ]
+    assert candidate.events[0].payload["result_hash"] == "a" * 64
     delta = candidate.events[1].to_dict()["payload"]["changes"]
     assert delta == {"tick": 2}
     assert len(delta) < len(current.to_dict())
@@ -93,6 +95,7 @@ def test_new_tick_never_emits_compatibility_state_delta() -> None:
         pending_events=(),
         result_message_id="result-1",
         result_causation_id="action-1",
+        result_hash="a" * 64,
     )
 
     assert LoopEventType.STATE_CHANNELS_CHANGED not in {
@@ -127,6 +130,7 @@ def test_runtime_revision_activation_has_deterministic_fallback_event() -> None:
         pending_events=(),
         result_message_id="result-1",
         result_causation_id="action-1",
+        result_hash="a" * 64,
     )
 
     runtime_events = [

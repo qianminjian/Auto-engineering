@@ -37,6 +37,43 @@ def tmp_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def _commit_initial_action(events, state, message_id: str) -> None:
+    """测试 EventStore 首个快照必须有对应的 ActionIssued 事实。"""
+    from auto_engineering.loop.events import LoopEvent, LoopEventType
+
+    action = {
+        "schema_version": "1.1",
+        "message_type": "action",
+        "message_id": message_id,
+        "thread_id": state.thread_id,
+        "tick": state.tick,
+        "stage": state.current_stage,
+        "correlation_id": state.thread_id,
+        "extensions": {},
+        "action": state.current_stage,
+    }
+    events.commit_tick(
+        events=[
+            LoopEvent.create(
+                thread_id=state.thread_id,
+                sequence=0,
+                event_type=LoopEventType.LOOP_INITIALIZED,
+                payload={"state": state.to_dict()},
+                correlation_id=state.thread_id,
+            ),
+            LoopEvent.create(
+                thread_id=state.thread_id,
+                sequence=1,
+                event_type=LoopEventType.ACTION_ISSUED,
+                payload={"action": action},
+                correlation_id=state.thread_id,
+            ),
+        ],
+        state=state,
+        action=action,
+    )
+
+
 # ============================================================
 # 7 字段 JSON 契约
 # ============================================================
@@ -178,11 +215,40 @@ def test_status_reports_corrupted_event_store_without_legacy_fallback(
     assert payload["thread_id"] == ""
 
 
+def test_status_reports_orphan_recovery_records_as_corruption(
+    tmp_cwd: Path,
+) -> None:
+    """孤立 Action 快照不能被 status 显示成普通空项目。"""
+
+    from auto_engineering.loop.event_store import SQLiteEventStore
+
+    event_db = tmp_cwd / ".ae-state" / "events.db"
+    event_db.parent.mkdir(parents=True)
+    with SQLiteEventStore(event_db) as store:
+        store._conn.execute(
+            "INSERT INTO action_snapshots "
+            "(thread_id, message_id, sequence, action_json, updated_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                "thread-orphan-status",
+                "action-orphan-status",
+                0,
+                "{}",
+                "2026-01-01T00:00:00+00:00",
+            ),
+        )
+
+    payload = _collect_status_json(tmp_cwd)
+
+    assert payload["error_code"] == "EVENT_STORE_UNAVAILABLE"
+    assert payload["recovery_required"] is True
+    assert payload["thread_id"] == ""
+
+
 def test_status_json_reads_event_store_projection(tmp_cwd: Path) -> None:
     """当前 status 必须读取事件投影，而不是只验证空状态路径。"""
     from auto_engineering.engine.state import EngineState
     from auto_engineering.loop.event_store import SQLiteEventStore
-    from auto_engineering.loop.events import LoopEvent, LoopEventType
 
     thread_id = "event-status-thread"
     state = EngineState(
@@ -191,21 +257,10 @@ def test_status_json_reads_event_store_projection(tmp_cwd: Path) -> None:
         current_stage="developer",
         total_majors=2,
     )
-    event = LoopEvent.create(
-        thread_id=thread_id,
-        sequence=0,
-        event_type=LoopEventType.LOOP_INITIALIZED,
-        payload={"state": state.to_dict()},
-        correlation_id=thread_id,
-    )
     ae_state = tmp_cwd / ".ae-state"
     ae_state.mkdir(exist_ok=True)
     with SQLiteEventStore(ae_state / "events.db") as events:
-        events.commit_tick(
-            events=[event],
-            state=state,
-            action={"thread_id": thread_id, "message_id": "event-status-action"},
-        )
+        _commit_initial_action(events, state, "event-status-action")
 
     payload = _collect_status_json(tmp_cwd)
     assert payload["thread_id"] == thread_id
@@ -229,35 +284,15 @@ def test_status_prefers_older_unfinished_thread_over_newer_terminal_thread(
             thread_id="unfinished-thread",
             current_stage="developer",
         )
-        events.commit_tick(
-            events=[LoopEvent.create(
-                thread_id=unfinished.thread_id,
-                sequence=0,
-                event_type=LoopEventType.LOOP_INITIALIZED,
-                payload={"state": unfinished.to_dict()},
-                correlation_id=unfinished.thread_id,
-            )],
-            state=unfinished,
-            action={"thread_id": unfinished.thread_id, "message_id": "action-old"},
-        )
+        _commit_initial_action(events, unfinished, "action-old")
         finished = EngineState(
             thread_id="finished-thread",
             current_stage="critic",
         )
-        events.commit_tick(
-            events=[LoopEvent.create(
-                thread_id=finished.thread_id,
-                sequence=0,
-                event_type=LoopEventType.LOOP_INITIALIZED,
-                payload={"state": finished.to_dict()},
-                correlation_id=finished.thread_id,
-            )],
-            state=finished,
-            action={"thread_id": finished.thread_id, "message_id": "action-new"},
-        )
+        _commit_initial_action(events, finished, "action-new")
         events.append([LoopEvent.create(
             thread_id=finished.thread_id,
-            sequence=1,
+            sequence=2,
             event_type=LoopEventType.LOOP_COMPLETED,
             payload={"status": "TERMINAL"},
             correlation_id=finished.thread_id,
@@ -278,27 +313,17 @@ def test_status_projects_terminal_event_and_usage_from_event_store(tmp_cwd: Path
     state_dir = tmp_cwd / ".ae-state"
     state_dir.mkdir(exist_ok=True)
     with SQLiteEventStore(state_dir / "events.db") as events:
-        events.commit_tick(
-            events=[LoopEvent.create(
-                thread_id=thread_id,
-                sequence=0,
-                event_type=LoopEventType.LOOP_INITIALIZED,
-                payload={"state": state.to_dict()},
-                correlation_id=thread_id,
-            )],
-            state=state,
-            action={"thread_id": thread_id, "message_id": "terminal-action"},
-        )
+        _commit_initial_action(events, state, "terminal-action")
         events.append([LoopEvent.create(
                 thread_id=thread_id,
-                sequence=1,
+                sequence=2,
                 event_type=LoopEventType.LOOP_COMPLETED,
                 payload={"status": "TERMINAL"},
                 correlation_id=thread_id,
         )])
         events.append([LoopEvent.create(
                 thread_id=thread_id,
-                sequence=2,
+                sequence=3,
                 event_type=LoopEventType.USAGE_RECORDED,
                 payload={"usage": {
                     "session_id": "session-1", "tick": 1, "stage": "critic",
@@ -320,7 +345,6 @@ def test_status_verbose_reads_progress_tree_from_event_projection(tmp_cwd: Path)
     from auto_engineering.engine.progress_tree import ProgressTree
     from auto_engineering.engine.state import EngineState
     from auto_engineering.loop.event_store import SQLiteEventStore
-    from auto_engineering.loop.events import LoopEvent, LoopEventType
 
     state = EngineState(thread_id="progress-thread", current_stage="developer")
     state.progress_tree_json = json.dumps(
@@ -333,23 +357,36 @@ def test_status_verbose_reads_progress_tree_from_event_projection(tmp_cwd: Path)
     state_dir = tmp_cwd / ".ae-state"
     state_dir.mkdir(exist_ok=True)
     with SQLiteEventStore(state_dir / "events.db") as events:
-        events.commit_tick(
-            events=[LoopEvent.create(
-                thread_id=state.thread_id,
-                sequence=0,
-                event_type=LoopEventType.LOOP_INITIALIZED,
-                payload={"state": state.to_dict()},
-                correlation_id=state.thread_id,
-            )],
-            state=state,
-            action={"thread_id": state.thread_id, "message_id": "progress-action"},
-        )
+        _commit_initial_action(events, state, "progress-action")
 
     from auto_engineering.cli.status import _load_progress_summary
 
     summary = _load_progress_summary(tmp_cwd)
     assert summary["total_tasks"] == 0
     assert summary["completion_pct"] == 0.0
+
+
+@pytest.mark.parametrize("progress_tree_json", ["[]", "{}"])
+def test_status_verbose_marks_corrupt_progress_tree_as_unavailable(
+    tmp_cwd: Path,
+    progress_tree_json: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from auto_engineering.engine.state import EngineState
+    from auto_engineering.loop.event_store import SQLiteEventStore
+
+    state = EngineState(thread_id="invalid-progress-thread", current_stage="developer")
+    state.progress_tree_json = progress_tree_json
+    state_dir = tmp_cwd / ".ae-state"
+    state_dir.mkdir(exist_ok=True)
+    with SQLiteEventStore(state_dir / "events.db") as events:
+        _commit_initial_action(events, state, "invalid-progress-action")
+
+    from auto_engineering.cli.status import _display_progress_tree, _load_progress_summary
+
+    assert _load_progress_summary(tmp_cwd)["error_code"] == "PROGRESS_TREE_INVALID"
+    _display_progress_tree(tmp_cwd)
+    assert "进度数据格式无效" in capsys.readouterr().out
 
 
 def test_status_verbose_handles_invalid_progress_projection(tmp_cwd: Path) -> None:

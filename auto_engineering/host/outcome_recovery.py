@@ -8,6 +8,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from auto_engineering.host.outcome_journal import (
+    OutcomeJournal,
+    OutcomeJournalTransitionError,
+)
+from auto_engineering.host.worker_artifact_repair import path_has_symlink_component
 from auto_engineering.host.worker_evidence import (
     HostEvidenceValidationError,
     _atomic_write_json,
@@ -56,13 +61,26 @@ class OutcomeRecoveryService:
             or not stage
         ):
             raise HostEvidenceValidationError(("ACTION_IDENTITY_INVALID",))
-        journal_path = (
-            self.project_root
-            / ".ae-state/host-runtime/outcomes"
-            / f"{message_id}.json"
-        )
+        try:
+            journal_path = OutcomeJournal(self.project_root).path_for(message_id)
+        except OutcomeJournalTransitionError as exc:
+            raise HostEvidenceValidationError(
+                ("ACTION_IDENTITY_INVALID",)
+            ) from exc
         journal = self.read_json(journal_path)
         if journal is None:
+            return None
+        if journal.get("status") not in {
+            "rejected",
+            "assembly_rejected",
+            "prepared",
+            "accepted",
+            "committed",
+            "worker_failed",
+            "protocol_failed",
+        }:
+            raise HostEvidenceValidationError(("OUTCOME_JOURNAL_STATUS_INVALID",))
+        if journal.get("status") in {"worker_failed", "protocol_failed"}:
             return None
         if journal.get("status") == "rejected":
             # Core 已拒绝候选 Result，但 Worker 事实仍是同一 Action 的权威事实；
@@ -96,12 +114,19 @@ class OutcomeRecoveryService:
         if journal.get("status") == "prepared" and not isinstance(
             journal.get("result"), dict
         ):
-            outcomes = journal.get("outcomes")
             if (
                 journal.get("schema_version") != "1.0"
                 or journal.get("action_message_id") != message_id
-                or not isinstance(outcomes, list)
             ):
+                raise HostEvidenceValidationError(
+                    ("OUTCOME_JOURNAL_PREPARED_INVALID",)
+                )
+            outcomes = self.authoritative_outcomes(
+                journal=journal,
+                action_message_id=message_id,
+                required=True,
+            )
+            if outcomes is None:
                 raise HostEvidenceValidationError(
                     ("OUTCOME_JOURNAL_PREPARED_INVALID",)
                 )
@@ -139,13 +164,10 @@ class OutcomeRecoveryService:
             raise HostEvidenceValidationError(
                 ("RESULT_OUTPUT_PATH_OUTSIDE_PROJECT",)
             )
-        _atomic_write_json(target, result)
+        if path_has_symlink_component(self.project_root, result_path):
+            raise HostEvidenceValidationError(("RESULT_OUTPUT_PATH_SYMLINK",))
+        outcomes_target: Path | None = None
         if outcomes_path is not None:
-            outcomes = journal.get("outcomes", [])
-            if not isinstance(outcomes, list):
-                raise HostEvidenceValidationError(
-                    ("OUTCOME_JOURNAL_OUTCOMES_INVALID",)
-                )
             outcomes_target = (
                 outcomes_path.resolve()
                 if outcomes_path.is_absolute()
@@ -158,6 +180,19 @@ class OutcomeRecoveryService:
                 raise HostEvidenceValidationError(
                     ("OUTCOMES_OUTPUT_PATH_OUTSIDE_PROJECT",)
                 )
+            if path_has_symlink_component(self.project_root, outcomes_path):
+                raise HostEvidenceValidationError(("OUTCOMES_OUTPUT_PATH_SYMLINK",))
+        outcomes = self.authoritative_outcomes(
+            journal=journal,
+            action_message_id=message_id,
+            required=True,
+        )
+        if outcomes is None:
+            raise HostEvidenceValidationError(
+                ("OUTCOME_JOURNAL_OUTCOMES_MISSING",)
+            )
+        _atomic_write_json(target, result)
+        if outcomes_target is not None:
             _atomic_write_json(outcomes_target, {"outcomes": outcomes})
         return dict(result)
 
@@ -175,6 +210,8 @@ class OutcomeRecoveryService:
             raise HostEvidenceValidationError(
                 ("OUTCOMES_OUTPUT_PATH_OUTSIDE_PROJECT",)
             )
+        if path_has_symlink_component(self.project_root, outcomes_path):
+            raise HostEvidenceValidationError(("OUTCOMES_OUTPUT_PATH_SYMLINK",))
         _atomic_write_json(target, {"outcomes": [dict(item) for item in outcomes]})
 
     @staticmethod
@@ -191,15 +228,36 @@ class OutcomeRecoveryService:
             )
         if not isinstance(raw, list):
             if required:
+                code = (
+                    "OUTCOME_JOURNAL_OUTCOMES_MISSING"
+                    if raw is None
+                    else "OUTCOME_JOURNAL_OUTCOMES_INVALID"
+                )
                 raise HostEvidenceValidationError(
-                    ("OUTCOME_JOURNAL_OUTCOMES_MISSING",)
+                    (code,)
                 )
             return None
         if any(not isinstance(item, Mapping) for item in raw):
             raise HostEvidenceValidationError(
                 ("OUTCOME_JOURNAL_OUTCOMES_INVALID",)
             )
+        schema_version = journal.get("schema_version")
         expected = journal.get("outcomes_fingerprint")
+        if schema_version not in {None, "1.0", "1.1"}:
+            raise HostEvidenceValidationError(
+                ("OUTCOME_JOURNAL_SCHEMA_VERSION_INVALID",)
+            )
+        if schema_version in {None, "1.1"} and not isinstance(expected, str):
+            error_code = (
+                "OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_MISSING"
+                if expected is None
+                else "OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_INVALID"
+            )
+            raise HostEvidenceValidationError((error_code,))
+        if expected is not None and not isinstance(expected, str):
+            raise HostEvidenceValidationError(
+                ("OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_INVALID",)
+            )
         if isinstance(expected, str):
             actual = hashlib.sha256(
                 _canonical_bytes({

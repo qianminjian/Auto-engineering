@@ -90,7 +90,11 @@ uv sync --extra openai
 ```json
 {
   "host": "codex",
-  "archive_smoke": {"status": "pass"},
+  "archive_smoke": {
+    "status": "pass",
+    "archive_sha256": "归档文件字节摘要",
+    "content_sha256": "归档内发布内容摘要"
+  },
   "product_install": {
     "status": "not_run",
     "reason": "需要在真实宿主产品内执行"

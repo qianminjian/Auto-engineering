@@ -16,10 +16,14 @@ if __package__:
         DEFAULT_MARKETPLACE_SOURCE,
         PLUGIN_ID,
         StagedRelease,
+        _host_command,
         _is_within,
+        _require_project_python,
+        _runtime_python_path,
         _seal_release_tree,
         stage_archive,
         stage_release,
+        verify_installed_plugin_projection,
         verify_runtime_paths,
     )
 else:
@@ -27,14 +31,19 @@ else:
         DEFAULT_MARKETPLACE_SOURCE,
         PLUGIN_ID,
         StagedRelease,
+        _host_command,
         _is_within,
+        _require_project_python,
+        _runtime_python_path,
         _seal_release_tree,
         stage_archive,
         stage_release,
+        verify_installed_plugin_projection,
         verify_runtime_paths,
     )
 
 MARKETPLACE_NAME = "auto-engineering"
+INSTALL_COMMAND_TIMEOUT_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -46,7 +55,13 @@ class CommandRunner:
 
 
 def _default_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=INSTALL_COMMAND_TIMEOUT_SECONDS,
+    )
 
 
 def _run_required(
@@ -55,7 +70,13 @@ def _run_required(
     *,
     allow_missing: bool = False,
 ) -> None:
-    result = runner(command)
+    try:
+        result = runner(command)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Marketplace 命令超过 {INSTALL_COMMAND_TIMEOUT_SECONDS} 秒，已中止: "
+            f"{' '.join(command)}"
+        ) from exc
     if result.returncode == 0:
         return
     detail = result.stderr.strip() or result.stdout.strip()
@@ -272,12 +293,14 @@ def verify_claude_install(release: StagedRelease, development_root: Path) -> Non
         raise RuntimeError("Claude 插件缺少有效 build-info.json") from exc
     if build_info.get("build_id") != release.build_id:
         raise RuntimeError("Claude 插件 Build Identity 与本次 Release 不一致")
+    verify_installed_plugin_projection(plugin_root, release)
 
     environment = os.environ.copy()
     for name in (
         "VIRTUAL_ENV",
         "PYTHONPATH",
         "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
         "CODEX_SANDBOX",
         "CODEX_CI",
         "CLAUDE_CODE_SESSION_ID",
@@ -290,7 +313,9 @@ def verify_claude_install(release: StagedRelease, development_root: Path) -> Non
         project_root = Path(project)
         (project_root / ".ae-state").mkdir()
         doctor = subprocess.run(
-            [str(plugin_root / "bin/ae-run"), "doctor", "--project-root", project],
+            _host_command([
+                str(plugin_root / "bin/ae-run"), "doctor", "--project-root", project,
+            ]),
             cwd=project_root,
             env=environment,
             capture_output=True,
@@ -302,7 +327,7 @@ def verify_claude_install(release: StagedRelease, development_root: Path) -> Non
             detail = doctor.stderr.strip() or doctor.stdout.strip()
             raise RuntimeError(f"Claude 独立运行时 doctor 失败: {detail}")
         runtime_root = project_root / ".ae-state/.ae-runtime"
-        runtime_python = runtime_root / "bin/python"
+        runtime_python = _runtime_python_path(runtime_root)
         origin = subprocess.run(
             [
                 str(runtime_python),
@@ -348,6 +373,10 @@ def main() -> int:
     )
     parser.add_argument("--stage-only", action="store_true")
     args = parser.parse_args()
+    _require_project_python(
+        parser,
+        command="uv run python scripts/install_claude_local.py",
+    )
 
     if args.stage_only:
         release = (

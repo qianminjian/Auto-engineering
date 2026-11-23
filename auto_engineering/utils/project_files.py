@@ -19,6 +19,7 @@ PROJECT_SCAN_SKIP_DIRS = frozenset(
         ".ae-state",
         ".ae-runtime",
         ".ae-plugin",
+        ".phase-execution",
         ".gitnexus",
         ".uv-cache",
         "dist",
@@ -54,9 +55,14 @@ def iter_project_files(
         followlinks=False,
     ):
         directories[:] = sorted(
-            name for name in directories if name not in excluded
+            name
+            for name in directories
+            if name not in excluded
+            and not name.endswith((".egg-info", ".dist-info"))
         )
         for name in sorted(files):
+            if name.endswith((".egg-info", ".dist-info")):
+                continue
             yield Path(directory) / name
 
 

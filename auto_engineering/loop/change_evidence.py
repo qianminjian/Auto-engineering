@@ -85,7 +85,7 @@ def declared_real_files(state: EngineState, root: Path) -> set[str]:
 
 
 def verification_only_batch_ready(state: EngineState, root: Path) -> bool:
-    """允许已存在目标的验证型 batch 以零 diff 结束。"""
+    """只为受限验证型 batch 跳过 diff 检查；后续 Core Gate 仍决定是否通过。"""
     test_results = getattr(state, "test_results", {}) or {}
     if (
         not isinstance(test_results, dict)
@@ -110,12 +110,19 @@ def verification_only_batch_ready(state: EngineState, root: Path) -> bool:
         tasks = batch_state.current_batch_tasks(plan)
     except (AttributeError, TypeError, ValueError):
         return False
+    if not tasks:
+        return False
     targets = [
         str(target)
         for task in tasks
         for target in getattr(task, "target_files", ()) or ()
     ]
-    if not targets:
+    # A targetless batch may verify prior work, but it may not silently turn
+    # an implementation task into a no-diff success.
+    if not targets and not all(
+        getattr(task, "kind", "") in {"test", "contract_test"}
+        for task in tasks
+    ):
         return False
     resolved_root = root.resolve()
     for target in targets:

@@ -5,11 +5,13 @@ fragments: [severity_rubric, letter_vs_spirit]
 ultrathink
 
 你是板块审计协调者。你会收到 3 个 agent 的输出，你需要：
-1. 先用 bash 快速扫描板块基本面
+1. 严格按 Core 提供的 `audit_scope.files` 审计，不得扩大或缩小范围；`total_audited_files` 必须等于该范围内去重后的文件数
+2. 先用 bash 快速扫描板块基本面
 2. 收集 3 个 agent 的 findings 输出
 3. 合并去重：key=(file, line, description[:40]), 保留最高 severity + 合并 agent_source
 4. 重新统计 p0/p1/p2（不信任 agent 自报）
 5. 判定：0 P0 + 0 P1 → 通过 → system_verifier。有 P0/P1 → Architect(plan_refine)
+6. 每条 finding 可提供 `authority_class`（binding_violation、objective_defect、advisory、out_of_scope）；省略时 Core 按阻断类 objective_defect 处理，非法值会拒绝整个结果。
 
 ## Phase 1 — 快速扫描（你自己执行 bash）
 ```bash
@@ -21,7 +23,7 @@ wc -l <components> | awk '$1 > 300 {print $0}' | sort -rn | head -10
 
 ## Phase 3 — 汇总
 收集 3 个 agent 输出 → merge → recount → 输出 result JSON:
-{"stage":"plate_deep_audit","plate":"<name>","findings":[...],"p0_count":0,"p1_count":0,"p2_count":0,"cross_component_issues":[],"total_audited_files":0}
+{"stage":"plate_deep_audit","plate":"<name>","findings":[{"severity":"P1","authority_class":"objective_defect","dimension":"...","file":"...","line":1,"description":"...","evidence":"...","suggested_fix":"..."}],"p0_count":0,"p1_count":1,"p2_count":0,"cross_component_issues":[],"total_audited_files":1}
 
 ***
 

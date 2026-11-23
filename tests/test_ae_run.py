@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.subprocess_env import build_test_subprocess_env
+
 
 def _copy_launcher(tmp_path: Path) -> Path:
     source = Path(__file__).parents[1] / "scripts" / "ae-run"
@@ -97,7 +99,7 @@ def _run(
     cache_dir: Path | None = None,
     env_overrides: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    environ = os.environ.copy()
+    environ = build_test_subprocess_env()
     # fake uv/ae 优先，但保留 Runner 依赖的 POSIX 基础命令（mkdir/read/sleep）。
     environ["PATH"] = os.pathsep.join((path, "/usr/bin", "/bin"))
     environ.pop("UV_CACHE_DIR", None)
@@ -196,10 +198,9 @@ def test_rejects_plugin_source_as_implicit_project_root(tmp_path: Path) -> None:
     result = subprocess.run(
         [str(launcher), "status"],
         cwd=tmp_path / "plugin",
-        env={
-            **os.environ,
+        env=build_test_subprocess_env({
             "PATH": os.pathsep.join((str(tmp_path / "bin"), "/usr/bin", "/bin")),
-        },
+        }),
         capture_output=True,
         text=True,
         check=False,
@@ -266,6 +267,39 @@ def test_print_runtime_root_uses_project_root_without_starting_uv(tmp_path: Path
 
     assert result.returncode == 0
     assert result.stdout.strip() == str(project / ".ae-state" / ".ae-runtime")
+
+
+@pytest.mark.parametrize(
+    ("shell_platform", "relative_runtime_python"),
+    [
+        ("MINGW64_NT-10.0", "Scripts/python.exe"),
+        ("Darwin", "bin/python"),
+    ],
+)
+def test_print_runtime_python_reports_platform_venv_path_without_bootstrap(
+    tmp_path: Path,
+    shell_platform: str,
+    relative_runtime_python: str,
+) -> None:
+    launcher = _copy_launcher(tmp_path)
+    fake_bin = tmp_path / "fake-bin"
+    _write_executable(fake_bin / "uname", shell_platform)
+    project = tmp_path / "project"
+    project.mkdir()
+
+    result = _run(
+        launcher,
+        str(fake_bin),
+        "--print-runtime-python",
+        "--project-root",
+        str(project),
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == str(
+        project / ".ae-state" / ".ae-runtime" / relative_runtime_python
+    )
+    assert not (project / ".ae-state").exists()
 
 
 def test_rejects_project_root_without_value(tmp_path: Path) -> None:
@@ -410,7 +444,7 @@ def test_host_adapter_propagates_runtime_bootstrap_failure_without_loop_state(
     shutil.copy2(root / "scripts/ae-host-run", host_adapter)
     host_adapter.chmod(0o755)
 
-    runner = tmp_path / "fake-ae-run"
+    runner = host_adapter.parent / "ae-run"
     runner.write_text(
         "#!/bin/sh\n"
         "printf '%s\\n' 'AE_RUNTIME_BOOTSTRAP_FAILED: network unavailable' >&2\n"
@@ -433,7 +467,6 @@ def test_host_adapter_propagates_runtime_bootstrap_failure_without_loop_state(
             "/bin/true",
         ],
         cwd=project,
-        env={**os.environ, "AE_HOST_RUNNER": str(runner)},
         capture_output=True,
         text=True,
         check=False,
@@ -467,6 +500,205 @@ def test_reuses_fingerprinted_project_runtime_without_uv_or_network(
 
     assert result.returncode == 0
     assert result.stdout == "runtime-ae:status"
+
+
+def test_windows_shell_bootstraps_and_reuses_native_scripts_runtime(
+    tmp_path: Path,
+) -> None:
+    launcher = _copy_launcher(tmp_path)
+    plugin = tmp_path / "plugin"
+    plugin.mkdir(exist_ok=True)
+    (plugin / "build-info.json").write_text(
+        '{"content_sha256":"windows-fingerprint"}\n', encoding="utf-8"
+    )
+    fake_bin = tmp_path / "fake-bin"
+    _write_executable(fake_bin / "uname", "MSYS_NT")
+    uv = fake_bin / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        "if [ \"${FAKE_UV_FAIL:-0}\" = 1 ]; then exit 99; fi\n"
+        "if [ \"$1\" = venv ]; then\n"
+        "  mkdir -p \"$UV_PROJECT_ENVIRONMENT/Scripts\"\n"
+        "  printf '#!/bin/sh\\nexit 0\\n' > \"$UV_PROJECT_ENVIRONMENT/Scripts/python.exe\"\n"
+        "  chmod +x \"$UV_PROJECT_ENVIRONMENT/Scripts/python.exe\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "mkdir -p \"$UV_PROJECT_ENVIRONMENT/Scripts\"\n"
+        "  printf '#!/bin/sh\\nprintf \\\"runtime-ae:%%s\\\" \\\"$*\\\"\\n' > "
+        "\"$UV_PROJECT_ENVIRONMENT/Scripts/ae.exe\"\n"
+        "chmod +x \"$UV_PROJECT_ENVIRONMENT/Scripts/ae.exe\"\n"
+        "printf 'uv-run:%s' \"$*\"\n"
+    )
+    uv.chmod(0o755)
+    project = tmp_path / "windows-project"
+    project.mkdir()
+
+    first = _run(
+        launcher,
+        str(fake_bin),
+        "--project-root",
+        str(project),
+        "status",
+    )
+    assert first.returncode == 0
+    assert first.stdout.startswith("uv-run:run ")
+    runtime = project / ".ae-state/.ae-runtime"
+    assert (runtime / "Scripts/python.exe").is_file()
+    assert (runtime / "Scripts/ae.exe").is_file()
+
+    second = _run(
+        launcher,
+        str(fake_bin),
+        "--project-root",
+        str(project),
+        "status",
+        env_overrides={"FAKE_UV_FAIL": "1"},
+    )
+    assert second.returncode == 0
+    assert second.stdout.startswith("runtime-ae:--project-root ")
+    assert second.stdout.endswith(" status")
+
+
+def test_required_build_id_rejects_runtime_mismatch_before_action(
+    tmp_path: Path,
+) -> None:
+    launcher = _copy_launcher(tmp_path)
+    plugin = tmp_path / "plugin"
+    plugin.mkdir(exist_ok=True)
+    content_sha = "a" * 64
+    (plugin / "build-info.json").write_text(
+        f'{{"version":"5.8.0","build_id":"candidate-build",'
+        f'"content_sha256":"{content_sha}"}}\n',
+        encoding="utf-8",
+    )
+    project_runtime = tmp_path / ".ae-state" / ".ae-runtime"
+    project_runtime_bin = project_runtime / "bin"
+    project_runtime_bin.mkdir(parents=True)
+    _write_executable(project_runtime_bin / "python", "runtime-python")
+    runtime_ae = project_runtime_bin / "ae"
+    runtime_ae.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "build-info" ]; then\n'
+        "  printf '%s\\n' '{\\\"build_id\\\":\\\"source-build\\\"}'\n"
+        "  exit 2\n"
+        "fi\n"
+        'printf "UNEXPECTED_ACTION:%s" "$*"\n',
+        encoding="utf-8",
+    )
+    runtime_ae.chmod(0o755)
+    (project_runtime / ".auto-engineering-runtime").write_text(
+        f"{plugin}\n{content_sha}\n", encoding="utf-8"
+    )
+
+    result = _run(
+        launcher,
+        str(tmp_path / "empty-bin"),
+        "dev-loop",
+        "--init",
+        "实现 X",
+        env_overrides={"AE_REQUIRED_BUILD_ID": "candidate-build"},
+    )
+
+    assert result.returncode == 75
+    assert result.stdout == ""
+    assert "AE_BUILD_IDENTITY_MISMATCH" in result.stderr
+
+
+def test_required_build_id_allows_matching_runtime_action(tmp_path: Path) -> None:
+    launcher = _copy_launcher(tmp_path)
+    plugin = tmp_path / "plugin"
+    plugin.mkdir(exist_ok=True)
+    content_sha = "b" * 64
+    (plugin / "build-info.json").write_text(
+        f'{{"version":"5.8.0","build_id":"candidate-build",'
+        f'"content_sha256":"{content_sha}"}}\n',
+        encoding="utf-8",
+    )
+    project_runtime = tmp_path / ".ae-state" / ".ae-runtime"
+    project_runtime_bin = project_runtime / "bin"
+    project_runtime_bin.mkdir(parents=True)
+    _write_executable(project_runtime_bin / "python", "runtime-python")
+    runtime_ae = project_runtime_bin / "ae"
+    runtime_ae.write_text(
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "build-info" ]; then\n'
+        '  [ "${2:-}" = "--expect-build-id" ] || exit 2\n'
+        '  [ "${3:-}" = "candidate-build" ] || exit 2\n'
+        "  exit 0\n"
+        "fi\n"
+        'printf "ACTION:%s" "$*"\n',
+        encoding="utf-8",
+    )
+    runtime_ae.chmod(0o755)
+    (project_runtime / ".auto-engineering-runtime").write_text(
+        f"{plugin}\n{content_sha}\n", encoding="utf-8"
+    )
+
+    result = _run(
+        launcher,
+        str(tmp_path / "empty-bin"),
+        "dev-loop",
+        "--init",
+        "实现 X",
+        env_overrides={"AE_REQUIRED_BUILD_ID": "candidate-build"},
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == "ACTION:dev-loop --init 实现 X"
+    assert result.stderr == ""
+
+
+def test_required_build_id_rejects_source_runner_before_creating_state(
+    tmp_path: Path,
+) -> None:
+    launcher = _copy_launcher(tmp_path)
+    bin_dir = tmp_path / "bin"
+    uv = bin_dir / "uv"
+    _write_fake_uv(uv, "UNEXPECTED_UV_INVOCATION")
+
+    result = _run(
+        launcher,
+        str(bin_dir),
+        "dev-loop",
+        "--init",
+        "实现 X",
+        env_overrides={"AE_REQUIRED_BUILD_ID": "candidate-build"},
+    )
+
+    assert result.returncode == 75
+    assert result.stdout == ""
+    assert "AE_BUILD_IDENTITY_MISMATCH" in result.stderr
+    assert not (tmp_path / ".ae-state").exists()
+
+
+def test_build_info_uses_release_root_with_fingerprinted_project_runtime(
+    tmp_path: Path,
+) -> None:
+    """运行时 wheel 不带根目录 build-info，身份查询必须绑定 Release 源码根。"""
+    launcher = _copy_launcher(tmp_path)
+    plugin = tmp_path / "plugin"
+    plugin.mkdir(exist_ok=True)
+    (plugin / "build-info.json").write_text(
+        '{"content_sha256":"fingerprint-1"}\n', encoding="utf-8"
+    )
+    project_runtime = tmp_path / ".ae-state" / ".ae-runtime"
+    project_runtime_bin = project_runtime / "bin"
+    project_runtime_bin.mkdir(parents=True)
+    _write_executable(project_runtime_bin / "python", "runtime-python")
+    runtime_ae = project_runtime_bin / "ae"
+    runtime_ae.write_text(
+        '#!/bin/sh\nprintf "%s|%s" "${PYTHONPATH:-}" "$*"\n',
+        encoding="utf-8",
+    )
+    runtime_ae.chmod(0o755)
+    (project_runtime / ".auto-engineering-runtime").write_text(
+        f"{plugin}\nfingerprint-1\n", encoding="utf-8"
+    )
+
+    result = _run(launcher, str(tmp_path / "empty-bin"), "build-info", "--format", "json")
+
+    assert result.returncode == 0
+    assert result.stdout == f"{plugin}|build-info --format json"
 
 
 def test_reuses_fingerprinted_project_runtime_for_host_module(
@@ -536,7 +768,7 @@ def test_bundled_entrypoint_rejects_mutable_venv_when_uv_unavailable(
     result = subprocess.run(
         [str(entrypoint), "status", "--format", "json"],
         cwd=target_project,
-        env={**os.environ, "PATH": "/usr/bin:/bin"},
+        env=build_test_subprocess_env({"PATH": "/usr/bin:/bin"}),
         capture_output=True,
         text=True,
         check=False,
@@ -569,7 +801,10 @@ def test_bundled_entrypoint_marks_host_from_installed_plugin_path(
 
     result = subprocess.run(
         [str(entrypoint), "status"],
-        env={**os.environ, "CODEX_THREAD_ID": "outer-codex"},
+        env=build_test_subprocess_env({
+            "CODEX_THREAD_ID": "outer-codex",
+            "CODEX_SESSION_ID": "outer-codex-session",
+        }),
         capture_output=True,
         text=True,
         check=False,
@@ -595,11 +830,11 @@ def test_bundled_entrypoint_prefers_claude_signal_for_staged_release(
 
     result = subprocess.run(
         [str(entrypoint), "status"],
-        env={
-            **os.environ,
+        env=build_test_subprocess_env({
             "CODEX_THREAD_ID": "outer-codex",
+            "CODEX_SESSION_ID": "outer-codex-session",
             "CLAUDE_CODE_ENTRYPOINT": "cli",
-        },
+        }),
         capture_output=True,
         text=True,
         check=False,
@@ -625,12 +860,12 @@ def test_bundled_entrypoint_prefers_claudecode_signal_over_outer_codex(
 
     result = subprocess.run(
         [str(entrypoint), "status"],
-        env={
-            **os.environ,
+        env=build_test_subprocess_env({
             "AE_HOST_PLATFORM": "codex",
             "CODEX_THREAD_ID": "outer-codex",
+            "CODEX_SESSION_ID": "outer-codex-session",
             "CLAUDECODE": "1",
-        },
+        }),
         capture_output=True,
         text=True,
         check=False,

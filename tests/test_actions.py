@@ -68,10 +68,63 @@ class TestActionDone:
         d = ActionDone(verdict="GOAL_ACHIEVED").to_dict()
         assert d["acceptance_summary"] == {
             "scope": "core",
-            "status": "core_verified_product_unverified",
+            "status": "core_incomplete",
             "verified_checks": [],
+            "unverified_items": [
+                "design_coverage", "system_deep_audit", "project_gates",
+                "task_verification", "product_business_acceptance",
+            ],
+            "coverage": {"verified": 0, "total": 4},
+            "release_eligible": False,
+        }
+
+    def test_done_summary_lists_missing_or_failed_core_evidence(self) -> None:
+        summary = action_responses.build_terminal_acceptance_summary(
+            {
+                "gate_results": {"tests": {"passed": False}},
+                "task_verification_evidence": {"task-1": {"gate_passed": False}},
+            },
+            verdict="GOAL_ACHIEVED",
+            design_coverage_ok=True,
+            system_deep_audit_ok=True,
+        )
+
+        assert summary == {
+            "scope": "core",
+            "status": "core_incomplete",
+            "verified_checks": ["design_coverage", "system_deep_audit"],
+            "unverified_items": [
+                "project_gates", "task_verification", "product_business_acceptance",
+            ],
+            "coverage": {"verified": 2, "total": 4},
+            "release_eligible": False,
+        }
+
+    def test_done_summary_marks_all_core_checks_only_with_complete_evidence(self) -> None:
+        summary = action_responses.build_terminal_acceptance_summary(
+            {
+                "gate_results": {
+                    "tests": {"passed": True},
+                    "lint": {"not_applicable": True},
+                },
+                "task_verification_evidence": {
+                    "task-1": {"gate_passed": True},
+                },
+            },
+            verdict="GOAL_ACHIEVED",
+            design_coverage_ok=True,
+            system_deep_audit_ok=True,
+        )
+
+        assert summary == {
+            "scope": "core",
+            "status": "core_verified_product_unverified",
+            "verified_checks": [
+                "design_coverage", "system_deep_audit", "project_gates",
+                "task_verification",
+            ],
             "unverified_items": ["product_business_acceptance"],
-            "coverage": {"verified": 0, "total": 1},
+            "coverage": {"verified": 4, "total": 4},
             "release_eligible": False,
         }
 

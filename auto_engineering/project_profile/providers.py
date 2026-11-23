@@ -19,6 +19,10 @@ from auto_engineering.project_profile.models import (
     ProjectProfileError,
     ProjectProfileErrorCode,
 )
+from auto_engineering.project_profile.node_dependencies import node_setup_capabilities
+from auto_engineering.project_profile.python_commands import (
+    declared_python_commands,
+)
 from auto_engineering.project_profile.python_packaging import (
     has_packaged_python_source,
     python_build_command,
@@ -93,6 +97,7 @@ class LocalProbeProvider:
         "Cargo.toml",
         "go.mod",
         "package-lock.json",
+        "npm-shrinkwrap.json",
         "package.json",
         "pnpm-lock.yaml",
         "pyproject.toml",
@@ -161,6 +166,7 @@ class LocalProbeProvider:
                     ProjectProfileErrorCode.PROJECT_PROFILE_INVALID,
                     "package.json 顶层必须为 object",
                 )
+            missing_capabilities.extend(node_setup_capabilities(package, entries))
             languages.append("typescript" if "tsconfig.json" in entries else "javascript")
             project_type = "web_application"
             package_manager = self._node_package_manager(entries)
@@ -238,6 +244,7 @@ class LocalProbeProvider:
                 python_roots,
             )
             missing_capabilities.extend(packaging_gaps)
+            commands.update(declared_python_commands(pyproject))
             tool = pyproject.get("tool")
             if isinstance(tool, dict) and isinstance(tool.get("pytest"), dict):
                 commands.setdefault("test", ("uv", "run", "python", "-m", "pytest"))

@@ -30,11 +30,17 @@ ultrathink
 1. 每 batch ≤5 个 task（一个 task = 创建/修改一个文件 + 对应测试）
 2. TDD 排序：测试 task 不得依赖对应实现 task；实现 task 通过 `depends_on` 指向
    对应测试 task。测试 task 只写测试文件，实现 task 只写实现文件；
+   每个 `test`/`contract_test` task 都必须被对应实现 task 的 `depends_on` 引用；
+   多项未关联时，Core 会一次列出全部缺失 task id。不同实现可分别依赖各自的测试组。
    `verification_targets` 只能指向 `kind=test|contract_test` 的 task。测试会导入
    目标实现时，测试 task 与对应实现 task 必须放在同一 batch（实现依赖测试，
    由 Developer 在该 batch 内按依赖顺序先建立测试再实现）；只有不导入未来实现的
    独立契约测试才可放在更早 batch。禁止把会导入未来 batch 实现的测试提前执行，
    否则 Core 会以 `ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID` 拒绝计划。
+   测试与它会导入的实现必须放在同一个 batch。正确结构：同一 batch 内先放 test，再放 implementation，且实现的 `depends_on`
+   指向测试 ID。例：`B<n>` 的 tasks 为 `B<n>-T1(test)`、
+   `B<n>-T2(implementation, depends_on=[B<n>-T1])`。若测试导入该实现，禁止拆成
+   “B1 放测试、B2 放实现”；那会让测试在实现存在前运行。
 3. 依赖方向：工具层 → Hook/API 层 → 简单组件 → 复杂组件 → 容器集成
 4. task id 全局唯一（B1-T1, B2-T1...），depends_on 精确到 task id
 5. `batch_title` 是可自由命名的人类可读聚合标题，不参与机器路由
@@ -89,11 +95,19 @@ ultrathink
       "tasks": [
         {
           "id": "B1-T1",
-          "description": "做什么（非仅文件名）",
-          "kind": "test|contract_test|implementation",
+          "description": "先编写覆盖目标行为的测试",
+          "kind": "test",
           "module_ref": "负责的设计模块或组件引用",
-          "file_targets": ["相对 project_root 的 POSIX 路径"],
+          "file_targets": ["tests/test_example.py"],
           "depends_on": []
+        },
+        {
+          "id": "B1-T2",
+          "description": "实现通过上述测试所需的行为",
+          "kind": "implementation",
+          "module_ref": "负责的设计模块或组件引用",
+          "file_targets": ["src/example.py"],
+          "depends_on": ["B1-T1"]
         }
       ]
     }
@@ -103,7 +117,7 @@ ultrathink
     "api-name": {"kind": "http", "path": "/api/example", "method": "POST", "request": {}, "response": {}, "status_codes": [200, 400]}
   },
   "obligations": [
-    {"id": "O1", "source_ref": "gap-1", "summary": "研究结论摘要", "implementation_targets": ["B1-T1"], "verification_targets": ["B1-T2"], "contract_refs": ["api-name"]}
+    {"id": "O1", "source_ref": "gap-1", "summary": "研究结论摘要", "implementation_targets": ["B1-T2"], "verification_targets": ["B1-T1"], "contract_refs": ["api-name"]}
   ]
 }
 
@@ -126,6 +140,28 @@ PLAN_REFINE 的历史 obligation 自动继承，不得重复提交历史 source_
 本轮新增 source_ref；没有新增来源时输出空数组。若已有 source_ref 需要绑定本轮新增 task 或
 contract，只能通过 `plan_patch.obligation_updates` 的 `add_implementation_targets`、
 `add_verification_targets`、`add_contract_refs` 增量追加，禁止复制或改写整条历史 obligation。
+
+若 `repair_contract.required_source_refs` 非空，不能把 `obligations` 留空。对其中每个新
+`source_ref`，必须逐字复制原值，并在本轮新增 batch 中各选一个真实的实现 task 和
+`test`/`contract_test` task 建立映射。输出形状如下（尖括号占位符必须替换为当前输入和
+`plan_patch.add_batches` 中真实值，不得原样输出）：
+
+```json
+{
+  "obligations": [{
+    "id": "本次义务的唯一 ID",
+    "source_ref": "<逐字复制 required_source_refs 中的一项>",
+    "summary": "说明该问题如何被修复",
+    "implementation_targets": ["<新增实现 task id>"],
+    "verification_targets": ["<新增 test/contract_test task id>"],
+    "contract_refs": []
+  }]
+}
+```
+
+每个必需 source_ref 都要有一条对应 obligation；实现和验证 task ID 必须存在于本次
+`plan_patch.add_batches`，且验证 task 的 kind 必须是 `test` 或 `contract_test`。不能用
+`obligation_updates` 代替本轮新义务；该字段只用于给历史 obligation 增加本轮目标。
 
 PLAN_RECONCILE 必须把 `reconcile_request.old_batch_plan` 中每个旧 task 恰好分类一次：
 `verified_completed` 需引用 Core 提供的 Gate/文件证据，`still_pending`、`superseded`、

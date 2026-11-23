@@ -66,16 +66,26 @@ def _collect_event_store_status(cwd: Path) -> dict | None:
     if not event_db.exists():
         return None
     try:
+        from auto_engineering.cli.reinitialization_recovery import (
+            find_pending_reinitialization_for_status,
+        )
         from auto_engineering.loop.event_store import SQLiteEventStore
 
         thread_id, _lease = _event_thread_context(cwd)
         if not thread_id:
             return None
         with SQLiteEventStore(event_db) as events:
-            state = events.load_projection(thread_id)
+            pending = find_pending_reinitialization_for_status(
+                events, events.current_thread(),
+            )
+            if pending is not None:
+                thread_id, state, _ = pending
+            else:
+                loaded_state = events.load_projection(thread_id)
+                if loaded_state is None:
+                    return None
+                state = loaded_state
             stream = events.load_stream(thread_id)
-        if state is None:
-            return None
         payload = {
             "thread_id": state.thread_id,
             "tick": state.tick,
@@ -106,6 +116,17 @@ def _collect_event_store_status(cwd: Path) -> dict | None:
         from auto_engineering.metrics.event_projection import project_event_metrics
 
         payload["event_metrics"] = project_event_metrics(stream)
+        if pending is not None:
+            payload["stage"] = "state_reconciliation"
+            payload["recovery_required"] = True
+            if pending[2].new_thread_id is None:
+                payload["error_code"] = "STATE_REINITIALIZATION_TARGET_UNRECOVERABLE"
+            else:
+                payload["next_operation"] = {
+                    "operation": "resume_active_action",
+                    "thread_id": thread_id,
+                    "argv": ["dev-loop", "--resume", thread_id],
+                }
         return payload
     except (OSError, sqlite3.Error, ValueError, TypeError):
         _logger.warning("EventStore status 读取失败；拒绝回退其他状态源", exc_info=True)
@@ -247,14 +268,26 @@ def _load_progress_summary(cwd: Path) -> dict:
         tree = ProgressTree.from_dict(json.loads(pt_json)) if pt_json else None
         if tree:
             return tree.summary()
-    except (ValueError, TypeError, json.JSONDecodeError, AttributeError):
-        pass
+    except (ValueError, TypeError, json.JSONDecodeError, AttributeError, KeyError) as exc:
+        _logger.warning(
+            "EventStore progress tree 数据无效 (%s)", type(exc).__name__
+        )
+        return {
+            "completion_pct": 0.0,
+            "total_tasks": 0,
+            "done_tasks": 0,
+            "node_count": 0,
+            "error_code": "PROGRESS_TREE_INVALID",
+        }
     return {"completion_pct": 0.0, "total_tasks": 0, "done_tasks": 0, "node_count": 0}
 
 
 def _display_progress_tree(cwd: Path) -> None:
     """显示 EventStore 投影中的进度摘要。"""
     summary = _load_progress_summary(cwd)
+    if summary.get("error_code") == "PROGRESS_TREE_INVALID":
+        click.echo("  进度数据格式无效，暂时无法显示")
+        return
     if summary["node_count"] == 0:
         click.echo("  (暂无进度数据)")
         return

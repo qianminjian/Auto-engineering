@@ -22,3 +22,21 @@ def map_bound_action_for_host(
             include_failure_journal=include_failure_journal,
         )
     )
+
+
+def map_finalizable_action_for_host(
+    action: dict, root: Path, map_bound_action_fn: Callable[..., dict]
+) -> dict:
+    """Finalize 遇到所有权不明的 Action 时返回稳定拒绝。"""
+    from auto_engineering.cli.host_worker_ownership import (
+        ExecutionOwnershipUncertainError,
+    )
+
+    try:
+        return map_bound_action_fn(
+            action, root, include_failure_journal=False
+        )
+    except ExecutionOwnershipUncertainError as exc:
+        import click
+
+        raise click.ClickException("HOST_ACTION_NOT_FINALIZABLE") from exc

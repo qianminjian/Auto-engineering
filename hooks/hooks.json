@@ -25,7 +25,6 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|TaskStop|Bash|Edit|Write|MultiEdit|Read",
         "hooks": [
           {
             "type": "command",
@@ -38,6 +37,17 @@
     "PostToolUse": [
       {
         "matcher": "Agent|Task|TaskOutput",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/post-tool.sh\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
         "hooks": [
           {
             "type": "command",

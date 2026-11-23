@@ -119,6 +119,47 @@ def test_optional_result_field_must_be_omitted_instead_of_null() -> None:
     assert any("strengths" in error and "list" in error for error in errors)
 
 
+def test_deep_audit_result_rejects_unknown_finding_authority_class() -> None:
+    errors = validate_result_format(
+        {
+            "stage": "system_deep_audit",
+            "findings": [{
+                "severity": "P0",
+                "authority_class": "typo",
+                "dimension": "architecture",
+                "file": "module.py",
+                "line": 10,
+                "description": "缺少状态校验",
+                "evidence": "非法状态可推进",
+                "suggested_fix": "补校验",
+            }],
+            "p0_count": 0,
+            "p1_count": 0,
+            "p2_count": 0,
+            "total_audited_files": 1,
+        },
+        "system_deep_audit",
+    )
+
+    assert any("authority_class" in error for error in errors)
+
+
+def test_deep_audit_result_rejects_non_object_findings() -> None:
+    errors = validate_result_format(
+        {
+            "stage": "system_deep_audit",
+            "findings": ["a P0 finding"],
+            "p0_count": 0,
+            "p1_count": 0,
+            "p2_count": 0,
+            "total_audited_files": 1,
+        },
+        "system_deep_audit",
+    )
+
+    assert any("finding" in error and "对象" in error for error in errors)
+
+
 # ── 快速 stub helper (复用 test_tick_orchestrator 模式, 无真实 LLM/子进程) ──
 
 
@@ -409,6 +450,31 @@ class TestActionRoundTrip:
             for section in action["context"]["design_sections"]
         )
         _action_validator.validate(action)
+
+    def test_real_gap_scan_instruction_separates_design_gaps_from_missing_work(
+        self, tmp_path,
+    ) -> None:
+        (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
+        design = tmp_path / "design.md"
+        design.write_text(
+            "## A1 Counter\n\n### A1.1 Contract\n\n"
+            "Implement `next_value(current, step)` and test strict input types.\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "counter-test"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / "src").mkdir()
+        o = _orchestrator()
+        o.project_root = tmp_path
+
+        action = o.init("按设计实现 Counter", design_doc_path=str(design))
+
+        instruction = action["instruction"]
+        assert "设计本身缺少必要接口、行为或验收约束" in instruction
+        assert "设计已明确的实现任务：缺源码/测试/配置不构成 Gap" in instruction
+        assert "section_findings" in instruction
 
     def test_real_project_setup_action_conforms_with_attempt_policy(self, tmp_path):
         o = _orchestrator()

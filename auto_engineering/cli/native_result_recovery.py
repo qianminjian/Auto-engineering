@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from auto_engineering.host.worker_artifact_repair import (
     bound_native_result_path_is_valid,
+    path_has_symlink_component,
 )
 from auto_engineering.host.worker_evidence import (
     HostEvidenceValidationError,
     _native_business_artifact,
 )
+from auto_engineering.host.worker_native_result_parser import load_native_worker_json
 
 
 def native_result_worker_ids(
@@ -60,6 +61,8 @@ def native_result_worker_ids(
             continue
         if not isinstance(native_ref, str) or not native_ref:
             continue
+        if path_has_symlink_component(root, native_ref):
+            continue
         if not bound_native_result_path_is_valid(
             action=action,
             template=worker,
@@ -71,7 +74,9 @@ def native_result_worker_ids(
         if native_path == root or root not in native_path.parents:
             continue
         try:
-            native_value = json.loads(native_path.read_text(encoding="utf-8"))
+            native_value = load_native_worker_json(
+                native_path.read_text(encoding="utf-8")
+            )
             native_status_value = (
                 native_value.get("status")
                 if isinstance(native_value, Mapping)
@@ -90,7 +95,6 @@ def native_result_worker_ids(
         except (
             OSError,
             UnicodeDecodeError,
-            json.JSONDecodeError,
             ValueError,
             HostEvidenceValidationError,
         ):

@@ -12,6 +12,8 @@ from auto_engineering.host.outcome_journal import (
     OutcomeJournal,
     OutcomeJournalTransitionError,
 )
+from auto_engineering.host.outcome_recovery import OutcomeRecoveryService
+from auto_engineering.host.worker_evidence import HostEvidenceValidationError
 
 
 def _result(action_id: str, *, suffix: str = "1") -> dict[str, object]:
@@ -31,6 +33,106 @@ def test_candidate_is_not_accepted_until_core_confirms(tmp_path: Path) -> None:
     assert record is not None
     assert record["status"] == "prepared"
     assert "accepted_result_message_id" not in record
+
+
+def test_core_cannot_accept_same_result_id_with_different_payload(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    prepared = _result("action-1")
+    journal.prepare("action-1", prepared, fingerprint="fp-1")
+
+    with pytest.raises(
+        OutcomeJournalTransitionError,
+        match="OUTCOME_RESULT_PAYLOAD_MISMATCH",
+    ):
+        journal.complete_from_core(
+            {**prepared, "causation_id": "action-1", "verdict": "PASS"},
+            {"action": "done"},
+        )
+
+    record = journal.load("action-1")
+    assert record is not None
+    assert record["status"] == "prepared"
+
+
+@pytest.mark.parametrize(
+    ("prepared_value", "submitted_value"),
+    [(True, 1), (1, 1.0)],
+)
+def test_core_candidate_binding_preserves_json_value_types(
+    tmp_path: Path,
+    prepared_value: object,
+    submitted_value: object,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    prepared = {**_result("action-1"), "flag": prepared_value}
+    submitted = {**prepared, "flag": submitted_value}
+    journal.prepare("action-1", prepared, fingerprint="fp-1")
+
+    with pytest.raises(
+        OutcomeJournalTransitionError,
+        match="OUTCOME_RESULT_PAYLOAD_MISMATCH",
+    ):
+        journal.complete_from_core(submitted, {"action": "done"})
+
+
+def test_corrupt_outcome_journal_raises_stable_error_with_decode_cause(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    path = journal.path_for("action-corrupt")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{", encoding="utf-8")
+
+    with pytest.raises(
+        OutcomeJournalTransitionError, match="OUTCOME_JOURNAL_INVALID"
+    ) as error:
+        journal.load("action-corrupt")
+
+    assert isinstance(error.value.__cause__, json.JSONDecodeError)
+
+
+def test_unreadable_outcome_journal_raises_stable_error_with_io_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    target = journal.path_for("action-unreadable")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{}", encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def fail_target(path: Path, *args: object, **kwargs: object) -> str:
+        if path == target:
+            raise PermissionError("unreadable journal")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_target)
+
+    with pytest.raises(
+        OutcomeJournalTransitionError, match="OUTCOME_JOURNAL_INVALID"
+    ) as error:
+        journal.load("action-unreadable")
+
+    assert isinstance(error.value.__cause__, PermissionError)
+
+
+def test_outcome_journal_rejects_directory_symlink_outside_project(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    journal_dir = project / ".ae-state/host-runtime/outcomes"
+    journal_dir.parent.mkdir(parents=True)
+    try:
+        journal_dir.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"目录符号链接不可用：{exc}")
+
+    with pytest.raises(OutcomeJournalTransitionError, match="ACTION_IDENTITY_INVALID"):
+        OutcomeJournal(project).path_for("action-1")
 
 
 def test_core_rejection_preserves_repairable_active_action(tmp_path: Path) -> None:
@@ -56,6 +158,110 @@ def test_core_rejection_preserves_repairable_active_action(tmp_path: Path) -> No
     assert repaired["status"] == "prepared"
     assert repaired["attempt"] == 2
     assert len(repaired["rejection_history"]) == 1
+
+
+def test_core_rejection_retains_safe_architect_topology_diagnostic(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    journal.prepare("action-1", _result("action-1"), fingerprint="fp-1")
+
+    journal.complete_from_core(
+        {**_result("action-1"), "causation_id": "action-1"},
+        {
+            "action": "error",
+            "error_code": "ARCHITECT_PLAN_INVALID",
+            "message": (
+                "Architect 计划无法初始化执行树: "
+                "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 普通测试任务 "
+                "B1-T1 引用了未来 batch 的实现 B2-T1"
+            ),
+            "violations": [],
+        },
+    )
+
+    rejected = journal.load("action-1")
+    assert rejected is not None
+    assert rejected["rejection"]["violations"] == [
+        "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID:test=B1-T1,implementation=B2-T1"
+    ]
+
+
+def test_core_rejection_retains_exact_ids_for_reversed_tdd_dependency(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    journal.prepare("action-1", _result("action-1"), fingerprint="fp-1")
+
+    journal.complete_from_core(
+        {**_result("action-1"), "causation_id": "action-1"},
+        {
+            "action": "error",
+            "error_code": "ARCHITECT_PLAN_INVALID",
+            "message": (
+                "Architect 计划无法初始化执行树: "
+                "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 测试任务 "
+                "B2-T2 不得依赖实现任务 B2-T1"
+            ),
+            "violations": [],
+        },
+    )
+
+    rejected = journal.load("action-1")
+    assert rejected is not None
+    assert rejected["rejection"]["violations"] == [
+        "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID:test=B2-T2,implementation=B2-T1"
+    ]
+
+
+def test_core_rejection_retains_missing_tdd_test_task_ids(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    journal.prepare("action-1", _result("action-1"), fingerprint="fp-1")
+
+    journal.complete_from_core(
+        {**_result("action-1"), "causation_id": "action-1"},
+        {
+            "action": "error",
+            "error_code": "ARCHITECT_PLAN_INVALID",
+            "message": (
+                "Architect 计划无法初始化执行树: "
+                "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID: 同模块测试任务均须"
+                "通过 depends_on 引用，缺失的测试任务 id：B2-T3"
+            ),
+            "violations": [],
+        },
+    )
+
+    rejected = journal.load("action-1")
+    assert rejected is not None
+    assert rejected["rejection"]["violations"] == [
+        "ARCHITECT_TEST_IMPLEMENTATION_ORDER_INVALID:missing_tests=B2-T3"
+    ]
+
+
+def test_core_rejection_retains_only_numeric_assurance_count_diagnostic(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    journal.prepare("action-1", _result("action-1"), fingerprint="fp-1")
+
+    journal.complete_from_core(
+        {**_result("action-1"), "causation_id": "action-1"},
+        {
+            "action": "error",
+            "error_code": "ASSURANCE_AUDIT_FILE_COUNT_MISMATCH",
+            "message": "审计文件数量不符：expected=5, reported=4。",
+            "violations": [],
+        },
+    )
+
+    rejected = journal.load("action-1")
+    assert rejected is not None
+    assert rejected["rejection"]["violations"] == [
+        "ASSURANCE_AUDIT_FILE_COUNT_MISMATCH:expected=5,reported=4"
+    ]
 
 
 def test_core_repair_transaction_becomes_bounded_after_three_attempts(
@@ -86,6 +292,48 @@ def test_core_repair_transaction_becomes_bounded_after_three_attempts(
             _result("action-1", suffix="4"),
             fingerprint="fp-4",
         )
+
+
+@pytest.mark.parametrize(
+    ("fingerprint", "expected_error"),
+    [
+        (None, "OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_MISSING"),
+        ([], "OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_INVALID"),
+        ("omit-schema", "OUTCOME_JOURNAL_OUTCOMES_FINGERPRINT_MISSING"),
+    ],
+)
+def test_schema_1_1_outcome_journal_requires_valid_outcomes_fingerprint(
+    fingerprint: object,
+    expected_error: str,
+) -> None:
+    journal: dict[str, object] = {
+        "action_message_id": "action-1",
+        "outcomes": [{"worker_id": "worker-1", "status": "completed"}],
+    }
+    if fingerprint != "omit-schema":
+        journal["schema_version"] = "1.1"
+    if fingerprint is not None and fingerprint != "omit-schema":
+        journal["outcomes_fingerprint"] = fingerprint
+
+    with pytest.raises(HostEvidenceValidationError, match=expected_error):
+        OutcomeRecoveryService.authoritative_outcomes(
+            journal=journal,
+            action_message_id="action-1",
+            required=True,
+        )
+
+
+def test_schema_1_0_outcome_journal_keeps_legacy_fingerprint_compatibility() -> None:
+    outcomes = [{"worker_id": "worker-1", "status": "completed"}]
+    assert OutcomeRecoveryService.authoritative_outcomes(
+        journal={
+            "schema_version": "1.0",
+            "action_message_id": "action-1",
+            "outcomes": outcomes,
+        },
+        action_message_id="action-1",
+        required=True,
+    ) == outcomes
 
 
 def test_assembly_rejection_starts_repair_transaction_before_result_exists(

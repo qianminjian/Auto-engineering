@@ -74,13 +74,16 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--timeout=60", "-p no:cacheprovider"]
+markers = [
+    "loop_scenario(id, level, evidence): binds a critical scenario to passing tests and evidence IDs",
+]
 
 [tool.coverage.run]
 patch = ["subprocess"]
 
 [tool.auto-engineering.baseline]
-passed = 3021
-skipped = 1
+passed = 3902
+skipped = 5
 
 [build-system]
 requires = ["hatchling"]

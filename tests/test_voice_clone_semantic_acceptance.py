@@ -13,7 +13,10 @@ import pytest
 from auto_engineering.engine.state import EngineState
 from auto_engineering.host import HostPlatform
 from auto_engineering.host.execution_assembler import HostExecutionAssembler
-from auto_engineering.host.outcome_journal import OutcomeJournal
+from auto_engineering.host.outcome_journal import (
+    OutcomeJournal,
+    OutcomeJournalTransitionError,
+)
 from auto_engineering.loop.action_builder import ActionBuilder
 from auto_engineering.loop.design_decision_ledger import (
     DesignDecisionError,
@@ -245,9 +248,13 @@ def test_voice_clone_golden_reaches_done_through_real_core(
                 }
                 rejected = core.tick_dict(corrupted)
                 assert rejected["action"] == "error"
-                assert OutcomeJournal(tmp_path).complete_from_core(
-                    corrupted, rejected
-                ) is True
+                with pytest.raises(
+                    OutcomeJournalTransitionError,
+                    match="OUTCOME_RESULT_PAYLOAD_MISMATCH",
+                ):
+                    OutcomeJournal(tmp_path).complete_from_core(corrupted, rejected)
+                prepared = OutcomeJournal(tmp_path).load(action["message_id"])
+                assert prepared is not None and prepared["status"] == "prepared"
                 result_repairs += 1
                 # 模拟宿主进程在拒绝后重建；同一 Action 和语义结果必须可恢复。
                 gap_result = HostExecutionAssembler(tmp_path).finalize(

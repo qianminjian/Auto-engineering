@@ -169,9 +169,9 @@ def test_release_workflow_uses_validated_builder_without_swallowing_errors() -> 
 def test_ci_has_independent_claude_and_codex_contract_matrix() -> None:
     content = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
 
-    assert content.count("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1") == 2
-    assert content.count("astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9") == 2
-    assert content.count("enable-cache: false") == 2
+    assert content.count("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1") == 3
+    assert content.count("astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9") == 3
+    assert content.count("enable-cache: false") == 3
     assert "host-contract:" in content
     assert "host: claude-code" in content
     assert "host: codex" in content
@@ -179,7 +179,11 @@ def test_ci_has_independent_claude_and_codex_contract_matrix() -> None:
     assert "scripts/install_acceptance.py" in content
     assert '--wheel-cache "$(uv cache dir)"' in content
     assert "scripts/sync_agent_instructions.py --check" in content
-    assert content.count("uv sync --frozen --extra dev --extra otel") == 2
+    assert content.count("uv sync --frozen --extra dev --extra otel") == 3
+    assert "windows-runtime-contract:" in content
+    assert "tests/test_windows_runtime.py" in content
+    assert "tests/test_lease_lock.py" in content
+    assert "windows-latest" in content
     assert "macos-latest" in content
     acceptance = (ROOT / "scripts" / "install_acceptance.py").read_text()
     assert "check_host_package" in acceptance
@@ -189,10 +193,46 @@ def test_release_includes_install_acceptance_runner() -> None:
     from scripts.build_release import REQUIRED_PATHS
 
     assert Path("scripts/install_acceptance.py") in REQUIRED_PATHS
+    assert Path("scripts/host_cli_signature.py") in REQUIRED_PATHS
+    assert Path("scripts/installation_registry.py") in REQUIRED_PATHS
     assert Path("scripts/collect_product_evidence.py") in REQUIRED_PATHS
     assert Path("scripts/generate_business_evidence.py") in REQUIRED_PATHS
+    assert Path("scripts/business_gate_contract.py") in REQUIRED_PATHS
+    assert Path("scripts/event_store_paths.py") in REQUIRED_PATHS
+    assert Path("scripts/canary_recovery.py") in REQUIRED_PATHS
     assert Path("bin/ae-run") in REQUIRED_PATHS
     assert Path("uv.lock") in REQUIRED_PATHS
+
+
+def test_packaged_product_acceptance_imports_all_local_modules(
+    tmp_path: Path,
+) -> None:
+    from scripts.build_release import build_archive
+    from scripts.install_acceptance import _safe_extract_archive
+
+    archive = tmp_path / "product-acceptance.tar.gz"
+    build_archive(ROOT, archive)
+    with tarfile.open(archive, "r:gz") as package:
+        _safe_extract_archive(package, tmp_path)
+
+    plugin_root = tmp_path / "plugins/auto-engineering"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(plugin_root / "scripts/product_acceptance.py"),
+            "--help",
+        ],
+        cwd=plugin_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "--evidence" in result.stdout
 
 
 def test_host_package_rejects_retired_runtime_surface(tmp_path: Path) -> None:
@@ -229,6 +269,44 @@ def test_current_host_packages_have_no_retired_runtime_surface() -> None:
 
     assert check_host_package(ROOT, "claude-code") == []
     assert check_host_package(ROOT, "codex") == []
+
+
+def test_claude_release_rejects_missing_agent_result_hook(tmp_path: Path) -> None:
+    from scripts.check_host_package import check_host_package
+
+    (tmp_path / ".claude-plugin").mkdir()
+    (tmp_path / ".claude-plugin/plugin.json").write_text(
+        json.dumps({"name": "auto-engineering"}), encoding="utf-8"
+    )
+    for relative, content in (
+        ("CLAUDE.md", "rules"),
+        ("commands/dev-loop.md", "ae-run"),
+        ("hooks/pre-tool.sh", "#!/bin/sh\n"),
+        ("hooks/stop.sh", "#!/bin/sh\n"),
+        ("hooks/post-tool.sh", "#!/bin/sh\n"),
+        ("bin/ae-run", "#!/bin/sh\n"),
+        ("scripts/ae-run", "#!/bin/sh\n"),
+        ("scripts/ae-host-run", "#!/bin/sh\n"),
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    hooks = {
+        "hooks": {
+            "Stop": [{"hooks": [{"command": "hooks/stop.sh"}]}],
+            "SessionEnd": [{"hooks": [{"command": "hooks/stop.sh"}]}],
+            "StopFailure": [{"hooks": [{"command": "hooks/stop.sh"}]}],
+            "PreToolUse": [{"hooks": [{"command": "hooks/pre-tool.sh"}]}],
+            "SubagentStop": [{"hooks": [{"command": "hooks/post-tool.sh"}]}],
+        }
+    }
+    (tmp_path / "hooks/hooks.json").write_text(
+        json.dumps(hooks), encoding="utf-8"
+    )
+
+    errors = check_host_package(tmp_path, "claude-code")
+
+    assert any("PostToolUse" in error for error in errors)
 
 
 def test_host_package_rejects_retired_nested_plugin_surface(tmp_path: Path) -> None:

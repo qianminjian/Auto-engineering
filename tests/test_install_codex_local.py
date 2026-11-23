@@ -25,6 +25,8 @@ from scripts.install_codex_local import (
     verify_codex_hook_wire_contract,
     verify_runtime_paths,
 )
+from tests.release_archive_fixtures import rewrite_archive_members
+from tests.subprocess_env import build_test_subprocess_env
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -45,11 +47,31 @@ def test_sealed_release_is_read_only(tmp_path: Path) -> None:
     assert stat.S_IMODE(launcher.stat().st_mode) == 0o555
 
 
+def test_seal_release_rejects_tree_that_remains_writable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = tmp_path / "release"
+    plugin = release / "plugins" / "auto-engineering"
+    plugin.mkdir(parents=True)
+    (plugin / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    original_chmod = Path.chmod
+
+    def ignore_chmod(path: Path, mode: int, *, follow_symlinks: bool = True) -> None:
+        if path == release:
+            return
+        original_chmod(path, mode, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "chmod", ignore_chmod)
+
+    with pytest.raises(RuntimeError, match="封存后仍可写"):
+        _seal_release_tree(release)
+
+
 def test_direct_script_entrypoint_loads_without_repository_pythonpath(
     tmp_path: Path,
 ) -> None:
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
+    environment = build_test_subprocess_env()
     result = subprocess.run(
         [sys.executable, "-S", str(ROOT / "scripts/install_codex_local.py"), "--help"],
         cwd=tmp_path,
@@ -62,6 +84,63 @@ def test_direct_script_entrypoint_loads_without_repository_pythonpath(
     assert result.returncode == 0, result.stderr
     assert "--staging-root" in result.stdout
     assert "--archive" in result.stdout
+
+
+def test_install_rejects_unsupported_python_before_staging(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        install_codex_local,
+        "_python_version",
+        lambda: (3, 9),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        install_codex_local,
+        "stage_archive",
+        lambda *_args, **_kwargs: pytest.fail("must reject before staging"),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["install_codex_local.py", "--archive", "/tmp/not-read.tar.gz"],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        install_codex_local.main()
+
+    message = capsys.readouterr().err
+    assert error.value.code == 2
+    assert "Python 3.12" in message
+    assert "uv run python" in message
+
+
+def test_marketplace_command_timeout_is_reported() -> None:
+    command = ["codex", "plugin", "marketplace", "add", "fixture"]
+
+    def timed_out(received: list[str]) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(received, timeout=120)
+
+    with pytest.raises(RuntimeError, match="超过 120 秒"):
+        install_codex_local._run_required(CommandRunner(timed_out), command)
+
+
+def test_marketplace_default_runner_uses_bounded_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["command"] = command
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(install_codex_local.subprocess, "run", fake_run)
+
+    install_codex_local._default_runner(["codex", "plugin", "list"])
+
+    assert captured["timeout"] == 120
 
 
 def _minimal_release(root: Path) -> None:
@@ -111,6 +190,25 @@ def test_stage_archive_preserves_content_addressed_build_identity(
     assert (release.root / "plugins/auto-engineering/build-info.json").is_file()
 
 
+def test_stage_archive_rejects_tampered_plugin_projection_before_staging(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "release.tar.gz"
+    build_archive(ROOT, archive)
+    tampered = tmp_path / "tampered.tar.gz"
+    rewrite_archive_members(
+        archive,
+        tampered,
+        ("plugins/auto-engineering/scripts/install_acceptance.py",),
+    )
+    staging = tmp_path / "staging"
+
+    with pytest.raises(ValueError, match="CANDIDATE_PLUGIN_PROJECTION_MISMATCH"):
+        stage_archive(tampered, staging)
+
+    assert not staging.exists()
+
+
 def test_stage_archive_reuses_release_won_by_concurrent_installer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -137,6 +235,7 @@ def test_stage_archive_reuses_release_won_by_concurrent_installer(
 def test_archive_cli_installs_and_verifies_exact_release(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     archive = tmp_path / "release.tar.gz"
     archive.write_bytes(b"archive")
@@ -190,6 +289,11 @@ def test_archive_cli_installs_and_verifies_exact_release(
         ("install", staged.root, tmp_path / "source"),
         ("verify", staged.root, tmp_path / "source"),
     ]
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["hook_activation"] == {
+        "status": "not_verified",
+        "message": "Codex Hook 尚未验证启用；请在 Codex 输入 /hooks，审查并信任 Auto-Engineering 钩子。",
+    }
 
 
 def test_install_registers_only_staged_marketplace(tmp_path: Path) -> None:
@@ -389,3 +493,106 @@ def test_codex_install_rejects_loaded_plugin_with_different_build_identity(
             release,
             development_root,
         )
+
+
+def test_codex_plugin_verification_rejects_modified_installed_file(
+    tmp_path: Path,
+) -> None:
+    release_root = tmp_path / "candidate"
+    candidate_plugin = release_root / "plugins/auto-engineering"
+    installed_plugin = tmp_path / "installed/auto-engineering"
+    build_id = "5.8.0-rc.5+sha256.aaaaaaaaaaaaaaaa"
+    build_info = json.dumps({
+        "version": "5.8.0-rc.5",
+        "build_id": build_id,
+        "content_sha256": "a" * 64,
+    })
+    for root in (candidate_plugin, installed_plugin):
+        (root / "auto_engineering").mkdir(parents=True)
+        (root / "build-info.json").write_text(build_info, encoding="utf-8")
+        (root / "auto_engineering/__init__.py").write_text(
+            "__version__ = 'candidate'\n", encoding="utf-8"
+        )
+    (installed_plugin / "auto_engineering/__init__.py").write_text(
+        "__version__ = 'modified'\n", encoding="utf-8"
+    )
+    release = StagedRelease(
+        root=release_root,
+        version="5.8.0-rc.5",
+        build_id=build_id,
+        content_sha256="a" * 64,
+    )
+    plugin_list = json.dumps({
+        "installed": [{
+            "pluginId": install_codex_local.PLUGIN_ID,
+            "source": {"source": "local", "path": str(installed_plugin)},
+        }],
+    })
+
+    with pytest.raises(RuntimeError, match="Build Identity"):
+        install_codex_local._validate_codex_plugin_build(plugin_list, release)
+
+
+def test_windows_install_verification_wraps_posix_entrypoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = tmp_path / "plugin/bin/ae-run"
+    runner.parent.mkdir(parents=True)
+    runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr(install_codex_local.sys, "platform", "win32")
+    monkeypatch.setattr(
+        install_codex_local._INSTALL_ACCEPTANCE.shutil,
+        "which",
+        lambda _: "C:/Git/bin/sh.exe",
+    )
+
+    command = install_codex_local._host_command([str(runner), "doctor"])
+
+    assert command == ["C:/Git/bin/sh.exe", str(runner), "doctor"]
+
+
+def test_runtime_python_path_uses_windows_venv_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(install_codex_local.sys, "platform", "win32")
+
+    assert install_codex_local._runtime_python_path(tmp_path / "runtime") == (
+        tmp_path / "runtime/Scripts/python.exe"
+    )
+
+
+def test_codex_plugin_verification_rejects_changed_executable_mode(
+    tmp_path: Path,
+) -> None:
+    release_root = tmp_path / "candidate"
+    candidate_plugin = release_root / "plugins/auto-engineering"
+    installed_plugin = tmp_path / "installed/auto-engineering"
+    build_id = "5.8.0-rc.5+sha256.aaaaaaaaaaaaaaaa"
+    build_info = json.dumps({
+        "version": "5.8.0-rc.5",
+        "build_id": build_id,
+        "content_sha256": "a" * 64,
+    })
+    for root in (candidate_plugin, installed_plugin):
+        (root / "bin").mkdir(parents=True)
+        (root / "build-info.json").write_text(build_info, encoding="utf-8")
+        (root / "bin/ae-run").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (candidate_plugin / "bin/ae-run").chmod(0o755)
+    (installed_plugin / "bin/ae-run").chmod(0o644)
+    release = StagedRelease(
+        root=release_root,
+        version="5.8.0-rc.5",
+        build_id=build_id,
+        content_sha256="a" * 64,
+    )
+    plugin_list = json.dumps({
+        "installed": [{
+            "pluginId": install_codex_local.PLUGIN_ID,
+            "source": {"source": "local", "path": str(installed_plugin)},
+        }],
+    })
+
+    with pytest.raises(RuntimeError, match="Build Identity"):
+        install_codex_local._validate_codex_plugin_build(plugin_list, release)

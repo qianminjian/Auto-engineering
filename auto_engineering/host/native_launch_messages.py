@@ -26,9 +26,30 @@ def guard_system_message(code: str) -> str:
             "native_launch_prompt，并将该字段原样传入同一个 Agent 重试；禁止把 "
             "stage prompt 或 prompt_ref 正文作为 Agent 参数。"
         ),
+        "NATIVE_WORKER_ISOLATION_MISMATCH": (
+            "已阻止不符合当前 Action 的 Worker 隔离方式；Claude Agent 已提供 fresh context，"
+            "不得指定 `isolation=worktree` 或切换项目工作树。请省略 Agent 的可选 isolation 参数，"
+            "再使用当前 Action 的 native_launch_prompt 启动。"
+        ),
         "NATIVE_WORKER_STOP_FORBIDDEN": (
             "已阻止停止当前 Worker；必须继续对同一个 Agent handle 调用 TaskOutput，"
             "直到 Worker 进入终态。"
+        ),
+        "NATIVE_WORKER_ALREADY_STARTED": (
+            "当前 Worker 已经启动过，系统已保留它的原生结果；不要再启动新的 Worker，"
+            "也不要覆盖结果。继续使用原 handle 完成交接；结果无法验证时保留当前 Action 并停止。"
+        ),
+        "NATIVE_WORKER_EVIDENCE_PATH_INVALID": (
+            "当前 Worker 的结果或观察文件路径不安全或不可读取，已阻止再次启动；"
+            "保留当前 Action 和现有证据，不要换路径或重启 Worker。"
+        ),
+        "NATIVE_RESULT_REPAIR_EXHAUSTED": (
+            "Core 已判定当前 Action 的结果修复次数用完；不要再 finalize、validate、tick 或 resume，"
+            "也不要重写结果。保留现场并停止；只读 status 仍可查询。"
+        ),
+        "NATIVE_RESULT_REPAIR_STATE_INVALID": (
+            "无法确认当前 Action 的结果修复状态，已阻止继续驱动；保留现场并停止，"
+            "不要重新启动 Worker 或更改结果文件。"
         ),
         "NATIVE_WAIT_TIMEOUT_MISMATCH": (
             "已阻止短等待：必须使用当前 Action 声明的原生 wait timeout；"
@@ -57,6 +78,22 @@ def guard_system_message(code: str) -> str:
         "NATIVE_PROJECT_ROOT_MISMATCH": (
             "已阻止 Worker 回写命令：--project-root 必须逐字匹配当前项目根的字面量绝对路径，"
             "不得使用环境变量或命令替换；修正后重试同一命令。"
+        ),
+        "NATIVE_WORKER_OBSERVATION_INVALID": (
+            "当前 Worker 的宿主观测文件无效或路径不匹配，已停止回写；保留 Action 和证据，"
+            "不要手工补写 handle 或重启 Worker。"
+        ),
+        "NATIVE_WORKER_OBSERVATION_MISMATCH": (
+            "宿主观测不属于当前 Action、Worker 或执行代际，已停止回写；保留现场并停止。"
+        ),
+        "NATIVE_WORKER_OBSERVATION_MISSING": (
+            "成功回写缺少当前 Action 的宿主完成观测，已停止回写；不要伪造 handle 或重启 Worker。"
+        ),
+        "NATIVE_WORKER_HANDLE_MISMATCH": (
+            "回写的 Worker handle 与宿主观测不一致，已停止回写；使用当前 Action 的原生 handle。"
+        ),
+        "NATIVE_WORKER_STATUS_MISMATCH": (
+            "回写状态与宿主观测不一致，已停止回写；保留当前 Action 和原始证据。"
         ),
         "NATIVE_WORKER_TEMPLATE_UNAVAILABLE": (
             "已阻止未由当前 Action 声明的原生 Worker；当前 Action 没有可消费的"

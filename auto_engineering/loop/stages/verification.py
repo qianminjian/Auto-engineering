@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from auto_engineering.gates.deep_audit import recount_findings
+from auto_engineering.gates.deep_audit import (
+    audit_file_count_mismatch,
+    recount_findings,
+)
 from auto_engineering.loop.domain_events import channels_updated, transition_event
 from auto_engineering.loop.events import LoopEvent, LoopEventType
 from auto_engineering.loop.stages.base import (
@@ -162,7 +165,34 @@ class PlateDeepAuditHandler:
         result: Mapping[str, Any],
         context: TransitionContext,
     ) -> TransitionDecision:
-        deduped, p0, p1, p2 = recount_findings(result.get("findings", []))
+        findings = list(result.get("findings", []))
+        if "audit_scope_files" not in context.extensions:
+            return TransitionDecision(action_context={"error": {
+                "error_code": "AUDIT_SCOPE_MISSING",
+                "message": "Core 未提供板块深审计文件范围，拒绝确认覆盖数",
+            }})
+        mismatch = audit_file_count_mismatch(
+            result.get("total_audited_files"),
+            context.extensions.get("audit_scope_files"),
+        )
+        if mismatch:
+            findings.append({
+                "severity": "P1",
+                "dimension": "audit_coverage",
+                "file": "",
+                "line": None,
+                "description": mismatch,
+                "evidence": (
+                    "Core plate audit scope 与提交的 audited-file count 不一致"
+                ),
+                "suggested_fix": (
+                    "按 Action 指定的全部文件完成板块审计并提交准确的 "
+                    "total_audited_files。"
+                ),
+                "agent_source": [self.stage],
+                "authority_class": "objective_defect",
+            })
+        deduped, p0, p1, p2 = recount_findings(findings)
         threshold = int(context.extensions.get("p1_threshold", 10))
         counts = (p0, p1, p2)
         progress = {"kind": self.stage, "counts": counts, "threshold": threshold}
@@ -251,7 +281,32 @@ class SystemDeepAuditHandler:
     ) -> TransitionDecision:
         if not isinstance(state, Mapping):
             raise TypeError("state 必须为 Mapping")
-        deduped, p0, p1, p2 = recount_findings(result.get("findings", []))
+        findings = list(result.get("findings", []))
+        if "audit_scope_files" not in context.extensions:
+            return TransitionDecision(action_context={"error": {
+                "error_code": "AUDIT_SCOPE_MISSING",
+                "message": "Core 未提供系统深审计文件范围，拒绝确认覆盖数",
+            }})
+        mismatch = audit_file_count_mismatch(
+            result.get("total_audited_files"),
+            context.extensions.get("audit_scope_files"),
+        )
+        if mismatch:
+            findings.append({
+                "severity": "P1",
+                "dimension": "audit_coverage",
+                "file": "",
+                "line": None,
+                "description": mismatch,
+                "evidence": "Core audit scope 与提交的 audited-file count 不一致",
+                "suggested_fix": (
+                    "按 Action 指定的全部文件完成审计并提交准确的 "
+                    "total_audited_files。"
+                ),
+                "agent_source": [self.stage],
+                "authority_class": "objective_defect",
+            })
+        deduped, p0, p1, p2 = recount_findings(findings)
         blocking = [
             finding for finding in deduped
             if finding.get("authority_class", "objective_defect")

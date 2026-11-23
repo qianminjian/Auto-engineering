@@ -17,6 +17,7 @@ from auto_engineering.host.native_launch_contract_policy import (
     _SPAWN_TOOLS,
     _WAIT_TOOLS,
     _WORKER_OUTCOME,
+    _apply_patch_target_paths,
 )
 from auto_engineering.host.native_launch_contract_policy import (
     is_binding_design_mutation as _is_binding_design_mutation,
@@ -45,10 +46,13 @@ from auto_engineering.host.native_launch_messages import (
 )
 from auto_engineering.host.native_launch_runtime import (
     active_native_workers,
+    reject_irreparable_action_drive,
+    reject_repeated_worker_spawn,
 )
 from auto_engineering.host.native_launch_runtime import (
     spawn_action_requires_lease as _spawn_action_requires_lease,
 )
+from auto_engineering.host.native_shell_outcome_scope import mutation_scope_tokens
 
 _claude_launch_contract_matches = _contract_policy.claude_launch_contract_matches
 _json_contract = _contract_policy._json_contract
@@ -71,8 +75,13 @@ def _validate_state_mutation(
 ) -> None:
     if tool_name in _MUTATING_FILE_TOOLS:
         values = [value for value in tool_input.values() if isinstance(value, str)]
+        outcome_values = values
+        if tool_name == "apply_patch":
+            patch_targets = _apply_patch_target_paths(tool_input)
+            if patch_targets:
+                outcome_values = patch_targets
         _validate_worker_outcome_mutation(
-            values=values,
+            values=outcome_values,
             workers=workers,
             project_root=project_root,
             worker_context=worker_context,
@@ -105,13 +114,18 @@ def _validate_state_mutation(
             mutation = mutation or any(
                 Path(token).name in _MUTATING_COMMANDS for token in shell_tokens
             )
-            command_text = " ".join(shell_tokens)
-            _validate_worker_outcome_mutation(
-                values=shell_tokens,
-                workers=workers,
-                project_root=project_root,
-                worker_context=worker_context,
+            protocol_command = any(
+                flag in shell_tokens
+                for flag in ("--finalize-result", "--record-worker-outcome")
             )
+            command_text = " ".join(shell_tokens)
+            if mutation or protocol_command:
+                _validate_worker_outcome_mutation(
+                    values=mutation_scope_tokens(shell_tokens),
+                    workers=workers,
+                    project_root=project_root,
+                    worker_context=worker_context,
+                )
             if mutation and (
                 _SHARED_STATE.search(command_text)
                 or _ASSEMBLER_OWNED_WORK_FILE.search(command_text)
@@ -255,6 +269,12 @@ def guard_active_native_tool_call(
     tool_input = payload.get("tool_input")
     if not isinstance(tool_name, str) or not isinstance(tool_input, Mapping):
         return
+    reject_irreparable_action_drive(
+        tool_name=tool_name,
+        tool_input=tool_input,
+        project_root=project_root,
+        platform=platform,
+    )
     relevant = tool_name in _SPAWN_TOOLS.get(platform.value, set())
     relevant = relevant or tool_name in _WAIT_TOOLS.get(platform.value, set())
     relevant = relevant or tool_name == "Read"
@@ -341,6 +361,13 @@ def guard_active_native_tool_call(
         if tool_name == "Read":
             return
         raise NativeLaunchGuardError("NATIVE_WORKER_TEMPLATE_UNAVAILABLE")
+    reject_repeated_worker_spawn(
+        tool_name=tool_name,
+        tool_input=tool_input,
+        workers=workers,
+        project_root=project_root,
+        platform=platform,
+    )
     validate_native_tool_call(
         platform=platform.value,
         tool_name=tool_name,

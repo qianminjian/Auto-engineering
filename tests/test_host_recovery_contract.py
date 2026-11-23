@@ -114,13 +114,17 @@ def test_stop_guard_blocks_only_same_session_non_yieldable_continue() -> None:
 def test_session_id_lookup_respects_platform_and_legacy_mapping_call() -> None:
     env = {
         "CODEX_THREAD_ID": "codex-thread",
+        "CODEX_SESSION_ID": "codex-session",
         "CLAUDE_CODE_SESSION_ID": "claude-session",
     }
-    assert host_session_id_from_environ(HostPlatform.CODEX, env) == "codex-thread"
+    assert host_session_id_from_environ(HostPlatform.CODEX, env) == "codex-session"
     assert host_session_id_from_environ(HostPlatform.CLAUDE_CODE, env) == "claude-session"
-    assert host_session_id_from_environ(HostPlatform.UNKNOWN, env) == "codex-thread"
+    assert host_session_id_from_environ(HostPlatform.UNKNOWN, env) is None
     assert host_session_id_from_environ({"CLAUDE_SESSION_ID": "legacy"}) == "legacy"
-    assert host_session_id_from_environ(HostPlatform.CODEX, {}) is None
+    assert host_session_id_from_environ(
+        HostPlatform.CODEX,
+        {"CODEX_THREAD_ID": "thread-only"},
+    ) is None
 
 
 def test_lease_to_dict_recomputes_empty_legacy_fence() -> None:

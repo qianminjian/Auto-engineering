@@ -14,7 +14,8 @@ ultrathink
 7. 每条 finding 必须给出 `authority_class`：`binding_violation` 表示违反显式设计，
    `objective_defect` 表示不依赖设计偏好的正确性/安全性缺陷，`advisory` 表示非阻断建议，
    `out_of_scope` 表示超出当前设计范围。后两类保留证据但不得计入 P0/P1/P2 或触发 refine。
-   “当前设计无需修改”与 P0/P1 阻断分类互斥。
+   “当前设计无需修改”与 P0/P1 阻断分类互斥。为兼容旧结果，省略该字段时 Core 按阻断类
+   `objective_defect` 处理；显式非法值会拒绝整个结果，不会被当成非阻断项。
 
 ## Phase 1 — 快速扫描
 ```bash

@@ -26,8 +26,10 @@ description: 深度审计 — 架构/代码质量/工程化/协作/虚化度 5 �
 make check-gate           # 静默吞异常闸门
 make audit-dead-imports   # dead import (F401)
 make audit-line-count     # 超 400 行文件
-make audit-test-gap       # 测试缺口
+make check-test-collection # 只确认测试可收集，不分析源码—测试覆盖缺口
 ```
+
+当前没有独立的源码—测试缺口扫描器。覆盖率门禁只检查全局覆盖率阈值，不能据此宣称每个关键模块或分支都无测试缺口。
 
 AuditGate 的 5 维静态扫描提供确定性基线 findings（`gates/audit.py`），
 无需 LLM，可复现。

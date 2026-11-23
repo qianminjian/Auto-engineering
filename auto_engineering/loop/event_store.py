@@ -14,23 +14,28 @@ from urllib.parse import quote
 from auto_engineering.engine.state import EngineState
 from auto_engineering.loop import event_store_codec, event_store_schema
 from auto_engineering.loop.effects import EffectReceipt
+from auto_engineering.loop.event_batch_validation import validate_event_batch
+from auto_engineering.loop.event_store_recovery import (
+    StateProjectionMismatchError,
+    action_from_recovery_bundle,
+    ensure_no_orphan_recovery_records,
+    load_verified_projection,
+    projection_mismatch_channels,
+    unfinished_event_threads,
+    validate_action_snapshot,
+    validate_action_snapshot_matches_stream,
+)
+from auto_engineering.loop.event_store_result_replay import (
+    bind_protocol_result_response,
+    load_verified_protocol_result,
+    validate_result_replay_batch,
+)
 from auto_engineering.loop.events import LoopEvent, LoopEventType
 from auto_engineering.loop.projector import EngineStateProjector
 
 _json_dumps = event_store_codec.dumps
 _json_loads = event_store_codec.loads
 _ensure_schema = event_store_schema.ensure_schema
-
-
-class StateProjectionMismatchError(ValueError):
-    """待提交状态与事件重放不一致；只暴露 channel 名，不包含敏感值。"""
-
-    def __init__(self, channels: list[str]) -> None:
-        self.channels = tuple(channels)
-        super().__init__(
-            "待提交 EngineState 与事件重放投影不一致; channels="
-            + ",".join(channels[:10])
-        )
 
 
 class SQLiteEventStore:
@@ -76,6 +81,11 @@ class SQLiteEventStore:
         if self._closed:
             raise RuntimeError("EventStore 已关闭")
 
+    def _ensure_no_orphan_recovery_records(
+        self, thread_id: str | None = None,
+    ) -> None:
+        ensure_no_orphan_recovery_records(self._conn, thread_id)
+
     def _ensure_schema(self) -> None:
         _ensure_schema(self._conn)
 
@@ -88,12 +98,13 @@ class SQLiteEventStore:
         thread_id = batch[0].thread_id
         if any(event.thread_id != thread_id for event in batch):
             raise ValueError("单次 append 只能写入一个 thread")
-        self._validate_batch(batch)
+        validate_event_batch(batch)
 
         with self._lock:
             self._ensure_open()
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                self._ensure_no_orphan_recovery_records(thread_id)
                 self._append_in_transaction(batch)
                 self._conn.commit()
             except BaseException:
@@ -139,21 +150,6 @@ class SQLiteEventStore:
             ],
         )
 
-    @staticmethod
-    def _validate_batch(batch: list[LoopEvent]) -> None:
-        for event in batch:
-            if (
-                event.event_type is LoopEventType.RESULT_ACCEPTED
-                and event.causation_id is None
-            ):
-                raise ValueError("ResultAccepted 必须包含 causation_id")
-            payload = event.to_dict()["payload"]
-            patch = payload.get("state_patch")
-            if patch is not None:
-                raise ValueError(
-                    f"STATE_PATCH_FORBIDDEN: {event.event_type.value}"
-                )
-
     def commit_tick(
         self,
         *,
@@ -180,27 +176,33 @@ class SQLiteEventStore:
             raise ValueError("单 Tick 事件必须属于同一 thread_id")
         if (result_causation_id is None) != (result_hash is None):
             raise ValueError("Result causation_id 与 hash 必须同时提供")
-        self._validate_batch(batch)
+        validate_event_batch(batch)
+        validate_result_replay_batch(
+            batch, result_causation_id, result_hash
+        )
         self._validate_effect_receipts(receipts)
 
         with self._lock:
             self._ensure_open()
             existing = self._load_stream_unlocked(thread_id)
             replayed = EngineStateProjector().replay([*existing, *batch])
-            if replayed.to_dict() != state.to_dict():
-                replayed_dict = replayed.to_dict()
-                state_dict = state.to_dict()
-                channels = sorted(
-                    key for key in set(replayed_dict) | set(state_dict)
-                    if replayed_dict.get(key) != state_dict.get(key)
-                )
+            replayed_dict = replayed.to_dict()
+            state_dict = state.to_dict()
+            channels = projection_mismatch_channels(replayed_dict, state_dict)
+            if channels:
                 raise StateProjectionMismatchError(channels)
+            validate_action_snapshot_matches_stream(action, [*existing, *batch])
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                self._ensure_no_orphan_recovery_records(thread_id)
                 self._append_in_transaction(batch)
                 self._inject_fault("after_events")
+                channels = projection_mismatch_channels(replayed.to_dict(), state.to_dict())
+                if channels:
+                    raise StateProjectionMismatchError(channels)
                 last = batch[-1]
-                state_json = _json_dumps(state.to_dict(), default_str=True)
+                # 事件日志是唯一事实源；保存独立重放快照，避免可变状态漂移。
+                state_json = _json_dumps(replayed.to_dict(), default_str=True)
                 self._conn.execute(
                     """
                     INSERT INTO engine_state_projections
@@ -310,6 +312,7 @@ class SQLiteEventStore:
     def next_sequence(self, thread_id: str) -> int:
         with self._lock:
             self._ensure_open()
+            self._ensure_no_orphan_recovery_records()
             row = self._conn.execute(
                 "SELECT COALESCE(MAX(sequence) + 1, 0) AS next_sequence "
                 "FROM loop_events WHERE thread_id = ?",
@@ -320,6 +323,7 @@ class SQLiteEventStore:
     def load_stream(self, thread_id: str) -> list[LoopEvent]:
         with self._lock:
             self._ensure_open()
+            self._ensure_no_orphan_recovery_records(thread_id)
             return self._load_stream_unlocked(thread_id)
 
     def latest_thread(self) -> str | None:
@@ -327,6 +331,7 @@ class SQLiteEventStore:
 
         with self._lock:
             self._ensure_open()
+            self._ensure_no_orphan_recovery_records()
             row = self._conn.execute(
                 """
                 SELECT thread_id
@@ -342,8 +347,22 @@ class SQLiteEventStore:
 
         with self._lock:
             self._ensure_open()
+            self._ensure_no_orphan_recovery_records()
             rows = self._conn.execute(
                 "SELECT DISTINCT thread_id FROM loop_events ORDER BY thread_id"
+            ).fetchall()
+        return [str(row["thread_id"]) for row in rows]
+
+    def reinitialization_source_threads(self) -> list[str]:
+        """只列出提交过状态协调选择的线程，供恢复状态只读筛选。"""
+
+        with self._lock:
+            self._ensure_open()
+            self._ensure_no_orphan_recovery_records()
+            rows = self._conn.execute(
+                "SELECT DISTINCT thread_id FROM loop_events "
+                "WHERE event_type = ? ORDER BY thread_id",
+                (LoopEventType.STATE_RECONCILIATION_SELECTED.value,),
             ).fetchall()
         return [str(row["thread_id"]) for row in rows]
 
@@ -358,6 +377,7 @@ class SQLiteEventStore:
             resolved_thread_id = thread_id or self.current_thread()
             if resolved_thread_id is None:
                 return None
+            self._ensure_no_orphan_recovery_records(resolved_thread_id)
             row = self._conn.execute(
                 """
                 SELECT
@@ -418,28 +438,9 @@ class SQLiteEventStore:
 
     def unfinished_threads(self) -> list[str]:
         """返回所有未记录终态的 thread，供 init 做项目占用校验。"""
-        terminal_types = (
-            LoopEventType.LOOP_COMPLETED.value,
-            LoopEventType.LOOP_FAILED.value,
-            LoopEventType.THREAD_SUPERSEDED.value,
-        )
         with self._lock:
             self._ensure_open()
-            rows = self._conn.execute(
-                """
-                SELECT DISTINCT candidate.thread_id
-                FROM loop_events AS candidate
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM loop_events AS terminal
-                    WHERE terminal.thread_id = candidate.thread_id
-                      AND terminal.event_type IN (?, ?, ?)
-                )
-                ORDER BY candidate.thread_id
-                """,
-                terminal_types,
-            ).fetchall()
-        return [str(row["thread_id"]) for row in rows]
+            return unfinished_event_threads(self._conn)
     def current_thread(self) -> str | None:
         """返回唯一未终态 thread；无活动 thread 时返回 ``None``。"""
         unfinished = self.unfinished_threads()
@@ -457,69 +458,71 @@ class SQLiteEventStore:
     def load_projection(self, thread_id: str) -> EngineState | None:
         with self._lock:
             self._ensure_open()
-            row = self._conn.execute(
-                "SELECT state_json FROM engine_state_projections WHERE thread_id = ?",
-                (thread_id,),
-            ).fetchone()
-        if row is None:
-            return None
-        return EngineState.from_dict(_json_loads(row["state_json"]))
+            return load_verified_projection(self._conn, thread_id)
 
-    def load_recovery_bundle(
-        self, thread_id: str,
-    ) -> tuple[EngineState, dict[str, Any]]:
-        """在同一读锁内重放并核对恢复所需的 Projection/Action 快照。"""
+    def load_recovery_bundle(self, thread_id: str) -> tuple[EngineState, dict[str, Any]]:
+        """在同一 SQLite 读取快照内核对恢复所需的 Projection/Action。"""
 
         with self._lock:
             self._ensure_open()
-            stream = self._load_stream_unlocked(thread_id)
-            if not stream:
-                raise ValueError("PROJECTION_STREAM_EMPTY")
-            if [event.sequence for event in stream] != list(range(len(stream))):
-                raise ValueError("EVENT_STREAM_SEQUENCE_INVALID")
-            projection_row = self._conn.execute(
-                "SELECT thread_id, sequence, state_json FROM engine_state_projections "
-                "WHERE thread_id = ?", (thread_id,)
-            ).fetchone()
-            action_row = self._conn.execute(
-                "SELECT thread_id, message_id, sequence, action_json FROM "
-                "action_snapshots WHERE thread_id = ?", (thread_id,)
-            ).fetchone()
-            if projection_row is None:
-                raise ValueError("STATE_PROJECTION_MISSING")
-            if action_row is None:
-                raise ValueError("ACTION_SNAPSHOT_MISSING")
-            state = EngineState.from_dict(_json_loads(projection_row["state_json"]))
-            replayed = EngineStateProjector().replay(stream)
-            if state.thread_id != thread_id or replayed.thread_id != thread_id:
-                raise ValueError("RECOVERY_THREAD_ID_MISMATCH")
-            state_dict = state.to_dict()
-            replayed_dict = replayed.to_dict()
-            if replayed_dict != state_dict:
-                raise StateProjectionMismatchError(
-                    sorted(
-                        key
-                        for key in set(replayed_dict) | set(state_dict)
-                        if replayed_dict.get(key) != state_dict.get(key)
-                    )
+            owns_transaction = not self._conn.in_transaction
+            if owns_transaction:
+                self._conn.execute("BEGIN")
+            try:
+                return self._load_recovery_bundle_unlocked(thread_id)
+            finally:
+                if owns_transaction and self._conn.in_transaction:
+                    self._conn.rollback()
+
+    def _load_recovery_bundle_unlocked(self, thread_id: str) -> tuple[EngineState, dict[str, Any]]:
+        stream = self._load_stream_unlocked(thread_id)
+        if not stream:
+            self._ensure_no_orphan_recovery_records(thread_id)
+            raise ValueError("PROJECTION_STREAM_EMPTY")
+        if [event.sequence for event in stream] != list(range(len(stream))):
+            raise ValueError("EVENT_STREAM_SEQUENCE_INVALID")
+        projection_row = self._conn.execute(
+            "SELECT thread_id, sequence, state_json FROM engine_state_projections "
+            "WHERE thread_id = ?", (thread_id,)
+        ).fetchone()
+        action_row = self._conn.execute(
+            "SELECT thread_id, message_id, sequence, action_json FROM "
+            "action_snapshots WHERE thread_id = ?", (thread_id,)
+        ).fetchone()
+        if projection_row is None:
+            raise ValueError("STATE_PROJECTION_MISSING")
+        if action_row is None:
+            raise ValueError("ACTION_SNAPSHOT_MISSING")
+        state = EngineState.from_dict(_json_loads(projection_row["state_json"]))
+        replayed = EngineStateProjector().replay(stream)
+        if state.thread_id != thread_id or replayed.thread_id != thread_id:
+            raise ValueError("RECOVERY_THREAD_ID_MISMATCH")
+        state_dict = state.to_dict()
+        replayed_dict = replayed.to_dict()
+        if replayed_dict != state_dict:
+            raise StateProjectionMismatchError(
+                sorted(
+                    key
+                    for key in set(replayed_dict) | set(state_dict)
+                    if replayed_dict.get(key) != state_dict.get(key)
                 )
-            last_sequence = stream[-1].sequence
-            if projection_row["thread_id"] != thread_id or int(
-                projection_row["sequence"]
-            ) != last_sequence:
-                raise ValueError("STATE_PROJECTION_SEQUENCE_MISMATCH")
-            if action_row["thread_id"] != thread_id or int(
-                action_row["sequence"]
-            ) != last_sequence:
-                raise ValueError("ACTION_SNAPSHOT_SEQUENCE_MISMATCH")
-            action = _json_loads(action_row["action_json"])
-            if not isinstance(action, dict):
-                raise ValueError("ACTION_SNAPSHOT_INVALID")
-            if action.get("thread_id") != thread_id:
-                raise ValueError("ACTION_SNAPSHOT_THREAD_ID_MISMATCH")
-            if action.get("message_id") != action_row["message_id"]:
-                raise ValueError("ACTION_SNAPSHOT_IDENTITY_MISMATCH")
-            return state, action
+            )
+        last_sequence = stream[-1].sequence
+        if projection_row["thread_id"] != thread_id or int(
+            projection_row["sequence"]
+        ) != last_sequence:
+            raise ValueError("STATE_PROJECTION_SEQUENCE_MISMATCH")
+        if action_row["thread_id"] != thread_id or int(
+            action_row["sequence"]
+        ) != last_sequence:
+            raise ValueError("ACTION_SNAPSHOT_SEQUENCE_MISMATCH")
+        action = validate_action_snapshot(
+            _json_loads(action_row["action_json"]),
+            thread_id=thread_id,
+            message_id=action_row["message_id"],
+            stream=stream,
+        )
+        return state, action
 
     def rebuild_projection(self, thread_id: str) -> EngineState:
         """删除或损坏投影后，以事件日志为唯一事实源重建。"""
@@ -555,11 +558,9 @@ class SQLiteEventStore:
     def load_action_snapshot(self, thread_id: str) -> dict[str, Any] | None:
         with self._lock:
             self._ensure_open()
-            row = self._conn.execute(
-                "SELECT action_json FROM action_snapshots WHERE thread_id = ?",
-                (thread_id,),
-            ).fetchone()
-        return _json_loads(row["action_json"]) if row else None
+            return action_from_recovery_bundle(
+                self._conn, self.load_recovery_bundle, thread_id
+            )
 
     def load_protocol_result(
         self,
@@ -569,17 +570,12 @@ class SQLiteEventStore:
         """读取已原子提交的 Result 摘要及其响应 Action。"""
         with self._lock:
             self._ensure_open()
-            row = self._conn.execute(
-                """
-                SELECT result_hash, response_json
-                FROM protocol_result_replays
-                WHERE thread_id = ? AND causation_id = ?
-                """,
-                (thread_id, causation_id),
-            ).fetchone()
-        if row is None:
-            return None
-        return row["result_hash"], _json_loads(row["response_json"])
+            self._ensure_no_orphan_recovery_records(thread_id)
+            return load_verified_protocol_result(
+                self._conn,
+                thread_id=thread_id,
+                causation_id=causation_id,
+            )
 
     def replace_protocol_result_response(
         self,
@@ -587,32 +583,16 @@ class SQLiteEventStore:
         causation_id: str,
         response: Mapping[str, Any],
     ) -> None:
-        """更新已接受 Result 的响应 Action，不改变其 Result 身份。
-
-        状态协调 Gate 可能在旧 thread 上触发新 thread 初始化。旧 thread 的
-        Result 回放仍须返回新 thread 的首个 Action；该绑定属于 EventStore 的
-        幂等索引，不应重新写入状态快照或伪造第二条 Result 事实。
-        """
-
-        response_json = _json_dumps(dict(response), default_str=True)
+        """将 Result 回放响应绑定到新的 canonical Action。"""
         with self._lock:
             self._ensure_open()
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cursor = self._conn.execute(
-                    """
-                    UPDATE protocol_result_replays
-                    SET response_json = ?
-                    WHERE thread_id = ? AND causation_id = ?
-                    """,
-                    (response_json, thread_id, causation_id),
-                )
-                if cursor.rowcount != 1:
-                    raise ValueError("Result causation_id 未指向 EventStore 回放记录")
-                self._conn.commit()
-            except BaseException:
-                self._conn.rollback()
-                raise
+            self._ensure_no_orphan_recovery_records(thread_id)
+            bind_protocol_result_response(
+                self._conn,
+                thread_id=thread_id,
+                causation_id=causation_id,
+                response=response,
+            )
 
     def load_effect_receipts(
         self,
@@ -623,6 +603,7 @@ class SQLiteEventStore:
 
         with self._lock:
             self._ensure_open()
+            self._ensure_no_orphan_recovery_records(thread_id)
             rows = self._conn.execute(
                 """
                 SELECT kind, relative_path, sha256, byte_count

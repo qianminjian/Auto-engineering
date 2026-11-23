@@ -12,8 +12,12 @@ def project_host_attestation_repair_action(
     mapped_action: Mapping[str, Any],
     *,
     worker_id: str,
+    worker_ids: tuple[str, ...] = (),
     detail: str,
     repair_kind: str = "attestation",
+    missing_fields: tuple[str, ...] = (),
+    artifact_refs: tuple[tuple[str, str, str | None], ...] = (),
+    native_result_rejection: str | None = None,
     project_result_repair_action_fn: Callable,
 ) -> dict[str, Any]:
     """把唯一 Worker 交接分类投影成禁止重复 spawn 的宿主 Action。"""
@@ -28,6 +32,7 @@ def project_host_attestation_repair_action(
     )
     is_artifact_repair = effective_kind == "worker_artifact"
     is_protocol_failure = effective_kind == "protocol_failure"
+    recovery_worker_ids = tuple(dict.fromkeys((worker_id, *worker_ids)))
     projected = (
         dict(mapped_action)
         if is_protocol_failure
@@ -71,11 +76,40 @@ def project_host_attestation_repair_action(
             else "record_worker_outcome_then_finalize"
         ),
         "worker_id": worker_id,
+        "worker_ids": list(recovery_worker_ids),
         "detail": effective_detail,
         "repair_kind": effective_kind,
     }
     if is_protocol_failure:
         recovery["error_code"] = "HOST_PROTOCOL_FAILURE"
+    if is_artifact_repair or is_protocol_failure:
+        workers = host.get("workers")
+        generation = next(
+            (
+                item.get("execution_generation")
+                for item in workers
+                if isinstance(item, Mapping) and item.get("worker_id") == worker_id
+            ),
+            None,
+        ) if isinstance(workers, list) else None
+        diagnostics = {
+            "action_message_id": mapped_action.get("message_id"),
+            "execution_generation": generation,
+            "missing_fields": list(missing_fields),
+            "source_artifact_types": ["private_worker_artifact", "bound_native_result"],
+            "artifacts": [
+                {"source": source, "path": path, "sha256": sha256}
+                for source, path, sha256 in artifact_refs
+            ],
+            "recovery_decision": (
+                "repair_from_bound_native_result"
+                if is_artifact_repair
+                else "retain_evidence_no_verified_native_repair"
+            ),
+        }
+        if is_protocol_failure:
+            diagnostics["native_result_rejection"] = native_result_rejection
+        recovery["diagnostics"] = diagnostics
     if isinstance(spawn, Mapping):
         recovery["record_plan"] = {
             key: (
@@ -103,16 +137,18 @@ def project_host_attestation_repair_action(
         if is_protocol_failure
         else (
             "当前 Worker 私有业务 outcome 格式无效，但同一 Action 的绑定原生结果有效。"
-            "禁止重新启动 Worker；使用该绑定结果按固定 record_worker_outcome 合同"
-            "重建 canonical business envelope。宿主会隔离原私有文件并保持幂等，"
+            "禁止重新启动 Worker；对 recovery.worker_ids 中每个 Worker，使用其同一"
+            "Action 绑定原生结果按固定 record_worker_outcome 合同重建 canonical business envelope。"
+            "宿主会隔离对应原私有文件并保持幂等，"
             "随后按当前 Action 的 finalize、validate、submit 顺序继续。"
         )
         if is_artifact_repair
         else (
             "当前 Worker 已写入私有业务 outcome，但宿主事实回写缺失。"
-            "禁止重新启动或等待新的 Worker；使用仍然有效的原生 Worker 返回值，"
-            "按 host_execution.workers[].record_worker_outcome 固定模板补交 handle、"
-            "actual_model 和实际 isolation_evidence，随后按当前 Action 的 finalize、"
+            "禁止重新启动或等待新的 Worker；对 recovery.worker_ids 中每个 Worker，"
+            "使用其仍然有效的原生 Worker 返回值，按 host_execution.workers[]."
+            "record_worker_outcome 固定模板补交 handle、actual_model 和实际 isolation_evidence，"
+            "随后按当前 Action 的 finalize、"
             "validate、submit 顺序继续。若宿主已丢失原生 handle，必须保留该错误并停止，"
             "不得用 unreported 句柄伪造 completed。"
         )

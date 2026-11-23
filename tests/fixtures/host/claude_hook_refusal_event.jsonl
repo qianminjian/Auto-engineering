@@ -1,0 +1,1 @@
+{"type":"user","uuid":"redacted-event-id","session_id":"redacted-session-id","timestamp":"redacted-timestamp","parent_tool_use_id":null,"tool_use_result":"","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"redacted-tool-use-id","is_error":true,"content":"已阻止读取 Worker prompt"}]}}

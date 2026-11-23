@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from auto_engineering.engine.batch_state import BatchState
 from auto_engineering.loop.event_store import SQLiteEventStore
 from auto_engineering.loop.events import LoopEventType
-from auto_engineering.loop.project_setup_scope import project_setup_snapshot_files
+from auto_engineering.loop.project_setup_snapshot import project_setup_snapshot_files
+from auto_engineering.loop.task_factory import tasks_from_batch_plan
+from auto_engineering.loop.tick_gate_runner import TickGateRunner
 from auto_engineering.loop.tick_orchestrator import TickOrchestrator
 
 
@@ -57,6 +61,43 @@ def test_project_setup_policy_has_one_dedicated_service(tmp_path: Path) -> None:
     assert orchestrator._project_setup_service.owner is orchestrator
 
 
+def test_project_setup_result_collects_usage_before_failure_handling(
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("建立一个最小 Python 项目")
+    collect_usage = MagicMock()
+    orchestrator._collect_token_usage = collect_usage
+
+    orchestrator.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_failed",
+        "failure_code": "PROJECT_SETUP_TOOLCHAIN_FAILED",
+        "failure_summary": "测试工具不可用",
+        "attempts_in_action": 1,
+        "artifacts": [],
+    })
+
+    collect_usage.assert_called_once_with()
+
+
+def test_project_setup_result_collects_usage_before_completion_handling(
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("建立一个最小 Python 项目")
+    collect_usage = MagicMock()
+    orchestrator._collect_token_usage = collect_usage
+
+    orchestrator.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_completed",
+        "artifacts": [],
+    })
+
+    collect_usage.assert_called_once_with()
+
+
 def test_empty_project_emits_structured_setup_action(tmp_path: Path) -> None:
     action = _orchestrator(tmp_path).init("实现一个页面")
 
@@ -72,6 +113,104 @@ def test_empty_project_emits_structured_setup_action(tmp_path: Path) -> None:
     assert action["message_type"] == "action"
 
 
+def test_public_tick_redacts_pii_before_recording_setup_failure(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("AE_PII_INBOUND", "redact")
+    secret_like_value = "138" + "0013" + "8000"
+    with SQLiteEventStore(tmp_path / "events.db") as events:
+        orchestrator = _EnvelopeTestOrchestrator(
+            project_root=tmp_path,
+            gate_runner=lambda gate_names, project_root: {
+                name: MagicMock(passed=True, message="ok") for name in gate_names
+            },
+            guardrail=MagicMock(check=MagicMock(return_value=MagicMock(action="pass"))),
+            event_store=events,
+        )
+        initial = orchestrator.init("建立一个最小 Python 项目")
+        action = orchestrator.tick_dict({
+            "stage": "project_setup",
+            "result_type": "project_setup_failed",
+            "artifacts": [],
+            "failure_code": "PROJECT_SETUP_TOOLCHAIN_FAILED",
+            "failure_summary": f"工具输出包含 {secret_like_value}",
+            "attempts_in_action": 1,
+        })
+        failures = [
+            event for event in events.load_stream(initial["thread_id"])
+            if event.event_type is LoopEventType.PROJECT_SETUP_FAILED
+        ]
+
+    assert action["action"] != "error"
+    assert len(failures) == 1
+    assert secret_like_value not in json.dumps(dict(failures[0].payload), ensure_ascii=False)
+
+
+def test_public_tick_blocks_pii_before_recording_setup_failure(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("AE_PII_INBOUND", "block")
+    secret_like_value = "138" + "0013" + "8000"
+    with SQLiteEventStore(tmp_path / "events.db") as events:
+        orchestrator = _EnvelopeTestOrchestrator(
+            project_root=tmp_path,
+            gate_runner=lambda gate_names, project_root: {
+                name: MagicMock(passed=True, message="ok") for name in gate_names
+            },
+            guardrail=MagicMock(check=MagicMock(return_value=MagicMock(action="pass"))),
+            event_store=events,
+        )
+        initial = orchestrator.init("建立一个最小 Python 项目")
+        action = orchestrator.tick_dict({
+            "stage": "project_setup",
+            "result_type": "project_setup_failed",
+            "artifacts": [],
+            "failure_code": "PROJECT_SETUP_TOOLCHAIN_FAILED",
+            "failure_summary": f"工具输出包含 {secret_like_value}",
+            "attempts_in_action": 1,
+        })
+        failures = [
+            event for event in events.load_stream(initial["thread_id"])
+            if event.event_type is LoopEventType.PROJECT_SETUP_FAILED
+        ]
+
+    assert action["action"] == "error"
+    assert action["error_code"] == "PII_BLOCKED_INBOUND"
+    assert failures == []
+
+
+def test_result_preflight_blocks_inbound_pii(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("AE_PII_INBOUND", "block")
+    secret_like_value = "138" + "0013" + "8000"
+    orchestrator = _orchestrator(tmp_path)
+    active = orchestrator.init("建立一个最小 Python 项目")
+    result_file = tmp_path / "result.json"
+    result_file.write_text(json.dumps({
+        "schema_version": "1.1",
+        "message_type": "result",
+        "message_id": "preflight-result",
+        "thread_id": active["thread_id"],
+        "tick": active["tick"],
+        "stage": active["stage"],
+        "causation_id": active["message_id"],
+        "correlation_id": active["correlation_id"],
+        "extensions": {},
+        "result_type": "project_setup_failed",
+        "artifacts": [],
+        "failure_code": "PROJECT_SETUP_TOOLCHAIN_FAILED",
+        "failure_summary": f"工具输出包含 {secret_like_value}",
+        "attempts_in_action": 1,
+    }), encoding="utf-8")
+
+    validation = orchestrator.validate_result_file(result_file)
+
+    assert validation["action"] == "error"
+    assert validation["error_code"] == "PII_BLOCKED_INBOUND"
+    assert orchestrator._state.current_stage == "project_setup"
+
+
 def test_setup_instruction_only_mentions_requested_capabilities(
     tmp_path: Path,
 ) -> None:
@@ -83,6 +222,100 @@ def test_setup_instruction_only_mentions_requested_capabilities(
     assert "primary_language" in action["instruction"]
     assert "source_roots" in action["instruction"]
     assert "test_command" in action["instruction"]
+
+
+def test_node_setup_guides_peer_compatible_dependency_versions() -> None:
+    """Node Setup must not repeat latest-vs-framework peer conflicts."""
+    from auto_engineering.loop.project_setup_capability_hints import (
+        build_project_setup_capability_hints,
+    )
+
+    instruction = "\n".join(
+        build_project_setup_capability_hints(["design_toolchain:node_typescript"])
+    )
+
+    assert "peer dependency" in instruction
+    assert "`latest`" in instruction
+    assert "--force" in instruction
+    assert "--legacy-peer-deps" in instruction
+    assert "设计明确要求冲突版本" in instruction
+    assert "在线安装无输出或超时，不等于应切换离线" in instruction
+    assert "缓存已核实覆盖锁文件全部依赖" in instruction
+    assert "ENOTCACHED" in instruction
+
+
+def test_node_design_setup_action_delivers_install_recovery_guidance(
+    tmp_path: Path,
+) -> None:
+    """Node recovery safeguards must reach the emitted Action, not only its helper."""
+    (tmp_path / "design.md").write_text(
+        """# Web App
+
+## Architecture
+
+### Frontend
+
+- Build a Vite, React, TypeScript single-page app.
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "profile-conflict"\nversion = "0.1.0"\n'
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps({
+            "dependencies": {
+                "@vitejs/plugin-react": "latest",
+                "vite": "^6.0.0",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests").mkdir()
+
+    action = _orchestrator(tmp_path).init(
+        "Build the designed web app", design_doc_path="design.md"
+    )
+
+    instruction = action["instruction"]
+    assert action["action"] == "project_setup_required"
+    assert "design_toolchain:node_typescript" in action["missing_capabilities"]
+    assert "node_dependency_versions_unpinned" in action["missing_capabilities"]
+    assert "peer dependency" in instruction
+    assert "latest" in instruction
+    assert "在线安装无输出或超时，不等于应切换离线" in instruction
+    assert "缓存已核实覆盖锁文件全部依赖" in instruction
+    assert "ENOTCACHED" in instruction
+    assert "latest/next 或通配符版本但没有锁文件" in instruction
+
+
+def test_node_design_setup_action_explains_missing_vite_source_root(
+    tmp_path: Path,
+) -> None:
+    """Vite 项目缺源码根时，Setup 应给出不越界的标准目录修复提示。"""
+    (tmp_path / "design.md").write_text(
+        "# Web App\n\n- Build a Vite, React, TypeScript single-page app.\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "package.json").write_text(
+        json.dumps({"dependencies": {"vite": "^6.0.0", "react": "^19.0.0"}}),
+        encoding="utf-8",
+    )
+
+    action = _orchestrator(tmp_path).init(
+        "Build the designed web app", design_doc_path="design.md"
+    )
+
+    assert "source_roots" in action["missing_capabilities"]
+    assert "明确为 Vite/React/TypeScript" in action["instruction"]
+    assert "建立标准 `src/`" in action["instruction"]
+    assert "不得把 `tests/`、`dist/`、`node_modules/` 当源码根" in (
+        action["instruction"]
+    )
+    assert "没有明确设计依据时，报告具体歧义并等待" in action["instruction"]
 
 
 def test_setup_instruction_gives_minimal_effective_eslint_config(
@@ -118,6 +351,11 @@ def test_setup_instruction_does_not_take_over_business_implementation(
     assert "Python smoke 固定放在声明测试根的 `test_smoke.py`" in (
         action["instruction"]
     )
+    assert "当 Python 项目按设计使用 pytest 且 `tests/` 根不存在时，先创建 `tests/`" in (
+        action["instruction"]
+    )
+    assert "def test_setup_smoke():" in action["instruction"]
+    assert 'testpaths = ["tests"]' in action["instruction"]
     assert "不得为了让 smoke 通过而创建业务模块桩代码" in action["instruction"]
     assert "测试门禁必须是一次性非交互命令" in action["instruction"]
     assert "Python 项目的 Ruff 源码路径由 `ruff check src tests` 命令参数提供" in action["instruction"]
@@ -173,6 +411,9 @@ def test_setup_gate_action_contains_executable_project_environment_steps(
     assert "resource_wait" in action["instruction"]
     assert "绝对路径 symlink" in action["instruction"]
     assert "同一 Action 内无限重复失败命令" in action["instruction"]
+    assert "业务测试尚不存在是正常的阶段边界，不是 Setup 死锁" in action["instruction"]
+    assert "只创建允许的非业务 smoke 测试" in action["instruction"]
+    assert "后续业务测试由 Developer 按 TDD 添加" in action["instruction"]
     assert "project_setup_failed" in action["instruction"]
     assert "failure_code" in action["instruction"]
     assert "attempts_in_action" in action["instruction"]
@@ -185,6 +426,47 @@ def test_setup_gate_action_contains_executable_project_environment_steps(
         "PROJECT_SETUP_TOOLCHAIN_FAILED",
         "PROJECT_SETUP_UNKNOWN_FAILURE",
     ]
+
+
+def test_setup_gate_instruction_respects_declared_tooling_policy(
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("按 design.md 实现 Python 包")
+    orchestrator._state.current_stage = "project_setup"
+    orchestrator._state.missing_project_capabilities = [
+        "setup_gate:unit_test",
+        "setup_gate:lint",
+        "setup_gate:typecheck",
+    ]
+
+    instruction = orchestrator.build_action()["instruction"]
+
+    assert "先阅读设计文档与现有项目配置" in instruction
+    assert "不得为了通用门禁而改写这些约束" in instruction
+    assert "设计指定标准库测试或零开发依赖时" in instruction
+    assert "不得降低设计标准或自作主张联网" in instruction
+    assert "声明缺少的 pytest/ruff/mypy" not in instruction
+    assert "[project]" in instruction
+    assert "[tool.auto-engineering.commands]" in instruction
+    assert "unittest" in instruction
+
+
+def test_setup_gate_explains_how_to_repair_missing_required_pytest(
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("按 design.md 实现 Python 包并运行 pytest")
+    orchestrator._state.current_stage = "project_setup"
+    orchestrator._state.missing_project_capabilities = ["setup_gate:test"]
+
+    instruction = orchestrator.build_action()["instruction"]
+
+    assert "设计明确要求 pytest" in instruction
+    assert "No module named pytest" in instruction
+    assert 'dev = ["pytest"]' in instruction
+    assert "uv sync --dev --project ." in instruction
+    assert "不得把 pytest 强加给标准库测试或零开发依赖设计" in instruction
 
 
 def test_python_packaging_gap_action_explains_the_deterministic_repair(
@@ -200,9 +482,171 @@ def test_python_packaging_gap_action_explains_the_deterministic_repair(
     assert "PEP 517" in action["instruction"]
     assert "build-system" in action["instruction"]
     assert "uv build" in action["instruction"]
-    assert 'exclude = ["/.ae-state", "/.ae-runtime", "/.venv"' in action["instruction"]
-    assert "禁止使用 `[tool.hatchling.files]`" in action["instruction"]
+    assert '`requires = ["hatchling"]`' in action["instruction"]
+    assert '`build-backend = "hatchling.build"`' in action["instruction"]
+    assert "前者是安装包名，后者是模块路径" in action["instruction"]
+    assert "不得把 `hatchling.build` 写入 requires" in action["instruction"]
+    assert "精确 `include` 白名单" in action["instruction"]
+    assert "`[tool.hatchling...]` 不会配置 Hatchling" in action["instruction"]
+    assert '`packages = ["src/<package>"]`' in action["instruction"]
+    assert '`include = ["src/", "tests/", "pyproject.toml"]`' in action["instruction"]
+    assert "不要把源码根 `src` 缩窄为 `src/<包名>`" in action["instruction"]
+    assert "不得只列单个源文件" in action["instruction"]
+    assert "经检查完整的 sdist 排除项" in action["instruction"]
     assert "project_setup_completed" in action["instruction"]
+
+
+def test_planned_python_package_requires_setup_before_developer(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='demo'\nversion='0.1.0'\n"
+        "[tool.pytest.ini_options]\ntestpaths=['tests']\n",
+        encoding="utf-8",
+    )
+    orchestrator = _orchestrator(tmp_path)
+    assert orchestrator.init("实现 Python 包")["action"] == "architect"
+    batches = [{
+        "batch_id": "package-batch",
+        "design_section": "Package",
+        "component": "DemoPackage",
+        "depends_on": [],
+        "tasks": [{
+            "id": "package-task",
+            "description": "实现 Python 包",
+            "file_targets": ["src/demo/__init__.py", "src/demo/core.py"],
+        }],
+    }]
+    orchestrator._state.batch_plan = batches
+    orchestrator._batch_state = BatchState.from_batch_plan(batches)
+    orchestrator._plan = tasks_from_batch_plan(batches, "实现 Python 包")
+    orchestrator._advance_stage("developer")
+
+    action = orchestrator.build_action()
+
+    assert action["action"] == "project_setup_required"
+    assert action["stage"] == "project_setup"
+    assert action["missing_capabilities"] == ["python_packaging"]
+    assert orchestrator._state.current_stage == "project_setup"
+    assert orchestrator._state.project_setup_baseline_hashes["src/main.py"] == (
+        hashlib.sha256(b"VALUE = 1\n").hexdigest()
+    )
+    orchestrator._state.batch_state_json = orchestrator._batch_state.to_json()
+    recovered = _EnvelopeTestOrchestrator._restore_loaded_state(
+        tmp_path,
+        state=orchestrator._state.to_dict(),
+        active_action=action,
+        gate_runner=lambda gate_names, project_root: {
+            name: MagicMock(passed=True, message="ok") for name in gate_names
+        },
+        guardrail=MagicMock(check=MagicMock(return_value=MagicMock(action="pass"))),
+    )
+    assert recovered.active_action_snapshot()["message_id"] == action["message_id"]
+
+    (tmp_path / "src" / "demo").mkdir()
+    (tmp_path / "src" / "demo" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        "[build-system]\nrequires=['hatchling']\n"
+        "build-backend='hatchling.build'\n"
+        "[project]\nname='demo'\nversion='0.1.0'\n"
+        "[tool.hatch.build.targets.wheel]\npackages=['src/demo']\n"
+        "[tool.hatch.build.targets.sdist]\n"
+        "exclude=['/.ae-state','/.ae-runtime','/.venv','/dist','/build','/_scratch','/**/__pycache__']\n"
+        "[tool.pytest.ini_options]\ntestpaths=['tests']\n",
+        encoding="utf-8",
+    )
+    resumed = recovered.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_completed",
+        "artifacts": ["pyproject.toml", "src/demo/__init__.py"],
+    })
+
+    assert resumed["action"] == "developer"
+    assert resumed["stage"] == "developer"
+    assert resumed["batch_id"] == "package-batch"
+    assert recovered._state.current_stage == "developer"
+
+
+def test_architect_created_unplanned_package_is_rechecked_before_developer(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='demo'\nversion='0.1.0'\n"
+        "[tool.pytest.ini_options]\ntestpaths=['tests']\n",
+        encoding="utf-8",
+    )
+    orchestrator = _orchestrator(tmp_path)
+    assert orchestrator.init("实现 Python 包")["action"] == "architect"
+    package = tmp_path / "src" / "demo"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    batches = [{
+        "batch_id": "package-batch",
+        "design_section": "Package",
+        "component": "DemoPackage",
+        "depends_on": [],
+        "tasks": [{
+            "id": "package-task",
+            "description": "实现 Python 包",
+            "file_targets": ["src/demo/core.py"],
+        }],
+    }]
+    orchestrator._state.batch_plan = batches
+    orchestrator._batch_state = BatchState.from_batch_plan(batches)
+    orchestrator._plan = tasks_from_batch_plan(batches, "实现 Python 包")
+    orchestrator._advance_stage("developer")
+
+    action = orchestrator.build_action()
+
+    assert action["action"] == "project_setup_required"
+    assert action["missing_capabilities"] == ["python_packaging"]
+    assert action["stage"] == "project_setup"
+
+
+def test_planned_python_package_with_valid_build_mapping_skips_setup(
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "src" / "demo"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        "[build-system]\nrequires=['hatchling']\n"
+        "build-backend='hatchling.build'\n"
+        "[project]\nname='demo'\nversion='0.1.0'\n"
+        "[tool.hatch.build.targets.wheel]\npackages=['src/demo']\n"
+        "[tool.hatch.build.targets.sdist]\n"
+        "exclude=['/.ae-state','/.ae-runtime','/.venv','/dist','/build',"
+        "'/_scratch','/**/__pycache__']\n"
+        "[tool.pytest.ini_options]\ntestpaths=['tests']\n",
+        encoding="utf-8",
+    )
+    orchestrator = _orchestrator(tmp_path)
+    assert orchestrator.init("实现 Python 包")["action"] == "architect"
+    batches = [{
+        "batch_id": "package-batch",
+        "design_section": "Package",
+        "component": "DemoPackage",
+        "depends_on": [],
+        "tasks": [{
+            "id": "package-task",
+            "description": "实现 Python 包",
+            "file_targets": ["src/demo/core.py"],
+        }],
+    }]
+    orchestrator._state.batch_plan = batches
+    orchestrator._batch_state = BatchState.from_batch_plan(batches)
+    orchestrator._plan = tasks_from_batch_plan(batches, "实现 Python 包")
+    orchestrator._advance_stage("developer")
+
+    action = orchestrator.build_action()
+
+    assert action["action"] == "developer"
+    assert action["stage"] == "developer"
+    assert orchestrator._state.current_stage == "developer"
 
 
 def test_unverified_setup_result_keeps_setup_stage(tmp_path: Path) -> None:
@@ -223,7 +667,179 @@ def test_unverified_setup_result_keeps_setup_stage(tmp_path: Path) -> None:
     assert action["extensions"]["ae"]["execution_control"]["disposition"] == (
         "CONTINUE"
     )
+
+
+def test_unverified_python_packaging_feedback_names_failed_hatchling_settings(
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "src" / "canary_math"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_smoke.py").write_text(
+        "def test_setup_smoke():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='canary-math'\nversion='0.1.0'\n"
+        "[build-system]\nrequires=['hatchling']\n"
+        "build-backend='hatchling.build'\n"
+        "[tool.auto-engineering.commands]\n"
+        "test=['python','-m','pytest']\n"
+        "[tool.hatchling]\nexclude=['**/.ae-state']\n",
+        encoding="utf-8",
+    )
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("建立 Python 包工程")
+
+    action = orchestrator.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_completed",
+        "artifacts": [
+            "pyproject.toml",
+            "src/canary_math/__init__.py",
+            "tests/test_smoke.py",
+        ],
+    })
+
+    assert action["action"] == "project_setup_required"
+    assert "安全 include 白名单" in action["feedback"]
+    assert "[tool.hatch.build.targets.wheel].packages" in action["feedback"]
     assert orchestrator._state.current_stage == "project_setup"
+
+
+def test_unverified_setup_result_records_core_failure_event(
+    tmp_path: Path,
+) -> None:
+    with SQLiteEventStore(tmp_path / "events.db") as events:
+        orchestrator = _EnvelopeTestOrchestrator(
+            project_root=tmp_path,
+            gate_runner=lambda gate_names, project_root: {
+                name: MagicMock(passed=True, message="ok") for name in gate_names
+            },
+            guardrail=MagicMock(check=MagicMock(return_value=MagicMock(action="pass"))),
+            event_store=events,
+        )
+        initial = orchestrator.init("建立一个最小 Python 项目")
+
+        action = orchestrator.tick_dict({
+            "stage": "project_setup",
+            "result_type": "project_setup_completed",
+            "artifacts": ["pyproject.toml"],
+        })
+
+        stream = events.load_stream(initial["thread_id"])
+        failures = [
+            event for event in stream
+            if event.event_type is LoopEventType.PROJECT_SETUP_FAILED
+        ]
+        next_action = next(
+            event for event in stream
+            if event.event_type is LoopEventType.ACTION_ISSUED
+            and event.payload["action"]["message_id"] == action["message_id"]
+        )
+
+    assert len(failures) == 1
+    assert failures[0].payload["failure_code"] == "PROJECT_SETUP_UNVERIFIED"
+    assert failures[0].payload["source"] == "core_validation"
+    assert initial["missing_capabilities"][0] in failures[0].payload["failure_summary"]
+    assert len(failures[0].payload["failure_summary"]) <= 512
+    assert failures[0].causation_id == "test-result-1"
+    assert failures[0].sequence < next_action.sequence
+
+
+def test_setup_does_not_advance_without_declared_unittest_command(
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("按 design.md 建立零依赖 Python 项目")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "setup_smoke.py").write_text(
+        '"""AE_SETUP_SMOKE: tooling only."""\n', encoding="utf-8",
+    )
+    tests_root = tmp_path / "tests"
+    tests_root.mkdir()
+    (tests_root / "test_smoke.py").write_text(
+        "import unittest\n\n"
+        "class SmokeTest(unittest.TestCase):\n"
+        "    def test_runner(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='stdlib-demo'\nversion='0.1.0'\n"
+        "requires-python='>=3.11'\ndependencies=[]\n",
+        encoding="utf-8",
+    )
+
+    action = orchestrator.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_completed",
+        "artifacts": ["pyproject.toml", "src", "tests"],
+    })
+
+    assert action["action"] == "project_setup_required"
+    assert action["stage"] == "project_setup"
+    assert action["missing_capabilities"] == ["test_command"]
+    assert action["feedback"].startswith("PROJECT_SETUP_UNVERIFIED")
+
+
+def test_setup_runs_declared_unittest_gate_before_advancing(
+    tmp_path: Path,
+) -> None:
+    seen_gates: list[str] = []
+
+    def gate_runner(gate_names, project_root):
+        seen_gates.extend(gate_names)
+        return {
+            name: MagicMock(passed=True, message="ok") for name in gate_names
+        }
+
+    guardrail = MagicMock()
+    guardrail.check.return_value = MagicMock(action="pass")
+    orchestrator = _EnvelopeTestOrchestrator(
+        project_root=tmp_path,
+        gate_runner=gate_runner,
+        guardrail=guardrail,
+    )
+    orchestrator.init("按 design.md 建立零依赖 Python 项目")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "setup_smoke.py").write_text(
+        '"""AE_SETUP_SMOKE: tooling only."""\n', encoding="utf-8",
+    )
+    tests_root = tmp_path / "tests"
+    tests_root.mkdir()
+    (tests_root / "test_smoke.py").write_text(
+        "import unittest\n\n"
+        "class SmokeTest(unittest.TestCase):\n"
+        "    def test_runner(self):\n"
+        "        self.assertTrue(True)\n",
+        encoding="utf-8",
+    )
+    command = [
+        ".venv/bin/python", "-m", "unittest", "discover", "-s", "tests", "-v",
+    ]
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='stdlib-demo'\nversion='0.1.0'\n"
+        "requires-python='>=3.11'\ndependencies=[]\n"
+        "[tool.auto-engineering.commands]\n"
+        f"test={json.dumps(command)}\n",
+        encoding="utf-8",
+    )
+
+    action = orchestrator.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_completed",
+        "artifacts": ["pyproject.toml", "src", "tests"],
+    })
+
+    assert action["action"] == "architect"
+    assert "test" in seen_gates
+    assert orchestrator._project_profile_resolution is not None
+    assert orchestrator._project_profile_resolution.profile is not None
+    assert orchestrator._project_profile_resolution.profile.commands["test"] == (
+        tuple(command)
+    )
 
 
 def test_repeated_setup_failure_enters_recoverable_resource_wait(
@@ -334,6 +950,33 @@ def test_setup_wait_fingerprint_is_persisted_as_project_state(
         assert projected.project_setup_failure_fingerprint == (
             orchestrator._state.project_setup_failure_fingerprint
         )
+
+
+def test_setup_baseline_content_hashes_are_persisted_at_init(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text(
+        "def existing(): return 1\n", encoding="utf-8"
+    )
+    (tmp_path / ".ae-state").mkdir()
+    with SQLiteEventStore(tmp_path / ".ae-state" / "events.db") as events:
+        orchestrator = _EnvelopeTestOrchestrator(
+            project_root=tmp_path,
+            gate_runner=lambda gate_names, project_root: {},
+            guardrail=MagicMock(
+                check=MagicMock(return_value=MagicMock(action="pass"))
+            ),
+            event_store=events,
+        )
+        initial = orchestrator.init("实现一个页面")
+
+        projected = events.load_projection(initial["thread_id"])
+        expected = hashlib.sha256(b"def existing(): return 1\n").hexdigest()
+        assert projected is not None
+        assert projected.project_setup_baseline_hashes == {
+            "src/main.py": expected,
+        }
 
 
 def test_invalid_setup_completion_after_resource_wait_returns_repair_action(
@@ -764,6 +1407,45 @@ def test_setup_test_root_wins_when_it_overlaps_source_root(tmp_path: Path) -> No
     assert orchestrator._project_setup_scope_violations(profile) == {}
 
 
+def test_setup_scope_allows_python_smoke_test_with_future_annotations(
+    tmp_path: Path,
+) -> None:
+    """标准 __future__ 声明不应让空工具链 smoke 被当成业务测试。"""
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("按 design.md 建立最小 Python 工程")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_smoke.py").write_text(
+        "from __future__ import annotations\n\n"
+        "def test_smoke():\n    pass\n",
+        encoding="utf-8",
+    )
+
+    profile = SimpleNamespace(source_roots=("src",), test_roots=("tests",))
+    assert orchestrator._project_setup_scope_violations(profile) == {}
+
+
+def test_setup_scope_allows_test_typescript_config_but_rejects_business_test(
+    tmp_path: Path,
+) -> None:
+    orchestrator = _orchestrator(tmp_path)
+    orchestrator.init("实现一个页面")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "tsconfig.json").write_text(
+        '{"compilerOptions":{"noEmit":true},"include":["**/*.ts"]}\n',
+        encoding="utf-8",
+    )
+    (tests / "feature.test.ts").write_text(
+        "test('feature', () => expect(true).toBe(true))\n", encoding="utf-8"
+    )
+
+    profile = SimpleNamespace(source_roots=("src",), test_roots=("tests",))
+    assert orchestrator._project_setup_scope_violations(profile) == {
+        "business_tests": ["tests/feature.test.ts"],
+    }
+
+
 def test_setup_recognizes_nested_conventional_test_root(tmp_path: Path) -> None:
     """src/__tests__ 是常见布局，即使 Profile 尚未显式声明也应识别。"""
     orchestrator = _orchestrator(tmp_path)
@@ -921,6 +1603,60 @@ def test_setup_snapshot_prunes_runtime_state_when_source_root_is_project_root(
     owner = SimpleNamespace(project_root=tmp_path)
 
     assert project_setup_snapshot_files(owner, profile) == ["src/main.py"]
+
+
+def test_setup_snapshot_excludes_metadata_even_when_profile_evidence_references_it(
+    tmp_path: Path,
+) -> None:
+    """ProjectProfile evidence 不能绕过文件遍历对 egg-info 的过滤。"""
+    source = tmp_path / "src" / "main.py"
+    metadata = tmp_path / "src" / "tagkit.egg-info" / "PKG-INFO"
+    source.parent.mkdir(parents=True)
+    metadata.parent.mkdir(parents=True)
+    source.write_text("print('ok')\n", encoding="utf-8")
+    metadata.write_text("generated metadata\n", encoding="utf-8")
+    profile = SimpleNamespace(
+        evidence=(SimpleNamespace(source="src/tagkit.egg-info/PKG-INFO"),),
+        source_roots=("src",),
+        test_roots=(),
+    )
+    owner = SimpleNamespace(project_root=tmp_path)
+
+    assert project_setup_snapshot_files(owner, profile) == ["src/main.py"]
+
+
+def test_setup_snapshot_excludes_single_file_package_metadata(
+    tmp_path: Path,
+) -> None:
+    """文件形态的 egg-info 也属于构建产物，不得进入 Setup 快照。"""
+    source = tmp_path / "src" / "main.py"
+    metadata = tmp_path / "src" / "tagkit.egg-info"
+    dist_metadata = tmp_path / "src" / "tagkit.dist-info"
+    source.parent.mkdir(parents=True)
+    source.write_text("print('ok')\n", encoding="utf-8")
+    metadata.write_text("generated metadata\n", encoding="utf-8")
+    dist_metadata.write_text("generated metadata\n", encoding="utf-8")
+    profile = SimpleNamespace(
+        evidence=(),
+        source_roots=("src",),
+        test_roots=(),
+    )
+    owner = SimpleNamespace(project_root=tmp_path)
+
+    snapshot = project_setup_snapshot_files(owner, profile)
+    assert snapshot == ["src/main.py"]
+
+    def build_gate(_gate_names, _project_root):
+        metadata.write_text("rewritten build metadata\n", encoding="utf-8")
+        dist_metadata.write_text("rewritten build metadata\n", encoding="utf-8")
+        return {"test": {"passed": True, "message": "ok"}}
+
+    results, _ = TickGateRunner(
+        tmp_path,
+        gate_runner=build_gate,
+    ).run(snapshot, stage="project_setup")
+
+    assert results["test"]["passed"] is True
 
 
 def test_setup_allows_toolchain_smoke_using_safe_stdlib_modules(

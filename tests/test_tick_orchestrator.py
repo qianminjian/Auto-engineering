@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from auto_engineering.config.runtime_config import RuntimeConfig
 from auto_engineering.engine.design_doc import DesignDoc
 from auto_engineering.engine.state import EngineState
 from auto_engineering.engine.verification_layers import VerificationLayers
@@ -752,6 +753,9 @@ class TestFullLeafConvergence:
             "test_results": {"passed": 2, "failed": 0},
         }))
         assert "assurance_bundle" in critic["expected_format"]
+        assert o._transition_extensions("critic")["audit_scope_files"] == [
+            "foo.py"
+        ]
 
         done = o.tick(_make_result_file({
             "stage": "critic", "spawned": True,
@@ -832,13 +836,16 @@ class TestFullLeafConvergence:
             "missing_count": 0, "diverged_count": 0,
         }))
         assert a_verifier["stage"] == "system_deep_audit"
+        assert o._transition_extensions("system_deep_audit")[
+            "audit_scope_files"
+        ] == ["foo.py"]
 
         # 5. system_deep_audit (no P0/P1, design_coverage_ok)
         a_audit = o.tick(_make_result_file({
             "stage": "system_deep_audit", "spawned": True,
             "findings": [],
             "p0_count": 0, "p1_count": 0, "p2_count": 1,
-            "total_audited_files": 2,
+            "total_audited_files": 1,
             "design_docs_stale": False,
             "design_doc_suggestions": "",
             "missing_count": 0, "diverged_count": 0,
@@ -907,6 +914,9 @@ class TestPlateConvergence:
         # 组件 2 (Bar) 验完 → 无更多组件 → PLATE → plate_deep_audit
         a_after_bar = self._approve_component(o, "Bar", "b-Bar")
         assert a_after_bar["stage"] == "plate_deep_audit"
+        assert o._transition_extensions("plate_deep_audit")[
+            "audit_scope_files"
+        ] == ["foo.py", "bar.py"]
 
         # plate_deep_audit clean → 无更多板块 → PLATE → system_deep_audit (跳 system_verifier)
         a_plate = o.tick(_make_result_file({
@@ -1310,6 +1320,18 @@ class TestErrorHandling:
         assert action["action"] == "error"
         assert action["error_code"] == "RESULT_PARSE_ERROR"
 
+    @pytest.mark.parametrize("operation", ["tick", "validate"])
+    def test_invalid_utf8_result_returns_parse_error(self, operation: str) -> None:
+        o = _orchestrator()
+        o.init("req")
+        f = Path(tempfile.mktemp(suffix=".json"))
+        f.write_bytes(bytes([255]))
+
+        action = o.tick(f) if operation == "tick" else o.validate_result_file(f)
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "RESULT_PARSE_ERROR"
+
 
 # ── plan_refine limit ──
 
@@ -1530,18 +1552,20 @@ class TestRefineRequestDelivery:
             verification_id = f"b2-t{index * 2}"
             tasks.extend([
                 {
-                    "id": implementation_id,
-                    "kind": "implementation",
-                    "description": f"修复 {finding_id}",
-                    "module_ref": "§11",
-                    "file_targets": ["vitest.setup.ts"],
-                },
-                {
                     "id": verification_id,
                     "kind": "test",
                     "description": f"验证 {finding_id}",
                     "module_ref": "§11",
                     "file_targets": ["tests/setup.test.ts"],
+                    "depends_on": [],
+                },
+                {
+                    "id": implementation_id,
+                    "kind": "implementation",
+                    "description": f"修复 {finding_id}",
+                    "module_ref": "§11",
+                    "file_targets": ["vitest.setup.ts"],
+                    "depends_on": [verification_id],
                 },
             ])
             obligations.append({
@@ -2170,7 +2194,7 @@ class TestProgressWiring:
         a = o.tick(_make_result_file({
             "stage": "system_deep_audit", "spawned": True, "findings": [],
             "p0_count": 0, "p1_count": 0, "p2_count": 1,
-            "total_audited_files": 2, "design_docs_stale": False,
+            "total_audited_files": 1, "design_docs_stale": False,
             "design_doc_suggestions": "", "missing_count": 0, "diverged_count": 0,
         }))
         assert a["verdict"] == "GOAL_ACHIEVED"
@@ -2183,11 +2207,15 @@ class TestProgressWiring:
 # ── T7c: Phase 0 Pre-flight Gap Analysis (gap_scan/gap_review/research) ──
 
 
-def _init_design(o: TickOrchestrator, tmp_path) -> None:
+def _init_design(
+    o: TickOrchestrator,
+    tmp_path,
+    design_text: str = "## §B2 StageRouter\n\ncontent\n",
+) -> None:
     """init --design-doc 模式 → 进入 gap_scan."""
     (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
     design = tmp_path / "design.md"
-    design.write_text("## §B2 StageRouter\n\ncontent\n", encoding="utf-8")
+    design.write_text(design_text, encoding="utf-8")
     _prepare_existing_project(tmp_path)
     o.project_root = tmp_path
     o.init("req", design_doc_path=str(design))
@@ -2420,6 +2448,79 @@ class TestPhase0GapScan:
         assert action["action"] == "error"
         assert action["error_code"] == "GAP_ANALYSIS_INCOMPLETE"
 
+    def test_gap_scan_reports_all_incomplete_gap_ids_in_one_rejection(
+        self, tmp_path,
+    ) -> None:
+        o = _orchestrator()
+        _init_design(o, tmp_path)
+        gaps = [
+            {**_GAP_B2, "id": "gap-evidence", "evidence": []},
+            {**_GAP_B2, "id": "gap-impact", "impact": []},
+        ]
+
+        action = o.tick(_gap_scan_result(gaps))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_INCOMPLETE"
+        assert 'gap_ids=["gap-evidence","gap-impact"]' in action["message"]
+
+    def test_gap_scan_reports_all_invalid_clarity_gap_ids_in_one_rejection(
+        self, tmp_path,
+    ) -> None:
+        o = _orchestrator()
+        _init_design(o, tmp_path)
+        gaps = [
+            {**_GAP_B2, "id": "gap-clarity-a", "clarity": "clear"},
+            {**_GAP_B2, "id": "gap-clarity-b", "clarity": "unknown"},
+        ]
+
+        action = o.tick(_gap_scan_result(gaps))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_CLARITY_INVALID"
+        assert 'gap_ids=["gap-clarity-a","gap-clarity-b"]' in action["message"]
+
+    def test_gap_scan_rejects_missing_gap_id_before_gap_review(self, tmp_path) -> None:
+        o = _orchestrator()
+        _init_design(o, tmp_path)
+        gap = {key: value for key, value in _GAP_B2.items() if key != "id"}
+
+        action = o.tick(_gap_scan_result([gap]))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_ID_INVALID"
+        assert 'gap_ids=["index-0"]' in action["message"]
+
+    def test_gap_scan_rejects_duplicate_gap_ids_before_gap_review(self, tmp_path) -> None:
+        o = _orchestrator()
+        _init_design(o, tmp_path)
+        gaps = [
+            {**_GAP_B2, "id": "gap-A"},
+            {**_GAP_B2, "id": "gap-A", "summary": "第二个缺口"},
+            {**_GAP_B2, "id": "gap-A", "summary": "第三个缺口"},
+            {**_GAP_B2, "id": "gap-B"},
+            {**_GAP_B2, "id": "gap-B", "summary": "第四个缺口"},
+        ]
+
+        action = o.tick(_gap_scan_result(gaps))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_ID_DUPLICATE"
+        assert 'gap_ids=["gap-A","gap-B"]' in action["message"]
+
+    def test_gap_scan_rejects_gap_ref_outside_canonical_design_sections(
+        self, tmp_path,
+    ) -> None:
+        o = _orchestrator()
+        _init_design(o, tmp_path)
+        gap = {**_GAP_B2, "design_section_ref": "§OUTSIDE"}
+
+        action = o.tick(_gap_scan_result([gap]))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_SECTION_INVALID"
+        assert 'gap_ids=["gap-B2"]' in action["message"]
+
     def test_gap_scan_with_gaps_routes_to_gap_review(self, tmp_path) -> None:
         o = _orchestrator()
         _init_design(o, tmp_path)
@@ -2427,6 +2528,46 @@ class TestPhase0GapScan:
         assert action["stage"] == "gap_review"
         assert action["action"] == "gap_review"
         assert action["current_gap"]["id"] == "gap-B2"
+
+    def test_gap_scan_without_gaps_is_recoverable_after_stage_advance(
+        self, tmp_path,
+    ) -> None:
+        """自动进入 Architect 后，EventStore 投影必须与事件重放一致。"""
+        (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
+        collector = MagicMock()
+        collector.collect.return_value = {
+            "provider": "test",
+            "usage_source": "test_fixture",
+            "input_tokens": 10,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 5,
+            "estimated": False,
+            "host_contexts": [],
+        }
+        o = _EnvelopeTestOrchestrator(
+            project_root=tmp_path,
+            gate_runner=_pass_gate_runner,
+            guardrail=_pass_guardrail(),
+            event_store=SQLiteEventStore(tmp_path / ".ae-state" / "events.db"),
+            runtime_config=RuntimeConfig(environ={
+                "AE_METRICS": "1",
+                "AE_TOKEN_TRACKING": "1",
+                "AE_PII_ENABLED": "0",
+            }),
+            usage_collector=collector,
+        )
+        _init_design(o, tmp_path)
+
+        action = o.tick(_gap_scan_result([]))
+
+        assert action["action"] == "architect"
+        assert o._event_store is not None
+        restored_state, restored_action = o._event_store.load_recovery_bundle(
+            o._state.thread_id
+        )
+        assert restored_state.tick == o._state.tick
+        assert restored_action["message_id"] == action["message_id"]
 
     def test_gap_scan_rejects_missing_clarity_for_explicit_design_items(
         self, tmp_path,
@@ -2456,6 +2597,136 @@ class TestPhase0GapScan:
 
         assert action["action"] == "error"
         assert action["error_code"] == "GAP_ANALYSIS_IMPLEMENTATION_MISCLASSIFIED"
+
+    def test_gap_scan_reports_all_implementation_only_gaps_in_one_rejection(
+        self, tmp_path,
+    ) -> None:
+        """同一 Result 中多个实现缺失不能逐项消耗同 Action 修复次数。"""
+        (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
+        design = tmp_path / "design.md"
+        design.write_text(
+            "## A1 Core\n\n### A1.1 Counter function\n\n"
+            "#### Contract\n\n- next_value(current, step) returns current + step.\n",
+            encoding="utf-8",
+        )
+        _prepare_existing_project(tmp_path)
+        o = _orchestrator()
+        o.project_root = tmp_path
+        o.init("req", design_doc_path=str(design))
+        implementation_gaps = [
+            {
+                **_GAP_B2,
+                "id": gap_id,
+                "design_section_ref": "§A1.1",
+                "clarity": "missing",
+                "summary": f"{target} 尚未实现",
+                "evidence": [f"{target} 文件不存在"],
+            }
+            for gap_id, target in (
+                ("gap-counter-source", "src/counter.py"),
+                ("gap-counter-test", "tests/test_counter.py"),
+            )
+        ]
+
+        action = o.tick(_gap_scan_result(implementation_gaps))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_IMPLEMENTATION_MISCLASSIFIED"
+        assert "gap-counter-source" in action["message"]
+        assert "gap-counter-test" in action["message"]
+
+    def test_gap_scan_rejects_partial_gap_supported_only_by_missing_files(
+        self, tmp_path,
+    ) -> None:
+        """partial 标签不能让纯实现缺失证据绕过明确设计契约保护。"""
+        (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
+        design = tmp_path / "design.md"
+        design.write_text(
+            "## A1 Core\n\n### A1.1 Counter function\n\n"
+            "#### Contract\n\n- next_value(current, step) returns current + step.\n",
+            encoding="utf-8",
+        )
+        _prepare_existing_project(tmp_path)
+        o = _orchestrator()
+        o.project_root = tmp_path
+        o.init("req", design_doc_path=str(design))
+        implementation_gap = {
+            **_GAP_B2,
+            "id": "gap-partial-implementation-only",
+            "design_section_ref": "§A1.1",
+            "clarity": "partial",
+            "summary": "counter.py 尚未实现，测试文件不存在",
+            "evidence": [
+                "src/canary_math/counter.py does not exist",
+                "tests/test_counter.py does not exist",
+                "Design specifies next_value(current, step) -> current + step",
+            ],
+            "problem_statement": (
+                "The implementation and tests are absent despite the complete contract."
+            ),
+        }
+
+        action = o.tick(_gap_scan_result([implementation_gap]))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_IMPLEMENTATION_MISCLASSIFIED"
+
+    def test_gap_scan_keeps_partial_gap_for_contract_omitted_by_design(
+        self, tmp_path,
+    ) -> None:
+        """明确接口中仍有未规定行为时，合法 partial gap 仍可进入 Review。"""
+        (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
+        design = tmp_path / "design.md"
+        design.write_text(
+            "## A1 Core\n\n### A1.1 Counter function\n\n"
+            "#### Contract\n\n- `next_value(current: int) -> int` returns an integer.\n",
+            encoding="utf-8",
+        )
+        _prepare_existing_project(tmp_path)
+        o = _orchestrator()
+        o.project_root = tmp_path
+        o.init("req", design_doc_path=str(design))
+        design_gap = {
+            **_GAP_B2,
+            "id": "gap-partial-design-omission",
+            "design_section_ref": "§A1.1",
+            "clarity": "partial",
+            "summary": "设计没有规定负数输入的行为",
+            "evidence": ["设计说明返回整数，但未定义负数输入是否有效"],
+            "problem_statement": "设计缺少负数输入约束，调用方无法确定边界行为。",
+        }
+
+        action = o.tick(_gap_scan_result([design_gap]))
+
+        assert action["action"] == "gap_review"
+        assert action["current_gap"]["id"] == "gap-partial-design-omission"
+
+    def test_gap_scan_rejects_unsupported_clarity_before_review(self, tmp_path) -> None:
+        """非法大小写不能绕过设计缺口分类保护并触发用户 Gate。"""
+        (tmp_path / ".ae-state").mkdir(parents=True, exist_ok=True)
+        design = tmp_path / "design.md"
+        design.write_text(
+            "## A1 Core\n\n### A1.1 Counter function\n\n"
+            "#### Contract\n\n- next_value(current, step) returns current + step.\n",
+            encoding="utf-8",
+        )
+        _prepare_existing_project(tmp_path)
+        o = _orchestrator()
+        o.project_root = tmp_path
+        o.init("req", design_doc_path=str(design))
+        invalid_gap = {
+            **_GAP_B2,
+            "id": "gap-invalid-clarity",
+            "design_section_ref": "§A1.1",
+            "clarity": "CLEAR",
+            "summary": "counter.py 尚未实现",
+            "evidence": ["src/canary_math/counter.py 文件不存在"],
+        }
+
+        action = o.tick(_gap_scan_result([invalid_gap]))
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "GAP_ANALYSIS_CLARITY_INVALID"
 
     def test_gap_scan_rejects_missing_clarity_for_explicit_paragraph_contract(
         self, tmp_path,
@@ -3016,7 +3287,10 @@ class TestPhase0Research:
 
     def test_two_research_gaps_return_to_review_before_architect(self, tmp_path) -> None:
         o = _orchestrator()
-        _init_design(o, tmp_path)
+        _init_design(
+            o, tmp_path,
+            design_text="## §B2 StageRouter\n\ncontent\n\n## §B3 Gateway\n\ncontent\n",
+        )
         gap_a = {**_GAP_B2, "id": "gap-A", "summary": "a"}
         gap_b = {**_GAP_B2, "id": "gap-B", "design_section_ref": "§B3", "summary": "b"}
         o.tick(_gap_scan_result([gap_a, gap_b]))
@@ -3597,6 +3871,70 @@ class TestT109PIIInbound:
         # PII 被脱敏
         assert "320102199001011234" not in validated.get("description", "")
 
+    def test_inbound_redact_preserves_engine_proofs(self, monkeypatch) -> None:
+        """PII 脱敏不得改写 Host 生成的证明令牌与 attestation。"""
+        monkeypatch.setenv("AE_PII_INBOUND", "redact")
+        o = _orchestrator()
+        o._pii_enabled = True
+        from auto_engineering.pii.redactor import PIIRedactor
+        o._pii_redactor = PIIRedactor()
+        o.init("req")
+        o._state.current_stage = "developer"
+        result = {
+            "stage": "developer",
+            "spawn_proof_token": "api_key=generated-proof",
+            "worker_attestations": [{"actual_model": "trusted-model"}],
+            "description": "手机号 13800138000",
+        }
+
+        validated = o._scan_inbound_for_pii(result)
+
+        assert isinstance(validated, dict)
+        assert validated["spawn_proof_token"] == result["spawn_proof_token"]
+        assert validated["worker_attestations"] == result["worker_attestations"]
+        assert "13800138000" not in validated["description"]
+
+    def test_inbound_redact_rejects_pii_in_host_attestation(self, monkeypatch) -> None:
+        """redact 模式不能改写证明；证明含 PII 时须在持久化前拒绝。"""
+        monkeypatch.setenv("AE_PII_INBOUND", "redact")
+        o = _orchestrator()
+        o._pii_enabled = True
+        from auto_engineering.pii.redactor import PIIRedactor
+        o._pii_redactor = PIIRedactor()
+        o.init("req")
+        o._state.current_stage = "developer"
+        result = {
+            "stage": "developer",
+            "spawn_proof_token": "generated-proof-token",
+            "worker_attestations": [{"actual_model": "api_key=provider-value"}],
+        }
+
+        validated = o._scan_inbound_for_pii(result)
+
+        assert isinstance(validated, ErrorResponse)
+        assert validated.error_code == "PII_BLOCKED_INBOUND"
+
+    def test_inbound_block_ignores_engine_proofs(self, monkeypatch) -> None:
+        """block 模式只拒绝业务内容中的 PII，不把引擎证明误判为密钥。"""
+        monkeypatch.setenv("AE_PII_INBOUND", "block")
+        o = _orchestrator()
+        o._pii_enabled = True
+        from auto_engineering.pii.redactor import PIIRedactor
+        o._pii_redactor = PIIRedactor()
+        o.init("req")
+        o._state.current_stage = "developer"
+        result = {
+            "stage": "developer",
+            "spawn_proof_token": "generated-proof-token",
+            "worker_attestations": [{"actual_model": "trusted-model"}],
+            "description": "clean result",
+        }
+
+        validated = o._scan_inbound_for_pii(result)
+
+        assert isinstance(validated, dict)
+        assert validated == result
+
     def test_inbound_block_mode(self, monkeypatch) -> None:
         """AE_PII_INBOUND=block: PII 命中 → ErrorResponse 拒绝."""
         monkeypatch.setenv("AE_PII_INBOUND", "block")
@@ -3616,6 +3954,7 @@ class TestT109PIIInbound:
         from auto_engineering.loop.actions import ErrorResponse
         assert isinstance(validated, ErrorResponse)
         assert validated.error_code == "PII_BLOCKED_INBOUND"
+        assert "PERSONAL_ID:1" in validated.message
 
     def test_inbound_no_pii_clean_result(self) -> None:
         """无 PII 的 result 原样通过."""
@@ -3790,6 +4129,10 @@ class TestF8ActionContextInjection:
         plate.components = [c1]
         bs = MagicMock()
         bs.current_plate.return_value = plate
+        bs.batch_plan = [{
+            "component": "voice-id.ts — Voice ID 校验",
+            "tasks": [{"file_targets": ["voice-id.ts"]}],
+        }]
         state = EngineState(thread_id="t", current_stage="plate_deep_audit")
         plan = b.build_plan(state, batch_state=bs)
         from auto_engineering.loop.effects import EffectExecutor
@@ -3803,6 +4146,12 @@ class TestF8ActionContextInjection:
         prompt = (tmp_path / invocations[0]["prompt_ref"]).read_text(encoding="utf-8")
         assert "工具模块" in prompt
         assert "voice-id.ts — Voice ID 校验" in prompt
+        context_start = prompt.index("本次任务上下文")
+        context_end = prompt.index("输出契约", context_start)
+        audit_context = prompt[context_start:context_end]
+        assert '"audit_scope"' in audit_context
+        assert '"files"' in audit_context
+        assert '"voice-id.ts"' in audit_context
         assert "prompt" not in invocations[0]
         assert len({a["receipt_path"] for a in invocations}) == 3
         assert all(a["receipt_path"].endswith(".json") for a in invocations)
@@ -4003,6 +4352,63 @@ class TestF7SpawnProofForgery:
             assert response.error_code == "HOST_EVIDENCE_INVALID"
             assert "SPAWN_PROOF_TOKEN_MISMATCH" in response.message
 
+    @pytest.mark.parametrize(
+        ("overrides", "expected_code"),
+        [
+            ({"spawn_error_code": "UNSUPPORTED_FAILURE"}, "SPAWN_FAILURE_CODE_INVALID"),
+            ({"spawn_error": "  "}, "SPAWN_FAILURE_DETAIL_REQUIRED"),
+            (
+                {
+                    "spawn_error_code": "HOST_WORKER_TIMEOUT",
+                    "spawn_retry_attempt": None,
+                },
+                "HOST_WORKER_RETRY_ATTEMPT_INVALID",
+            ),
+            (
+                {
+                    "spawn_error_code": "HOST_WORKER_TIMEOUT",
+                    "spawn_retry_attempt": True,
+                },
+                "HOST_WORKER_RETRY_ATTEMPT_INVALID",
+            ),
+            (
+                {
+                    "spawn_error_code": "HOST_WORKER_TIMEOUT",
+                    "spawn_retry_attempt": 0,
+                },
+                "HOST_WORKER_RETRY_ATTEMPT_INVALID",
+            ),
+            (
+                {
+                    "spawn_error_code": "HOST_PROTOCOL_FAILURE",
+                    "spawn_retry_attempt": 0,
+                },
+                "HOST_WORKER_RETRY_ATTEMPT_INVALID",
+            ),
+        ],
+    )
+    def test_prevalidation_rejects_invalid_worker_failure_receipts_without_advancing(
+        self, tmp_path, overrides, expected_code,
+    ):
+        o = self._setup_critic(tmp_path, "pending")
+        active_message_id = o._active_action["message_id"]
+        tick_before = o._state.tick
+        result = {
+            "stage": "critic",
+            "spawned": False,
+            "spawn_error_code": "HOST_WORKER_TIMEOUT",
+            "spawn_error": "native worker wait deadline exceeded",
+            "spawn_retry_attempt": 1,
+            **overrides,
+        }
+
+        response = o._validate_result_dict(result)
+
+        assert isinstance(response, ErrorResponse)
+        assert response.error_code == expected_code
+        assert o._active_action["message_id"] == active_message_id
+        assert o._state.tick == tick_before
+
     def test_agent_capacity_failure_preserves_active_action_for_retry(self, tmp_path):
         o = self._setup_critic(tmp_path, "pending")
         active_message_id = o._active_action["message_id"]
@@ -4047,6 +4453,71 @@ class TestF7SpawnProofForgery:
         assert o._active_action["message_id"] == active_message_id
         assert o._state.tick == tick_before
         assert o._state.guardrail_retry_counters == counters_before
+
+    @pytest.mark.parametrize("retry_attempt", [0, -1])
+    def test_direct_tick_rejects_nonpositive_worker_timeout_retry_attempt(
+        self, tmp_path, retry_attempt,
+    ):
+        o = self._setup_critic(tmp_path, "pending")
+        active_message_id = o._active_action["message_id"]
+        tick_before = o._state.tick
+
+        action = o.tick_dict({
+            "stage": "critic",
+            "spawned": False,
+            "spawn_error_code": "HOST_WORKER_TIMEOUT",
+            "spawn_error": "native worker wait deadline exceeded",
+            "spawn_retry_attempt": retry_attempt,
+        })
+
+        assert action["action"] == "error"
+        assert action["error_code"] == "HOST_WORKER_RETRY_ATTEMPT_INVALID"
+        assert o._active_action["message_id"] == active_message_id
+        assert o._state.tick == tick_before
+
+    @pytest.mark.parametrize(
+        ("receipt", "expected_code"),
+        [
+            (
+                {
+                    "spawn_error_code": "UNSUPPORTED_FAILURE",
+                    "spawn_error": "synthetic failure",
+                },
+                "SPAWN_FAILURE_CODE_INVALID",
+            ),
+            (
+                {
+                    "spawn_error_code": "HOST_AGENT_CAPACITY",
+                    "spawn_error": "  ",
+                },
+                "SPAWN_FAILURE_DETAIL_REQUIRED",
+            ),
+            (
+                {
+                    "spawn_error_code": "HOST_WORKER_TIMEOUT",
+                    "spawn_retry_attempt": 1,
+                },
+                "SPAWN_FAILURE_DETAIL_REQUIRED",
+            ),
+        ],
+    )
+    def test_direct_tick_rejects_malformed_worker_failure_receipts_before_routing(
+        self, tmp_path, receipt, expected_code,
+    ):
+        o = self._setup_critic(tmp_path, "pending")
+        active_message_id = o._active_action["message_id"]
+        tick_before = o._state.tick
+
+        action = o.tick_dict({
+            "stage": "critic",
+            "spawned": False,
+            **receipt,
+        })
+
+        assert action["action"] == "error"
+        assert action["error_code"] == expected_code
+        assert o._active_action["message_id"] == active_message_id
+        assert o._state.tick == tick_before
 
 
     def test_second_worker_timeout_exhausts_retry_without_replacing_action(
@@ -4312,3 +4783,30 @@ class TestDeveloperInstruction:
         state = EngineState(thread_id="t", current_stage="developer", plan="plan")
         _action, prompt = _materialize_worker_action(b, state)
         assert "无 task 明细" in prompt  # 优雅降级
+
+    def test_verification_only_batch_requires_empty_files_changed(self, tmp_path):
+        from auto_engineering.loop.action_builder import ActionBuilder
+
+        builder = ActionBuilder(tmp_path)
+        batch_state = MagicMock()
+        batch_state.current_component_name.return_value = "CanaryMath"
+        batch_state.current_batch_id.return_value = "B3"
+        task = MagicMock()
+        task.id = "B3-T1"
+        task.description = "运行测试验证已有实现"
+        task.expected_output = "测试全部通过"
+        task.target_files = []
+        task.depends_on = []
+        batch_state.current_batch_tasks.return_value = [task]
+        batch_state.current_batch.return_value = {"design_sections": []}
+        state = EngineState(thread_id="t", current_stage="developer", plan="plan")
+
+        action, prompt = _materialize_worker_action(
+            builder, state, batch_state=batch_state, plan=MagicMock()
+        )
+
+        assert "当前批次所有 file_targets 均为空" in prompt
+        assert "files_changed 必须为 []" in prompt
+        assert "不得把历史批次文件列为本批变更" in prompt
+        assert "协调器必须原样采用 Worker 的 files_changed" in action["instruction"]
+        assert "不得根据 Git 状态补入历史文件" in action["instruction"]

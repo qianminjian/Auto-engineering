@@ -42,6 +42,7 @@ _CONTRACTS: Mapping[str, StagePromptContract] = MappingProxyType({
         (
             "design_doc_path", "project_root", "requirement",
             "project_profile_summary", "host_design_sections",
+            "section_findings_template",
         ),
         optional_context=("design_authority", "design_decision_ledger"),
     ),
@@ -107,7 +108,7 @@ _CONTRACTS: Mapping[str, StagePromptContract] = MappingProxyType({
     "plate_deep_audit": StagePromptContract(
         "plate_deep_audit",
         ExecutionMode.MULTI_WORKER,
-        ("plate", "components"),
+        ("plate", "components", "audit_scope"),
         ("contract_dataflow", "architecture", "code_quality_virtualization"),
         ("design_authority", "design_decision_ledger", "engineering_sections"),
         artifact_kinds=("audit_report", "source_snapshot"),

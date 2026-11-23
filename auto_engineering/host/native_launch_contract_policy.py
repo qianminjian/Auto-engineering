@@ -21,6 +21,7 @@ _WAIT_TOOLS = {
     HostPlatform.CODEX.value: {
         "collaboration.wait_agent",
         "multi_agent_v1__wait_agent",
+        "wait",
     },
 }
 _PROMPT_FIELDS = ("prompt", "message", "instructions")
@@ -49,6 +50,26 @@ _ASSEMBLER_OWNED_WORK_FILE = re.compile(
 _WORKER_OUTCOME = re.compile(r"\.ae-state/host-runtime/worker-outcomes(?:/|$)")
 _BINDING_DESIGN_TOOLS = {"Edit", "Write", "MultiEdit", "apply_patch"}
 _LAUNCH_HEADER = "AUTO_ENGINEERING_NATIVE_WORKER_LAUNCH_V1\nVERBATIM=1;NO_EXTRA\n"
+
+
+def _apply_patch_target_paths(tool_input: Mapping[str, object]) -> list[str]:
+    """从 apply_patch wire 输入中提取实际写入目标。"""
+
+    patch = tool_input.get("patch")
+    if not isinstance(patch, str):
+        patch = tool_input.get("command")
+    if not isinstance(patch, str):
+        return []
+    targets: list[str] = []
+    for line in patch.splitlines():
+        match = re.match(r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$", line)
+        if match is not None:
+            targets.append(match.group(1))
+            continue
+        move = re.match(r"^\*\*\* Move to:\s*(.+?)\s*$", line)
+        if move is not None:
+            targets.append(move.group(1))
+    return targets
 
 
 def option(command: str, name: str) -> str | None:
@@ -160,6 +181,11 @@ def validate_worker_prompt_read(
 def validate_spawn_prompt(
     *, platform: str, tool_input: Mapping[str, object], workers: Sequence[Mapping[str, object]]
 ) -> None:
+    if (
+        platform == HostPlatform.CLAUDE_CODE.value
+        and "isolation" in tool_input
+    ):
+        raise NativeLaunchGuardError("NATIVE_WORKER_ISOLATION_MISMATCH")
     prompt = next(
         (
             tool_input.get(field)
@@ -265,6 +291,37 @@ def validate_record_command(
         raise NativeLaunchGuardError("NATIVE_PROJECT_ROOT_INVALID") from None
     if actual_root != project_root.resolve():
         raise NativeLaunchGuardError("NATIVE_PROJECT_ROOT_MISMATCH")
+    worker_status = option(command, "--worker-status")
+    native_handle = option(command, "--native-worker-handle")
+    if worker_status == "completed":
+        observed_status = worker.get("native_worker_status")
+        observed_handle = worker.get("native_worker_handle")
+        if observed_handle is not None and native_handle != observed_handle:
+            raise NativeLaunchGuardError("NATIVE_WORKER_HANDLE_MISMATCH")
+        if observed_status is None or observed_handle is None:
+            raise NativeLaunchGuardError("NATIVE_WORKER_OBSERVATION_MISSING")
+        if observed_status != "completed":
+            raise NativeLaunchGuardError("NATIVE_WORKER_STATUS_MISMATCH")
+    elif worker_status:
+        observed_status = worker.get("native_worker_status")
+        if observed_status is not None:
+            status_aliases = {
+                "timeout": "timed_out",
+                "timed_out": "timed_out",
+                "errored": "failed",
+                "failed": "failed",
+            }
+            if status_aliases.get(worker_status, worker_status) != status_aliases.get(
+                str(observed_status), str(observed_status)
+            ):
+                raise NativeLaunchGuardError("NATIVE_WORKER_STATUS_MISMATCH")
+            observed_handle = worker.get("native_worker_handle")
+            if native_handle != observed_handle:
+                raise NativeLaunchGuardError("NATIVE_WORKER_HANDLE_MISMATCH")
+        elif native_handle is not None:
+            # A host that failed before producing an observation may report a
+            # failed status, but it cannot invent a native identity.
+            raise NativeLaunchGuardError("NATIVE_WORKER_OBSERVATION_MISSING")
 
 
 def validate_finalize_command(

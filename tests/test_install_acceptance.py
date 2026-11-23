@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -10,6 +11,22 @@ from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
+
+from scripts.build_release import build_archive
+from tests.release_archive_fixtures import rewrite_archive_members
+from tests.subprocess_env import build_test_subprocess_env
+
+
+def test_packaged_claude_smoke_checks_attempt_record_before_launch(
+    tmp_path: Path,
+) -> None:
+    from scripts.install_acceptance import _verify_packaged_claude_attempt_manifest
+
+    evidence = _verify_packaged_claude_attempt_manifest(
+        Path(__file__).parents[1], tmp_path, build_test_subprocess_env(),
+    )
+
+    assert evidence == ["claude_attempt_manifest"]
 
 
 def test_verify_event_store_lifecycle_checks_status_and_resume(
@@ -183,6 +200,7 @@ def test_archive_smoke_supplies_host_session_identity() -> None:
     assert claude["CLAUDE_CODE"] == "1"
     assert claude["CLAUDE_CODE_SESSION_ID"] == "release-acceptance"
     assert codex["CODEX_THREAD_ID"] == "release-acceptance"
+    assert codex["CODEX_SESSION_ID"] == "release-acceptance"
 
 
 def test_archive_smoke_contract_keeps_runtime_config_optional() -> None:
@@ -247,10 +265,71 @@ def test_archive_build_info_is_validated_before_smoke(tmp_path: Path) -> None:
     }
 
 
+def test_accept_archive_rejects_tampered_payload_before_extraction(
+    tmp_path: Path,
+) -> None:
+    from scripts.install_acceptance import accept_archive
+
+    source_root = Path(__file__).parents[1]
+    archive = build_archive(source_root, tmp_path / "release.tar.gz")
+    tampered = tmp_path / "tampered.tar.gz"
+    rewrite_archive_members(
+        archive,
+        tampered,
+        ("plugins/auto-engineering/scripts/install_acceptance.py",),
+    )
+    workspace = tmp_path / "workspace"
+
+    with pytest.raises(ValueError, match="CANDIDATE_PLUGIN_PROJECTION_MISMATCH"):
+        accept_archive(tampered, "codex", workspace)
+
+    assert not workspace.exists()
+
+
+def test_accept_archive_reports_exact_archive_file_sha256(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import install_acceptance
+
+    archive = build_archive(Path(__file__).parents[1], tmp_path / "release.tar.gz")
+    expected_archive_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
+    monkeypatch.setattr(install_acceptance, "check_host_package", lambda *_args: [])
+    monkeypatch.setattr(install_acceptance, "_hermetic_sync", lambda *_args: None)
+    monkeypatch.setattr(
+        install_acceptance, "_verify_build_identity_preflight", lambda *_args: [],
+    )
+    monkeypatch.setattr(
+        install_acceptance, "_verify_event_store_lifecycle", lambda *_args: [],
+    )
+    monkeypatch.setattr(
+        install_acceptance, "_verify_runtime_semantic_contract", lambda *_args: [],
+    )
+
+    def fake_run(command: list[str], **_kwargs: object) -> CompletedProcess[str]:
+        if "doctor" in command:
+            stdout = "宿主模式已启用"
+        elif "--help" in command:
+            stdout = "--record-worker-outcome --isolation-evidence"
+        elif "--init" in command:
+            stdout = json.dumps({"action": "project_setup_required"})
+        else:
+            stdout = ""
+        return CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(install_acceptance, "_run", fake_run)
+
+    report = install_acceptance.accept_archive(archive, "codex", tmp_path / "workspace")
+
+    assert report["archive_smoke"]["archive_sha256"] == expected_archive_sha256
+    assert report["archive_smoke"]["content_sha256"] != expected_archive_sha256
+    assert report["product_install"]["status"] == "not_run"
+
+
 def test_install_acceptance_direct_script_bootstraps_core_package() -> None:
     script = Path(__file__).parents[1] / "scripts" / "install_acceptance.py"
     result = subprocess.run(
-        ["/usr/bin/python3", str(script), "--help"],
+        [sys.executable, str(script), "--help"],
         capture_output=True,
         text=True,
         check=False,
@@ -258,6 +337,39 @@ def test_install_acceptance_direct_script_bootstraps_core_package() -> None:
 
     assert result.returncode == 0
     assert "--archive" in result.stdout
+
+
+def test_windows_archive_runner_uses_available_posix_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import install_acceptance
+
+    runner = tmp_path / "ae-run"
+    runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr(install_acceptance.shutil, "which", lambda name: "C:/Git/bin/sh.exe")
+
+    command = install_acceptance._command_for_platform(
+        [str(runner), "doctor"], platform="win32",
+    )
+
+    assert command == ["C:/Git/bin/sh.exe", str(runner), "doctor"]
+
+
+def test_windows_archive_runner_reports_missing_posix_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import install_acceptance
+
+    runner = tmp_path / "ae-run"
+    runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    monkeypatch.setattr(install_acceptance.shutil, "which", lambda _name: None)
+
+    with pytest.raises(RuntimeError, match="WINDOWS_POSIX_SHELL_REQUIRED"):
+        install_acceptance._command_for_platform(
+            [str(runner), "doctor"], platform="win32",
+        )
 
 
 def test_main_reports_product_install_as_not_run(

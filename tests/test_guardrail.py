@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -45,13 +44,13 @@ from auto_engineering.loop.guardrails.stateful import (
     aggregate_files_sha,
 )
 from auto_engineering.pii.guardrail import PIIGuardrail
+from tests.subprocess_env import build_test_subprocess_env
 
 # ---------- helpers ----------
 
 def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> None:
     """在指定目录下跑 git 命令（不抛错）."""
-    full_env = dict(os.environ)
-    full_env.update(env or {})
+    full_env = build_test_subprocess_env(env)
     subprocess.run(
         ["git", "-C", str(cwd), *args],
         check=True,
@@ -433,6 +432,38 @@ class TestGitDiffExists:
             "developer", state, project_root=tmp_path,
         )
         assert result.action == "pass"
+
+    def test_pass_targetless_test_batch_without_diff(self, tmp_path: Path) -> None:
+        """仅测试/契约测试任务可用零文件变更进入 Core Gate。"""
+        repo = _make_git_repo(tmp_path)
+        state = EngineState(test_results={"passed": 1, "failed": 0})
+        state.files_changed = []
+        state.batch_state = _StubBatchState([
+            _StubTask("b3-t1", [], kind="test"),
+        ])
+        state._plan = object()  # type: ignore[attr-defined]
+
+        result = GitDiffExists().check(
+            "developer", state, project_root=repo,
+        )
+
+        assert result.action == "pass"
+
+    def test_targetless_implementation_batch_still_requires_diff(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = _make_git_repo(tmp_path)
+        state = EngineState(test_results={"passed": 1, "failed": 0})
+        state.batch_state = _StubBatchState([
+            _StubTask("b3-t1", [], kind="implementation"),
+        ])
+        state._plan = object()  # type: ignore[attr-defined]
+
+        result = GitDiffExists().check(
+            "developer", state, project_root=repo,
+        )
+
+        assert result.action == "retry"
 
     def test_pass_verification_only_batch_from_runtime_handles(self, tmp_path: Path) -> None:
         """Guardrail 使用 TickOrchestrator 注入的 _runtime_ctx 句柄。"""
@@ -893,9 +924,16 @@ class TestNoDeferredBlockingGap:
 class _StubTask:
     """轻量 Task 替身 (REDGuardrail 只读 .id / .target_files)."""
 
-    def __init__(self, task_id: str, target_files: list[str]) -> None:
+    def __init__(
+        self,
+        task_id: str,
+        target_files: list[str],
+        *,
+        kind: str = "implementation",
+    ) -> None:
         self.id = task_id
         self.target_files = target_files
+        self.kind = kind
 
 
 class _StubBatchState:
