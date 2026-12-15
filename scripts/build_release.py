@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import json
@@ -28,6 +29,7 @@ REQUIRED_PATHS = (
     Path("scripts/install_codex_local.py"),
     Path("scripts/install_claude_local.py"),
     Path("scripts/host_cli_signature.py"),
+    Path("scripts/windows_host_cli_signature.ps1"),
     Path("scripts/installation_registry.py"),
     Path("scripts/product_acceptance.py"),
     Path("scripts/collect_product_evidence.py"),
@@ -35,6 +37,14 @@ REQUIRED_PATHS = (
     Path("scripts/business_gate_contract.py"),
     Path("scripts/event_store_paths.py"),
     Path("scripts/canary_recovery.py"),
+    Path("scripts/l3_scenario_binding.py"),
+    Path("scripts/l3_structure_rejection.py"),
+    Path("scripts/l3_core_scenarios.py"),
+    Path("scripts/l3_host_output.py"),
+    Path("scripts/l3_product_scenarios.py"),
+    Path("scripts/collect_l3_scenarios.py"),
+    Path("tests/fixtures/golden/l3_canary_design.md"),
+    Path("tests/fixtures/golden/l3_structure_rejection_design.md"),
     Path("auto_engineering"),
     Path("pyproject.toml"),
     Path("uv.lock"),
@@ -79,13 +89,43 @@ def _validate_release_source(root: Path) -> None:
 
 
 def _archive_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-    """排除缓存、字节码和本地元数据。"""
+    """排除本地元数据，并固定归档成员的可变元数据。"""
     path = Path(info.name)
     if any(part in _EXCLUDED_PARTS for part in path.parts):
         return None
     if path.name.endswith((".pyc", ".pyo")) or path.name == ".DS_Store":
         return None
+    info.mtime = 0
+    info.uid = 0
+    info.gid = 0
+    info.uname = ""
+    info.gname = ""
+    info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
     return info
+
+
+def _add_source(
+    package: tarfile.TarFile,
+    source: Path,
+    arcname: Path,
+) -> None:
+    """按路径排序加入文件，避免文件系统遍历顺序影响归档。"""
+    package.add(
+        source,
+        arcname=arcname.as_posix(),
+        recursive=False,
+        filter=_archive_filter,
+    )
+    if source.is_dir():
+        for path in sorted(
+            source.rglob("*"), key=lambda item: item.relative_to(source).as_posix()
+        ):
+            package.add(
+                path,
+                arcname=(arcname / path.relative_to(source)).as_posix(),
+                recursive=False,
+                filter=_archive_filter,
+            )
 
 
 def _add_json(
@@ -170,7 +210,7 @@ def _marketplace_manifests(root: Path) -> tuple[dict[str, object], dict[str, obj
     plugin = json.loads(
         (root / ".codex-plugin/plugin.json").read_text(encoding="utf-8")
     )
-    codex = {
+    codex: dict[str, object] = {
         "name": "auto-engineering",
         "interface": {"displayName": "Auto-Engineering"},
         "plugins": [
@@ -206,21 +246,15 @@ def build_archive(root: Path, output: Path) -> Path:
     _validate_release_source(resolved_root)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(output, "w:gz") as package:
+    with (
+        output.open("wb") as raw,
+        gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as package,
+    ):
         for relative in REQUIRED_PATHS:
-            package.add(
-                resolved_root / relative,
-                arcname=relative.as_posix(),
-                recursive=True,
-                filter=_archive_filter,
-            )
+            _add_source(package, resolved_root / relative, relative)
             if relative not in _PLUGIN_EXCLUDED_PATHS:
-                package.add(
-                    resolved_root / relative,
-                    arcname=(_PLUGIN_ROOT / relative).as_posix(),
-                    recursive=True,
-                    filter=_archive_filter,
-                )
+                _add_source(package, resolved_root / relative, _PLUGIN_ROOT / relative)
         claude_marketplace, codex_marketplace = _marketplace_manifests(resolved_root)
         _add_json(
             package,

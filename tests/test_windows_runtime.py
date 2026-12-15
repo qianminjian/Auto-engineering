@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -51,12 +52,12 @@ def test_process_exec_launches_child_with_native_windows_controls() -> None:
             timeout=20,
             check=False,
         )
+        assert result.returncode == 0, result.stderr
+        identity = identity_path.read_text(encoding="ascii").splitlines()
+        assert not control_socket.exists()
 
-    assert result.returncode == 0, result.stderr
-    identity = identity_path.read_text(encoding="ascii").splitlines()
     assert len(identity) == 2
     assert identity[1].startswith(f"windows:{identity[0]}:")
-    assert not control_socket.exists()
 
 
 def test_native_file_lock_can_be_acquired_and_released(tmp_path: Path) -> None:
@@ -70,6 +71,75 @@ def test_native_file_lock_can_be_acquired_and_released(tmp_path: Path) -> None:
     with exclusive_file_lock(target):
         assert lock_path.read_bytes() == b"\0"
 
+
+def test_native_file_lock_serializes_two_windows_processes(tmp_path: Path) -> None:
+    target = tmp_path / "active-lease.json"
+    ready = tmp_path / "holder-ready"
+    release = tmp_path / "release-holder"
+    contender_ready = tmp_path / "contender-ready"
+    acquired = tmp_path / "contender-acquired"
+    holder_code = """
+import sys
+import time
+from pathlib import Path
+from auto_engineering.host.lease_lock import exclusive_file_lock
+
+target, ready, release = map(Path, sys.argv[1:])
+with exclusive_file_lock(target):
+    ready.write_text("ready", encoding="ascii")
+    deadline = time.monotonic() + 25
+    while not release.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if not release.exists():
+        raise SystemExit(3)
+"""
+    contender_code = """
+import sys
+from pathlib import Path
+from auto_engineering.host.lease_lock import exclusive_file_lock
+
+target, ready, acquired = map(Path, sys.argv[1:])
+ready.write_text("ready", encoding="ascii")
+with exclusive_file_lock(target):
+    acquired.write_text("acquired", encoding="ascii")
+"""
+    holder = subprocess.Popen(
+        [sys.executable, "-c", holder_code, str(target), str(ready), str(release)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    contender: subprocess.Popen[str] | None = None
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and holder.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists(), "锁持有进程未在时限内就绪"
+        contender = subprocess.Popen(
+            [sys.executable, "-c", contender_code, str(target),
+             str(contender_ready), str(acquired)],
+            cwd=Path(__file__).resolve().parents[1],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 10
+        while (not contender_ready.exists() and contender.poll() is None
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
+        assert contender_ready.exists(), "竞争进程未在时限内就绪"
+        time.sleep(0.2)
+        assert contender.poll() is None
+        assert not acquired.exists()
+        release.write_text("release", encoding="ascii")
+        _, holder_error = holder.communicate(timeout=5)
+        _, contender_error = contender.communicate(timeout=5)
+        assert holder.returncode == 0, holder_error
+        assert contender.returncode == 0, contender_error
+        assert acquired.read_text(encoding="ascii") == "acquired"
+    finally:
+        release.write_text("release", encoding="ascii")
+        for process in (holder, contender):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.communicate(timeout=5)
 
 def test_host_run_lease_store_round_trips_with_native_windows_lock(
     tmp_path: Path,

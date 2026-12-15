@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -25,6 +26,28 @@ def test_release_builder_runs_with_documented_plain_python_entrypoint() -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_release_archive_bytes_reproducible_across_output_paths(
+    tmp_path: Path,
+) -> None:
+    from scripts.build_release import build_archive
+
+    first = build_archive(ROOT, tmp_path / "first.tar.gz")
+    second = build_archive(ROOT, tmp_path / "second.tar.gz")
+
+    assert hashlib.sha256(first.read_bytes()).digest() == hashlib.sha256(
+        second.read_bytes()
+    ).digest()
+    with tarfile.open(first, "r:gz") as package:
+        assert all(
+            member.mtime == 0
+            and member.uid == 0
+            and member.gid == 0
+            and member.uname == ""
+            and member.gname == ""
+            for member in package.getmembers()
+        )
+
+
 def test_release_archive_contains_both_host_adapters(tmp_path: Path) -> None:
     from scripts.build_release import REQUIRED_PATHS, build_archive
 
@@ -43,6 +66,31 @@ def test_release_archive_contains_both_host_adapters(tmp_path: Path) -> None:
     assert "plugins/auto-engineering/AGENTS.md" not in members
     for required in REQUIRED_PATHS:
         assert required.as_posix() in members
+
+
+def test_release_archive_freezes_l3_scenario_contract_and_fixed_designs(
+    tmp_path: Path,
+) -> None:
+    from scripts.build_release import build_archive
+
+    archive = tmp_path / "l3-contract.tar.gz"
+    build_archive(ROOT, archive)
+    required = (
+        "scripts/l3_core_scenarios.py",
+        "scripts/l3_host_output.py",
+        "scripts/l3_product_scenarios.py",
+        "scripts/collect_l3_scenarios.py",
+        "scripts/l3_scenario_binding.py",
+        "scripts/l3_structure_rejection.py",
+        "tests/fixtures/golden/l3_canary_design.md",
+        "tests/fixtures/golden/l3_structure_rejection_design.md",
+    )
+    with tarfile.open(archive, "r:gz") as package:
+        for relative in required:
+            for location in (relative, f"plugins/auto-engineering/{relative}"):
+                member = package.extractfile(location)
+                assert member is not None
+                assert member.read() == (ROOT / relative).read_bytes()
 
 
 def test_release_embeds_one_content_addressed_build_identity(tmp_path: Path) -> None:
@@ -194,6 +242,7 @@ def test_release_includes_install_acceptance_runner() -> None:
 
     assert Path("scripts/install_acceptance.py") in REQUIRED_PATHS
     assert Path("scripts/host_cli_signature.py") in REQUIRED_PATHS
+    assert Path("scripts/windows_host_cli_signature.ps1") in REQUIRED_PATHS
     assert Path("scripts/installation_registry.py") in REQUIRED_PATHS
     assert Path("scripts/collect_product_evidence.py") in REQUIRED_PATHS
     assert Path("scripts/generate_business_evidence.py") in REQUIRED_PATHS

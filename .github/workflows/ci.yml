@@ -13,6 +13,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-runtime-contract:
+    name: Windows native runtime contract
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Sync dependencies
+        run: uv sync --frozen --extra dev --extra otel
+      - name: Verify native Windows process identity and file lock
+        run: >-
+          uv run pytest tests/test_windows_runtime.py tests/test_lease_lock.py
+          --no-cov --timeout=60 -q
+
   host-contract:
     name: Host contract (${{ matrix.host }})
     runs-on: ${{ matrix.os }}
@@ -83,13 +100,13 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Check agent instruction sync
-        run: uv run python scripts/sync_agent_instructions.py --check
       - name: Install uv
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           python-version: "3.12"
           enable-cache: false
+      - name: Check agent instruction sync
+        run: uv run python scripts/sync_agent_instructions.py --check
       - name: "Sync deps (含 dev + otel 测试依赖)"
         run: uv sync --frozen --extra dev --extra otel
       - name: Check project metadata
@@ -100,3 +117,5 @@ jobs:
         # design §B5.1/B13: coverage 为 remote-only gate — 环内 7 道不含 coverage
         # (16G 内存约束下 per-stage instrumentation ~2× 不可行), 由远程 CI 全量跑一次强制 ≥90%.
         run: uv run pytest tests/ --cov=auto_engineering --cov-report=term-missing --cov-fail-under=90 -q --timeout=120
+      - name: Run repository merge gates
+        run: make check-gate
