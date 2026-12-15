@@ -2,30 +2,41 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+import pytest
+
 import auto_engineering.host.process_control as process_control
 from auto_engineering.host.process_control import main as process_control_main
 from tests.subprocess_env import build_test_subprocess_env
 
 
+@pytest.mark.parametrize("without_unix", [False, True])
 def test_stop_request_is_identity_bound_and_parent_owned(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_unix: bool,
 ) -> None:
+    launch = ["-m", "auto_engineering.host.process_exec"]
+    if without_unix:
+        monkeypatch.delattr(socket, "AF_UNIX", raising=False)
+        launch = ["-c", (
+            "import socket; del socket.AF_UNIX; "
+            "from auto_engineering.host.process_exec import main; raise SystemExit(main())"
+        )]
     identity_path = tmp_path / "host.identity"
     with tempfile.TemporaryDirectory(prefix="ae-pc-", dir="/tmp") as control_dir:
         control_socket = Path(control_dir) / "host.sock"
         controller = subprocess.Popen(
             [
                 sys.executable,
-                "-m",
-                "auto_engineering.host.process_exec",
+                *launch,
                 str(identity_path),
                 str(control_socket),
                 str(tmp_path),
@@ -61,6 +72,14 @@ def test_stop_request_is_identity_bound_and_parent_owned(
             host_pid = int(identity_lines[0])
             host_identity = identity_lines[1]
             assert host_pid != controller.pid
+            if without_unix:
+                port, _ = json.loads(control_socket.read_text(encoding="ascii"))
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+                    request = {"expected_identity": host_identity, "marker": "invalid.marker"}
+                    client.sendall(json.dumps(request).encode() + b"\n")
+                    assert client.recv(1) == b""
+                assert not (tmp_path / "invalid.marker").exists()
+                assert controller.poll() is None
 
             assert process_control_main(
                 [
@@ -125,7 +144,7 @@ def test_stop_request_uses_one_timeout_budget_for_connect_and_response(
             raise TimeoutError
 
     clock = iter((100.0, 108.0))
-    monkeypatch.setattr(process_control.socket, "socket", lambda *_args: UnresponsiveSocket())
+    monkeypatch.setattr(process_control, "open_control_socket", UnresponsiveSocket)
     monkeypatch.setattr(process_control.time, "monotonic", lambda: next(clock))
 
     assert not process_control._request_stop(

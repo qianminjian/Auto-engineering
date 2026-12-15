@@ -98,6 +98,26 @@ def test_host_termination_paths_use_the_identity_checked_boundary() -> None:
     assert "return 75" in terminate
 
 
+def test_short_host_does_not_depend_on_late_controller_lookup(tmp_path: Path) -> None:
+    wrapper, host, project = _prepare_adapter(tmp_path)
+    runner = wrapper.with_name("ae-run")
+    runner.write_text(runner.read_text().replace(
+        "#!/bin/sh\n",
+        '#!/bin/sh\nif [ "${2:-}" = auto_engineering.host.process_identity ] '
+        '&& [ -e .ae-state/product-evidence/project-start.json ]; then '
+        'sleep 0.5; if [ -e host-started ]; then exit 75; fi; fi\n',
+        1,
+    ))
+    result = subprocess.run(
+        [str(wrapper), "--project-root", str(project), "--output", str(project / "out"),
+         "--expect-build-id", "candidate-build", "--", str(host)],
+        cwd=project, env=build_test_subprocess_env({"FAKE_BUILD_ID": "candidate-build"}),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (project / ".ae-state/product-evidence/adapter-run.json").is_file()
+
+
 def test_expected_build_identity_is_saved_before_host_launch(tmp_path: Path) -> None:
     wrapper, host, project = _prepare_adapter(tmp_path)
     output = project / "host-output.jsonl"

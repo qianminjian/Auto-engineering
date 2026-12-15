@@ -219,10 +219,12 @@ run_host_command() {
         shift
         if [ "$ATTEMPT" -eq 0 ]; then
             exec "$AE_RUNTIME_PYTHON" -m auto_engineering.host.process_exec \
+                --controller-identity "$identity_path.controller" \
                 "$identity_path" "$control_socket" "$OUTPUT_PARENT" \
                 "$host_executable" --session-id "$CLAUDE_CODE_SESSION_ID" "$@"
         else
             exec "$AE_RUNTIME_PYTHON" -m auto_engineering.host.process_exec \
+                --controller-identity "$identity_path.controller" \
                 "$identity_path" "$control_socket" "$OUTPUT_PARENT" \
                 "$host_executable" --resume "$CLAUDE_CODE_SESSION_ID" "$@"
         fi
@@ -233,6 +235,7 @@ run_host_command() {
             unset AE_HOST_ADAPTER_RESUME 2>/dev/null || true
         fi
         exec "$AE_RUNTIME_PYTHON" -m auto_engineering.host.process_exec \
+            --controller-identity "$identity_path.controller" \
             "$identity_path" "$control_socket" "$OUTPUT_PARENT" "$@"
     fi
 }
@@ -979,8 +982,9 @@ while :; do
         printf '%s\n' 'HOST_ADAPTER_OWNER_UNCERTAIN' '无法持久化宿主进程身份，已终止宿主' >&2
         exit 75
     fi
-    if ! HOST_CONTROLLER_IDENTITY=$("$AE_RUNNER" --run-module \
-        auto_engineering.host.process_identity "$HOST_PID"); then
+    HOST_CONTROLLER_IDENTITY=$(sed -n '2p' "$HOST_IDENTITY_PATH.controller")
+    if [ -z "$HOST_CONTROLLER_IDENTITY" ] ||
+        [ "$(sed -n '1p' "$HOST_IDENTITY_PATH.controller")" != "$HOST_PID" ]; then
         printf '%s\n' 'HOST_ADAPTER_CONTROLLER_IDENTITY_UNAVAILABLE: 控制器身份无法确认，保留锁和运行现场' >&2
         PRESERVE_HOST_STATE=1
         exit 75

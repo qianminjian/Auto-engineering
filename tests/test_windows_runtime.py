@@ -65,11 +65,16 @@ def test_native_file_lock_can_be_acquired_and_released(tmp_path: Path) -> None:
     lock_path = tmp_path / ".active-lease.lock"
 
     with exclusive_file_lock(target):
-        assert lock_path.read_bytes() == b"\0"
+        # Windows 强制字节锁应禁止通过第二个句柄读取锁定区域。
+        with pytest.raises(PermissionError):
+            lock_path.read_bytes()
+    assert lock_path.read_bytes() == b"\0"
 
     # 再次取得同一把锁，证明前一次正常释放。
     with exclusive_file_lock(target):
-        assert lock_path.read_bytes() == b"\0"
+        with pytest.raises(PermissionError):
+            lock_path.read_bytes()
+    assert lock_path.read_bytes() == b"\0"
 
 
 def test_native_file_lock_serializes_two_windows_processes(tmp_path: Path) -> None:

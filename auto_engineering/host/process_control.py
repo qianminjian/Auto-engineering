@@ -5,12 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from auto_engineering.host.control_channel import connect_control, open_control_socket
 from auto_engineering.host.process_identity import (
     process_is_running,
     process_start_identity,
@@ -81,9 +81,11 @@ def _request_stop(
         "marker": marker.name,
     }
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        with open_control_socket() as connection:
             connection.settimeout(_CONTROL_TIMEOUT_SECONDS)
-            connection.connect(str(control_socket))
+            nonce = connect_control(connection, control_socket)
+            if nonce is not None:
+                request["nonce"] = nonce
             connection.sendall(
                 json.dumps(request, separators=(",", ":")).encode("utf-8") + b"\n"
             )

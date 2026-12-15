@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from auto_engineering.host.control_channel import bind_control, open_control_socket
 from auto_engineering.host.process_identity import process_start_identity
 
 _MAX_CONTROL_MESSAGE_BYTES = 4096
@@ -92,8 +94,15 @@ def _handle_request(
     identity: str,
     marker_root: Path,
     owned_markers: dict[str, tuple[int, int]],
+    nonce: str | None = None,
 ) -> None:
     request = _read_request(connection)
+    if nonce is not None:
+        supplied = request.get("nonce") if request else None
+        if not isinstance(supplied, str) or not supplied.isascii() or not hmac.compare_digest(
+            supplied, nonce,
+        ):
+            return
     expected_identity = request.get("expected_identity") if request else None
     marker_name = request.get("marker") if request else None
     response: dict[str, object] = {"stopped": False}
@@ -171,6 +180,7 @@ def _uses_posix_child_signal_reset(platform: str) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--controller-identity", type=Path)
     parser.add_argument("identity_path", type=Path)
     parser.add_argument("control_socket", type=Path)
     parser.add_argument("marker_root", type=Path)
@@ -206,12 +216,25 @@ def main(argv: list[str] | None = None) -> int:
             print("HOST_SESSION_BINDING_UNAVAILABLE: 无法恢复原 Codex 会话", file=sys.stderr)
             return 75
 
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    # 短任务可能在外层查 PID 前结束。先由控制器自己登记身份，再启动子进程。
+    if args.controller_identity is not None:
+        controller_pid = os.getpid()
+        controller_identity = process_start_identity(controller_pid)
+        if not controller_identity:
+            print("HOST_ADAPTER_CONTROLLER_IDENTITY_UNAVAILABLE", file=sys.stderr)
+            return 75
+        try:
+            with args.controller_identity.open("x", encoding="ascii") as stream:
+                stream.write(f"{controller_pid}\n{controller_identity}\n")
+        except OSError as exc:
+            print(f"HOST_CONTROLLER_IDENTITY_WRITE_FAILED: {exc}", file=sys.stderr)
+            return 75
+
+    listener = open_control_socket()
     socket_bound = False
     try:
-        listener.bind(str(args.control_socket))
+        nonce = bind_control(listener, args.control_socket)
         socket_bound = True
-        os.chmod(args.control_socket, 0o600)
         listener.listen(4)
         listener.settimeout(0.1)
     except OSError as exc:
@@ -254,13 +277,14 @@ def main(argv: list[str] | None = None) -> int:
                 _stop_child(child)
                 return 75
             with connection:
-                _handle_request(
-                    connection,
-                    child,
-                    identity,
-                    args.marker_root,
-                    owned_markers,
-                )
+                connection.settimeout(1.0)
+                try:
+                    _handle_request(
+                        connection, child, identity, args.marker_root, owned_markers, nonce,
+                    )
+                except (ConnectionError, TimeoutError):
+                    # 未完成的本机请求不能阻塞父进程或终止子进程。
+                    print("HOST_CONTROL_REQUEST_INCOMPLETE", file=sys.stderr)
         returncode = child.wait()
         if returncode < 0:
             try:
