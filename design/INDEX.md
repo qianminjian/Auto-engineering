@@ -16,6 +16,8 @@
 
 ## 设计资产索引（含历史）
 
+- [2026-12-15 Loop 产品发布差距与执行计划](2026-12-15-loop-release-plan.md) — 方案 B、REL-01 至 REL-24、验收顺序和停止条件。进展见 [实施记录](2026-10-27-loop-followup-tracker.md)。
+
 | 文件 | 用途 |
 |---|---|
 | `BEACON.md` | 北方之星、范围、批准决策与下一步（≤80 行） |
@@ -71,8 +73,11 @@
 | `incidents/2026-09-03-real-host-l4-closure.md` | 候选 Build 双宿主真实 L4 终态与发布 evidence artifact 待补记录 |
 | `incidents/2026-09-28-generation-reuse-boundary.md` | 跨会话 Worker generation 复用、空 native artifact 与租约清理后的恢复边界 |
 | `IMPLEMENTATION-TRACKER.md` | 当前任务状态、优先级与 EARS 验收 |
-| `2026-10-27-loop-followup-tracker.md` | T1519–T1533 的 Worker 结果来源、宿主崩溃、L3 验收、并发发布与结构门禁明细；主 Tracker 分页，不改当前权威顺序 |
+| `2026-10-27-loop-followup-tracker.md` | T1519 起的 Worker 结果来源、宿主崩溃、L3 验收、并发发布与结构门禁明细；主 Tracker 分页，不改当前权威顺序 |
 | `2026-11-23-loop-acceptance-design-review.md` | T1531 复核固定 L3 Canary 的同轮验收矛盾、分场景候选与切换前必须证明的真实宿主恢复路径；尚未改发布门槛 |
+| `2026-11-24-loop-gap-analysis-and-execution-plan.md` | 当前十项差距、双宿主验收方案对比、六阶段执行计划与发布退出条件 |
+| `2026-11-24-recovery-cutpoint-observation.md` | T1538 真实宿主受控恢复的只读切点观测合同与正反验收条件 |
+| `2026-11-24-multi-run-product-evidence.md` | T1541 受控中断与新会话终态的多运行产品证据合同，现处实施设计阶段 |
 | `2026-09-29-loop-design-implementation-audit.md` | 当前设计、代码分层、事故修复与未闭环发布证据的对照审计 |
 | `2026-10-03-loop-comprehensive-remediation-plan.md` | T913 全面审计、证据驱动修复、L2 与双宿主真实 L3/L4 实施计划 |
 | `HISTORY.md` | 历史里程碑与 Git 追溯入口 |

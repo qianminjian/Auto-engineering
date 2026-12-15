@@ -95,11 +95,12 @@ def test_real_host_runbook_classifies_windows_smoke_and_installation_separately(
     assert "Windows 产品安装状态（当前未验收）" in runbook
     assert "product_install.status -ne 'not_run'" in runbook
     assert "不提供 Windows 本机产品安装命令" in runbook
-    assert "候选身份和归档冒烟，但产品安装、真实 Codex/Claude 会话及 L3/L4 均须标记" in " ".join(runbook.split())
-    assert "不得跳过签名检查或把 archive smoke" in runbook
+    assert "产品安装、真实会话及 L3/L4 继续标记“未验证/发布阻断”" in " ".join(runbook.split())
+    assert "不得用手工登记或" in runbook
+    assert "归档冒烟替代原始证据" in runbook
     assert "Windows venv 的 `Scripts/python.exe` 路径" in runbook
-    assert "HOST_CLI_SIGNATURE_PLATFORM_UNSUPPORTED" in runbook
-    assert "cli_signature.platform=macos" in runbook
+    assert "Windows `.cmd` 入口当前拒绝" in runbook
+    assert "Windows 代码路径尚无实机产品证据" in runbook
     assert "Authenticode" in runbook
 
 

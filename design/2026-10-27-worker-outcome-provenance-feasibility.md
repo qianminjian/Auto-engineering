@@ -66,6 +66,10 @@
 
 **补充核验（2026-10-27，未实施）：** 曾考虑在 Worker 第一次读取专属 `prompt_ref` 时，用 Hook 将原生 `agent_id` 绑定到 invocation。当前 `native_launch_contract_policy.py:145-179` 的 `Read` 守卫仅区别 Worker/Coordinator，并没有记录唯一绑定；`tests/test_native_launch_guard.py:395-405` 只证明 Worker 可读绑定文件。更关键的是，Codex 官方 [Hooks 文档](https://learn.chatgpt.com/docs/hooks) 的 `PreToolUse` 输入表列出 `turn_id/tool_name/tool_use_id/tool_input`，没有承诺逐工具事件提供 `agent_id`；`SubagentStart` 虽有 `agent_id`，却没有 invocation/prompt 绑定字段。文档也明确部分专用工具路径可绕开默认 Hook。因此即使给 `Read` 加映射，也不能凭当前公开合同证明 Codex 每个 Worker 都在首次写入前被唯一识别，不能据此回到 A 方案。Claude 路径有 `agent_id` 的本地测试也不能代替双宿主证明。官方文档是当前能力说明，不是本机桌面 Hook 实际激活证据；本轮桌面界面工具再次拒绝访问 Codex，仍记 `not_verified`。当前源码的 `make check-gate` 新鲜运行 34/34、R01–R20 20/20，只覆盖本地门禁，不改变 L3/L4 发布阻断。
 
+**2026-12-02 新证据的边界：** T1568/T1569 的真实 Codex CLI 已在 Architect outcome 正式落盘后受控中断，第二会话复用原 Action 到 `LoopCompleted`；同根的原生结果捕获回执存在，T1570 使采集器能够校验精确 `completed` 字节与绑定回执。这些事实证明“完成时的原生结果可绑定、已落盘结果可恢复”，仍不能倒推“第一次写入私有 outcome 前已有不可伪造的 Worker 身份”。目录里最终文件及回执的存在也不能证明其首次创建顺序或排除后续改写。因此 G07 继续标为首次来源未通过；若评审 B 路径，应分别提供首次正式提交的原子回执和完成时原生身份绑定，不能借 T1569 的终态代替前者。
+
+对同一现场两段原生 JSONL 只读取事件类型、字段名和工具名：第一段 72 行含 `spawn_agent`/`wait` 各一次，第二段 69 行含各两次；`collab_tool_call` 的 `receiver_thread_ids` 在 spawn 完成记录中出现，wait 也有接收线程，但该主会话流没有逐 Worker 首次写文件的工具事件或提交回执。因此这些线程 ID 只能帮助核对原生启动与完成，不能单独确立私有结果首次写入者或写入先后。未读取或复制提示词、工具命令正文。
+
 ### 正式提交的崩溃原子性复核（2026-10-27，设计分析，未批准）
 
 当前 `worker_evidence_io.py:20-37` 先 `fsync` 临时文件，再 `os.replace` 目标；它保证单个文件不会出现半截内容，却**允许替换已有结果**，也没有首次提交回执。`native_result_capture.py:65-111` 的原生回包先 `_write_once` 内容，再 `_write_once` 回执；如果第二步前崩溃，只有内容没有回执。该原生回包入口可用再次取得的同一原生 `raw_envelope` 做字节对照，而 Worker 私有结果不能因为当前磁盘字节恰好匹配，就事后补造“首次正式提交”证明。直接复制这套双文件顺序不满足本方案的来源要求。
