@@ -25,6 +25,10 @@ from auto_engineering.build_identity import validate_build_info  # noqa: E402
 from auto_engineering.host.action_mapper_contracts import (  # noqa: E402
     worker_fencing_token,
 )
+from auto_engineering.host.native_result_capture import (  # noqa: E402
+    NativeResultCaptureError,
+    validate_native_result_evidence,
+)
 from auto_engineering.host.outcome_journal import (  # noqa: E402
     OutcomeJournal,
     OutcomeJournalTransitionError,
@@ -33,6 +37,10 @@ from auto_engineering.host.outcome_repair_metrics import (  # noqa: E402
     manual_reopen_count,
 )
 from auto_engineering.host.path_contract import worker_native_result_path  # noqa: E402
+from auto_engineering.host.run_chain_validation import (  # noqa: E402
+    validate_two_run_chain,
+    validate_two_run_event_binding,
+)
 from auto_engineering.host.usage_attestation import (  # noqa: E402
     HostUsageAttestationError,
     read_claude_stream_usage,
@@ -64,11 +72,15 @@ from scripts.event_store_paths import (  # noqa: E402
     EventStorePathError,
     project_event_store_path,
 )
-from scripts.host_cli_signature import expected_vendor_identity  # noqa: E402
+from scripts.host_cli_signature import (  # noqa: E402
+    expected_vendor_identity,
+    expected_windows_publisher,
+)
 from scripts.installation_registry import (  # noqa: E402
     InstallationRegistryError,
     probe_installed_plugin,
 )
+from scripts.l3_scenario_binding import has_nested_project_roots  # noqa: E402
 from scripts.release_archive import (  # noqa: E402
     ReleaseArchiveError,
     release_archive_content_digest,
@@ -228,6 +240,29 @@ def _validate_project_start_evidence(
     """要求验收方从项目根重读宿主启动前捕获的新鲜状态证明。"""
 
     proof = artifact.get("project_start_evidence")
+    if isinstance(proof, dict) and isinstance(proof.get("run_chain"), dict):
+        if (
+            source_root is None
+            or evidence.get("project_start_evidence") != proof
+            or proof.get("path") != ".ae-state/product-evidence/project-start.json"
+            or "run_receipt" in proof
+            or artifact.get("build_id") != evidence.get("build_id")
+            or not isinstance(artifact.get("build_id"), str)
+        ):
+            raise ProductAcceptanceError("RUN_CHAIN_INVALID")
+        try:
+            actual = validate_two_run_chain(
+                source_root, expected_build_id=artifact["build_id"],
+            )
+        except (OSError, ValueError) as exc:
+            raise ProductAcceptanceError("RUN_CHAIN_INVALID") from exc
+        if (
+            proof["run_chain"] != actual
+            or proof.get("sha256") != actual["project_start"]["sha256"]
+            or proof.get("bytes") != actual["project_start"]["bytes"]
+        ):
+            raise ProductAcceptanceError("RUN_CHAIN_INVALID")
+        return
     if (
         source_root is None
         or not isinstance(proof, dict)
@@ -432,8 +467,10 @@ def _validate_installation_source(
     signature = registry.get("cli_signature") if isinstance(registry, dict) else None
     try:
         expected_authority, expected_team = expected_vendor_identity(host)
+        expected_publisher = expected_windows_publisher(host)
     except ValueError:
         expected_authority, expected_team = "", ""
+        expected_publisher = ""
     executables = signature.get("executables") if isinstance(signature, dict) else None
     executable = (
         executables[0]
@@ -470,14 +507,30 @@ def _validate_installation_source(
         or not Path(registry["marketplace_plugin_root"]).is_absolute()
         or not isinstance(signature, dict)
         or signature.get("verification_status") != "verified"
-        or signature.get("platform") != "macos"
+        or signature.get("platform") not in {"macos", "windows"}
         or executable is None
-        or executable.get("authority") != expected_authority
-        or executable.get("team_identifier") != expected_team
         or not isinstance(executable.get("path"), str)
         or not Path(executable["path"]).is_absolute()
-        or not isinstance(executable.get("cdhash"), str)
-        or re.fullmatch(r"[a-f0-9]{40,64}", executable["cdhash"]) is None
+        or (
+            signature.get("platform") == "macos"
+            and (
+                executable.get("authority") != expected_authority
+                or executable.get("team_identifier") != expected_team
+                or not isinstance(executable.get("cdhash"), str)
+                or re.fullmatch(r"[a-f0-9]{40,64}", executable["cdhash"]) is None
+            )
+        )
+        or (
+            signature.get("platform") == "windows"
+            and (
+                executable.get("publisher") != expected_publisher
+                or not isinstance(executable.get("subject"), str)
+                or not isinstance(executable.get("thumbprint"), str)
+                or re.fullmatch(r"[a-f0-9]{40}", executable["thumbprint"]) is None
+                or not isinstance(executable.get("sha256"), str)
+                or re.fullmatch(r"[a-f0-9]{64}", executable["sha256"]) is None
+            )
+        )
     ):
         raise ProductAcceptanceError("INSTALLATION_REGISTRY_EVIDENCE_INVALID")
 
@@ -651,14 +704,17 @@ def _validate_canary_event_store(
     evidence: dict[str, Any],
     *,
     canary_root: Path,
+    profile: str = "legacy",
 ) -> None:
     """Re-derive the complete ordered recovery set, then verify each chain."""
 
+    if profile not in {"legacy", "normal"}:
+        raise ProductAcceptanceError("CANARY_PROFILE_INVALID")
     canary = evidence.get("canary")
     if not isinstance(canary, dict):
         raise ProductAcceptanceError("CANARY_EVENT_STORE_EVIDENCE_MISSING")
     declared = canary.get("recovery_actions")
-    if not isinstance(declared, list) or not declared:
+    if not isinstance(declared, list) or (not declared and profile == "legacy"):
         raise ProductAcceptanceError("CANARY_RECOVERY_NOT_VERIFIED")
 
     root = canary_root.resolve()
@@ -756,9 +812,12 @@ def _validate_canary_worker_observations(
     evidence: dict[str, Any],
     *,
     canary_root: Path,
+    profile: str = "legacy",
 ) -> None:
     """重验 Canary 的真实 Worker 观察文件及 Action/代际/fence 绑定。"""
 
+    if profile not in {"legacy", "normal"}:
+        raise ProductAcceptanceError("CANARY_PROFILE_INVALID")
     canary = evidence.get("canary")
     if not isinstance(canary, dict):
         raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_EVIDENCE_MISSING")
@@ -989,7 +1048,10 @@ def _validate_canary_worker_observations(
             or item.get("wait_attempt") != record.wait_attempt
         ):
             raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_MISMATCH")
-        observed_wait = observed_wait or (host == "codex" and record.wait_attempt >= 2)
+        observed_wait = observed_wait or (
+            host == "codex"
+            and record.wait_attempt >= (1 if profile == "normal" else 2)
+        )
     if not observed_wait:
         raise ProductAcceptanceError("CANARY_WAIT_NOT_OBSERVED")
 
@@ -1020,7 +1082,7 @@ def _validate_canary_worker_observations(
         declared_native[key] = item
     if set(declared_native) != set(expected_native_results):
         raise ProductAcceptanceError("CANARY_NATIVE_RESULT_BINDING_MISMATCH")
-    for key, (_, expected_path) in expected_native_results.items():
+    for key, (generation, expected_path) in expected_native_results.items():
         item = declared_native[key]
         relative = item.get("path")
         digest = item.get("sha256")
@@ -1039,8 +1101,17 @@ def _validate_canary_worker_observations(
             raise ProductAcceptanceError("CANARY_NATIVE_RESULT_MISSING")
         try:
             raw = path.read_bytes()
-            json.loads(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            validate_native_result_evidence(
+                root,
+                action_message_id=key[0],
+                worker_id=key[1],
+                execution_generation=generation,
+                fencing_token=expected[key][1],
+                native_result_ref=relative,
+                raw_envelope=raw,
+                require_receipt=profile == "normal",
+            )
+        except (OSError, NativeResultCaptureError) as exc:
             raise ProductAcceptanceError("CANARY_NATIVE_RESULT_INVALID") from exc
         if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
             raise ProductAcceptanceError("CANARY_NATIVE_RESULT_MISMATCH")
@@ -1912,6 +1983,60 @@ def _validate_host_usage_attestation(
 ) -> None:
     """校验 Claude 成本来自原始宿主输出，而不是人工输入数字。"""
 
+    proof = artifact.get("project_start_evidence")
+    chain = proof.get("run_chain") if isinstance(proof, dict) else None
+    attestations = artifact.get("host_usage_attestations")
+    if isinstance(chain, dict) and attestations is None:
+        raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_MISSING")
+    if attestations is not None:
+        if (
+            not isinstance(chain, dict)
+            or not isinstance(attestations, list)
+            or len(attestations) != 2
+            or artifact.get("host_usage_attestation") is not None
+            or [item.get("path") if isinstance(item, dict) else None
+                for item in attestations] != chain.get("host_outputs")
+        ):
+            raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_INVALID")
+        actual_costs: list[float] = []
+        for item in attestations:
+            if not isinstance(item, dict):
+                raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_INVALID")
+            manifest = item.get("attempt_manifest")
+            path_value = item.get("path")
+            manifest_value = (
+                manifest.get("path") if isinstance(manifest, dict) else None
+            )
+            if source_root is not None:
+                if not isinstance(path_value, str) or not isinstance(manifest_value, str):
+                    raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_INVALID")
+                if not (source_root / path_value).resolve().is_relative_to(
+                    source_root.resolve()
+                ) or not (source_root / manifest_value).resolve().is_relative_to(
+                    source_root.resolve()
+                ):
+                    raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_INVALID")
+                try:
+                    actual_cost = read_claude_stream_usage(
+                        source_root / path_value,
+                        attempt_manifest_path=source_root / manifest_value,
+                    ).cost_usd
+                except HostUsageAttestationError as exc:
+                    raise ProductAcceptanceError(str(exc)) from exc
+                actual_costs.append(actual_cost)
+            else:
+                actual_cost = 0.0
+            _validate_host_usage_attestation(
+                {"host_usage_attestation": item}, required=required,
+                source_root=source_root, declared_cost_usd=actual_cost,
+            )
+        if source_root is not None and not math.isclose(
+            math.fsum(actual_costs),
+            _number(declared_cost_usd, "HOST_USAGE_COST_MISMATCH"),
+            rel_tol=0, abs_tol=1e-6,
+        ):
+            raise ProductAcceptanceError("HOST_USAGE_COST_MISMATCH")
+        return
     attestation = artifact.get("host_usage_attestation")
     if attestation is None:
         if required:
@@ -2146,7 +2271,11 @@ def evaluate_host_evidence(
         or isinstance(trajectory.get("invocation_count"), bool)
         or not isinstance(trajectory.get("invocation_count"), int)
         or trajectory.get("invocation_count")
-        != 1
+        != (
+            2 if isinstance(evidence.get("project_start_evidence"), dict)
+            and isinstance(evidence["project_start_evidence"].get("run_chain"), dict)
+            else 1
+        )
         or (
             "attempt_receipts" in artifact_payload
             and (
@@ -2186,6 +2315,10 @@ def evaluate_host_evidence(
         declared_cost_usd=declared_usage.get("cost_usd")
         if isinstance(declared_usage, dict) else None,
     )
+    if artifact_payload.get("host_usage_attestations") != evidence.get(
+        "host_usage_attestations"
+    ):
+        raise ProductAcceptanceError("HOST_USAGE_ATTESTATION_MISMATCH")
     if validation_level == "L4":
         _validate_business_evidence(artifact_payload, source_root=source_root)
         if source_root is None:
@@ -2222,6 +2355,16 @@ def evaluate_host_evidence(
         artifact_payload,
         project_root=source_root,
     )
+    project_start_proof = evidence.get("project_start_evidence")
+    chain = (
+        project_start_proof.get("run_chain")
+        if isinstance(project_start_proof, dict) else None
+    )
+    if isinstance(chain, dict):
+        try:
+            validate_two_run_event_binding(source_root, chain)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise ProductAcceptanceError("RUN_CHAIN_EVENT_BINDING_INVALID") from exc
     effective_canary_root = _resolve_canary_root(canary_root)
     _validate_canary_event_store(evidence, canary_root=effective_canary_root)
     _validate_canary_worker_observations(
@@ -2358,6 +2501,8 @@ def evaluate_release_evidence(
     ]
     if len(set(roots)) != 4:
         raise ProductAcceptanceError("RELEASE_PROJECT_ROOT_REUSED")
+    if has_nested_project_roots(roots):
+        raise ProductAcceptanceError("RELEASE_PROJECT_ROOT_OVERLAP")
     return {
         "status": "pass",
         "build_id": next(iter(build_ids)),

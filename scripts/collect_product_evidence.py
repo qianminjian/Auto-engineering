@@ -5,13 +5,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sqlite3
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from auto_engineering.host.action_mapper_contracts import worker_fencing_token
 from auto_engineering.host.attempt_manifest import attempt_manifest_path
+from auto_engineering.host.native_result_capture import (
+    NativeResultCaptureError,
+    validate_native_result_evidence,
+)
 from auto_engineering.host.outcome_journal import (
     OutcomeJournal,
     OutcomeJournalTransitionError,
@@ -20,6 +26,10 @@ from auto_engineering.host.outcome_repair_metrics import manual_reopen_count
 from auto_engineering.host.path_contract import (
     action_key_for,
     worker_native_result_path,
+)
+from auto_engineering.host.run_chain_validation import (
+    validate_two_run_chain,
+    validate_two_run_event_binding,
 )
 from auto_engineering.host.stop_report import HOST_STOP_REASON_CODES
 
@@ -295,6 +305,20 @@ def _read_project_start_evidence(
         raise EvidenceCollectionError("PROJECT_START_EVIDENCE_INVALID")
     receipt_relative_path = ".ae-state/product-evidence/adapter-run.json"
     receipt_path = root / receipt_relative_path
+    interrupt_path = evidence_root / "adapter-interrupt.json"
+    if not receipt_path.exists() and interrupt_path.is_file():
+        try:
+            chain = validate_two_run_chain(
+                root, expected_build_id=runtime_preflight["build_id"],
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            raise EvidenceCollectionError("RUN_CHAIN_INVALID") from exc
+        return {
+            "path": relative_path,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "bytes": len(raw),
+            "run_chain": chain,
+        }
     if (
         receipt_path.is_symlink()
         or not receipt_path.is_file()
@@ -352,13 +376,16 @@ def _action_facts(facts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return actions
 
 
-def _unexpected_stop_report_count(project_root: Path) -> int:
+def _unexpected_stop_report_count(
+    project_root: Path, *, expected_recovery_report: str | None = None,
+) -> int:
     """读取宿主边界写入的异常结束事实；损坏报告必须 fail-closed。"""
 
     reports_root = project_root / ".ae-state" / "host-runtime" / "stop-reports"
     if not reports_root.is_dir():
         return 0
     count = 0
+    recognized = False
     for path in sorted(reports_root.glob("*.json")):
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
@@ -369,13 +396,21 @@ def _unexpected_stop_report_count(project_root: Path) -> int:
             or report.get("reason_code") not in HOST_STOP_REASON_CODES
         ):
             raise EvidenceCollectionError("STOP_REPORT_INVALID")
-        count += 1
+        relative = path.relative_to(project_root).as_posix()
+        if relative == expected_recovery_report:
+            recognized = True
+        else:
+            count += 1
+    if expected_recovery_report is not None and not recognized:
+        raise EvidenceCollectionError("RUN_CHAIN_STOP_REPORT_MISSING")
     return count
 
 
 def _native_result_manifest(
     project_root: Path,
     actions: list[dict[str, Any]],
+    *,
+    require_receipt: bool = False,
 ) -> list[dict[str, Any]]:
     """收集每个 Spawn Worker 的原生回包暂存事实。
 
@@ -419,15 +454,17 @@ def _native_result_manifest(
             mapped_worker = worker_by_id.get(worker_id)
             if isinstance(mapped_worker, dict):
                 relative = mapped_worker.get("native_result_path")
+                native_generation = mapped_worker.get("execution_generation", generation)
             else:
                 fallback = worker_native_result_path(
                     action["message_id"], worker_id, generation
                 )
-                relative = _discover_native_result_path(
+                relative, native_generation = _discover_native_result_path(
                     project_root,
                     message_id=action["message_id"],
                     worker_id=worker_id,
                     fallback=fallback,
+                    fallback_generation=generation,
                 )
             if not isinstance(relative, str) or not relative:
                 raise EvidenceCollectionError("NATIVE_RESULT_EVIDENCE_MISSING")
@@ -450,10 +487,25 @@ def _native_result_manifest(
                 raw = path.read_bytes()
                 if not raw.strip():
                     raise EvidenceCollectionError("NATIVE_RESULT_EVIDENCE_INVALID")
-                json.loads(raw.decode("utf-8"))
+                validate_native_result_evidence(
+                    project_root,
+                    action_message_id=action["message_id"],
+                    worker_id=worker_id,
+                    execution_generation=native_generation,
+                    fencing_token=(
+                        mapped_worker.get("fencing_token")
+                        if isinstance(mapped_worker, dict)
+                        else worker_fencing_token(
+                            action["message_id"], worker_id, native_generation
+                        )
+                    ),
+                    native_result_ref=relative,
+                    raw_envelope=raw,
+                    require_receipt=require_receipt,
+                )
             except EvidenceCollectionError:
                 raise
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            except (OSError, NativeResultCaptureError) as exc:
                 raise EvidenceCollectionError("NATIVE_RESULT_EVIDENCE_INVALID") from exc
             manifest.append({
                 "action_message_id": action["message_id"],
@@ -491,7 +543,8 @@ def _discover_native_result_path(
     message_id: str,
     worker_id: str,
     fallback: str,
-) -> str:
+    fallback_generation: int,
+) -> tuple[str, int]:
     """从 Action-scoped 私有目录发现 canonical Action 未携带的宿主路径。
 
     ``ActionIssued`` 只保存 Core canonical payload；宿主映射产生的
@@ -518,8 +571,9 @@ def _discover_native_result_path(
     except OSError as exc:
         raise EvidenceCollectionError("NATIVE_RESULT_EVIDENCE_UNREADABLE") from exc
     if not candidates:
-        return fallback
-    return max(candidates, key=lambda item: item[0])[1].relative_to(project_root.resolve()).as_posix()
+        return fallback, fallback_generation
+    generation, path = max(candidates, key=lambda item: item[0])
+    return path.relative_to(project_root.resolve()).as_posix(), generation
 
 
 def _runtime_build_id(action: dict[str, Any]) -> str | None:
@@ -565,9 +619,12 @@ def _read_canary_evidence(
     build_id: str,
     host: str,
     reject_unexpected_stops: bool = False,
+    profile: str = "legacy",
 ) -> dict[str, Any]:
     """从 Loop 事实推导阶段、恢复和真实宿主 Worker 观察，不读取 L4 报告。"""
 
+    if profile not in {"legacy", "normal"}:
+        raise EvidenceCollectionError("CANARY_PROFILE_INVALID")
     root = project_root.resolve()
     thread_id, facts = _read_loop_facts(root)
     try:
@@ -620,7 +677,9 @@ def _read_canary_evidence(
         expected_contract = WorkerObservationContract.for_platform(host)
     except WorkerObservationContractError as exc:
         raise EvidenceCollectionError("CANARY_HOST_INVALID") from exc
-    canary_native_result_manifest = _native_result_manifest(root, actions)
+    canary_native_result_manifest = _native_result_manifest(
+        root, actions, require_receipt=profile == "normal",
+    )
     native_results_by_identity = {
         (item.get("action_message_id"), item.get("worker_id")): item
         for item in canary_native_result_manifest
@@ -733,7 +792,8 @@ def _read_canary_evidence(
     if not worker_observations:
         raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_MISSING")
     wait_verified = host != "codex" or any(
-        item["native_status"] == "completed" and item["wait_attempt"] >= 2
+        item["native_status"] == "completed"
+        and item["wait_attempt"] >= (1 if profile == "normal" else 2)
         for item in worker_observations
     )
     if not wait_verified:
@@ -742,7 +802,7 @@ def _read_canary_evidence(
     candidates = _journal_recovery_candidates(
         root, actions, accepted_results, rejection_facts,
     )
-    if not candidates:
+    if not candidates and profile == "legacy":
         raise EvidenceCollectionError("CANARY_RECOVERY_MISSING")
     if len({item[0] for item in candidates}) != len(candidates):
         raise EvidenceCollectionError("CANARY_RECOVERY_EVENT_BINDING_INVALID")
@@ -762,6 +822,14 @@ def _read_canary_evidence(
         raise EvidenceCollectionError(str(exc)) from exc
     with SQLiteEventStore(database, read_only=True) as event_store:
         signature = event_store.semantic_signature(thread_id)
+        if profile == "normal":
+            # 新版正常和恢复场景均需逐任务实测。宿主流的费用另行核验。
+            _action_usage_receipts(
+                usage_records=usage_records_from_events(event_store.load_stream(thread_id)),
+                thread_id=thread_id,
+                actions=actions,
+                build_id=build_id,
+            )
     if signature is None:
         raise EvidenceCollectionError("CANARY_EVENT_STORE_SIGNATURE_MISSING")
     return {
@@ -795,6 +863,24 @@ def _usage_receipts(
     build_id: str,
     host: str,
     cost_usd: float | None,
+) -> tuple[list[dict[str, Any]], dict[str, int | float | None]]:
+    receipts, totals = _action_usage_receipts(
+        usage_records=usage_records, thread_id=thread_id, actions=actions, build_id=build_id,
+    )
+    if host == "claude-code":
+        if cost_usd is None:
+            raise EvidenceCollectionError("CLAUDE_COST_EVIDENCE_MISSING")
+        receipts[0]["usage"]["cost_usd"] = cost_usd
+    totals["cost_usd"] = cost_usd
+    return receipts, totals
+
+
+def _action_usage_receipts(
+    *,
+    usage_records: Sequence[UsageRecord],
+    thread_id: str,
+    actions: list[dict[str, Any]],
+    build_id: str,
 ) -> tuple[list[dict[str, Any]], dict[str, int | float | None]]:
     action_by_id = {action["message_id"]: action for action in actions}
     grouped: dict[tuple[str, str], list[UsageRecord]] = {}
@@ -878,17 +964,12 @@ def _usage_receipts(
     stages = {receipt["stage"] for receipt in receipts}
     if not {"architect", "developer", "critic"}.issubset(stages):
         raise EvidenceCollectionError("USAGE_STAGE_BINDING_INCOMPLETE")
-    if host == "claude-code":
-        if cost_usd is None:
-            raise EvidenceCollectionError("CLAUDE_COST_EVIDENCE_MISSING")
-        receipts[0]["usage"]["cost_usd"] = cost_usd
     totals: dict[str, int | float | None] = {
         "input_tokens": input_total,
         "cached_input_tokens": cache_total,
         "output_tokens": output_total,
         "host_context_count": context_total,
         "round_trips": round_trip_total,
-        "cost_usd": cost_usd,
     }
     return receipts, totals
 
@@ -946,6 +1027,12 @@ def collect_product_evidence(
         runtime_preflight=runtime_preflight,
     )
     thread_id, facts = _read_loop_facts(project_root)
+    chain = project_start_evidence.get("run_chain")
+    if isinstance(chain, dict):
+        try:
+            validate_two_run_event_binding(project_root, chain)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            raise EvidenceCollectionError("RUN_CHAIN_EVENT_BINDING_INVALID") from exc
     actions = _action_facts(facts)
     event_types = [fact["event_type"] for fact in facts]
     terminal = next(
@@ -959,38 +1046,59 @@ def collect_product_evidence(
     native_result_manifest = _native_result_manifest(project_root, actions)
     cost_usd: float | None = None
     host_usage_attestation: dict[str, Any] | None = None
+    host_usage_attestations: list[dict[str, Any]] | None = None
     if host == "claude-code":
         if host_output is None:
             raise EvidenceCollectionError("CLAUDE_COST_EVIDENCE_MISSING")
         host_output = host_output.resolve()
-        if not host_output.is_relative_to(project_root):
-            raise EvidenceCollectionError("CLAUDE_USAGE_ATTESTATION_PATH_INVALID")
-        manifest_path = attempt_manifest_path(host_output)
-        if not manifest_path.resolve().is_relative_to(project_root):
-            raise EvidenceCollectionError("HOST_ATTEMPT_MANIFEST_INVALID")
-        try:
-            cost_usd = read_claude_stream_usage(
-                host_output, attempt_manifest_path=manifest_path
-            ).cost_usd
-            raw_host_output = host_output.read_bytes()
-            raw_manifest = manifest_path.read_bytes()
-        except HostUsageAttestationError as exc:
-            raise EvidenceCollectionError(str(exc)) from exc
-        except (OSError, UnicodeDecodeError) as exc:
-            raise EvidenceCollectionError(
-                "CLAUDE_USAGE_ATTESTATION_UNREADABLE"
-            ) from exc
-        host_usage_attestation = {
-            "path": host_output.relative_to(project_root).as_posix(),
-            "sha256": hashlib.sha256(raw_host_output).hexdigest(),
-            "bytes": len(raw_host_output),
-            "source": "claude-cli-result",
-            "attempt_manifest": {
-                "path": manifest_path.relative_to(project_root).as_posix(),
-                "sha256": hashlib.sha256(raw_manifest).hexdigest(),
-                "bytes": len(raw_manifest),
-            },
-        }
+        chain = project_start_evidence.get("run_chain")
+        if isinstance(chain, dict):
+            chain_outputs = chain.get("host_outputs")
+            if not isinstance(chain_outputs, list) or len(chain_outputs) != 2 or (
+                any(not isinstance(item, str) for item in chain_outputs)
+            ):
+                raise EvidenceCollectionError("RUN_CHAIN_INVALID")
+            paths = [project_root / item for item in chain_outputs]
+            if paths[-1].resolve() != host_output:
+                raise EvidenceCollectionError("RUN_CHAIN_HOST_OUTPUT_MISMATCH")
+        else:
+            paths = [host_output]
+        costs: list[float] = []
+        attestations: list[dict[str, Any]] = []
+        for path in paths:
+            if not path.is_relative_to(project_root) or path.is_symlink():
+                raise EvidenceCollectionError("CLAUDE_USAGE_ATTESTATION_PATH_INVALID")
+            manifest_path = attempt_manifest_path(path)
+            if not manifest_path.resolve().is_relative_to(project_root):
+                raise EvidenceCollectionError("HOST_ATTEMPT_MANIFEST_INVALID")
+            try:
+                costs.append(read_claude_stream_usage(
+                    path, attempt_manifest_path=manifest_path,
+                ).cost_usd)
+                raw_host_output = path.read_bytes()
+                raw_manifest = manifest_path.read_bytes()
+            except HostUsageAttestationError as exc:
+                raise EvidenceCollectionError(str(exc)) from exc
+            except (OSError, UnicodeDecodeError) as exc:
+                raise EvidenceCollectionError(
+                    "CLAUDE_USAGE_ATTESTATION_UNREADABLE"
+                ) from exc
+            attestations.append({
+                "path": path.relative_to(project_root).as_posix(),
+                "sha256": hashlib.sha256(raw_host_output).hexdigest(),
+                "bytes": len(raw_host_output),
+                "source": "claude-cli-result",
+                "attempt_manifest": {
+                    "path": manifest_path.relative_to(project_root).as_posix(),
+                    "sha256": hashlib.sha256(raw_manifest).hexdigest(),
+                    "bytes": len(raw_manifest),
+                },
+            })
+        cost_usd = math.fsum(costs)
+        if isinstance(chain, dict):
+            host_usage_attestations = attestations
+        else:
+            host_usage_attestation = attestations[0]
     _validate_action_build_ids(
         actions,
         candidate["build_id"],
@@ -1056,8 +1164,12 @@ def collect_product_evidence(
         host=host,
         cost_usd=cost_usd,
     )
+    chain = project_start_evidence.get("run_chain")
+    recovery_report = (
+        chain["first_stop_report"]["path"] if isinstance(chain, dict) else None
+    )
     unexpected_stop_count = int("LoopFailed" in event_types) + _unexpected_stop_report_count(
-        project_root
+        project_root, expected_recovery_report=recovery_report,
     )
     if not isinstance(terminal.get("acceptance_summary"), dict):
         raise EvidenceCollectionError("TERMINAL_ACCEPTANCE_SUMMARY_MISSING")
@@ -1090,7 +1202,7 @@ def collect_product_evidence(
         "trajectory": {
             # 一个已校验的 adapter-run 回执代表一次用户启动；它不等于
             # 该次运行产生的多个宿主上下文/Worker 回执。
-            "invocation_count": 1,
+            "invocation_count": 2 if isinstance(chain, dict) else 1,
             "attempt_count": len(receipts),
             "host_context_count": usage["host_context_count"],
             "manual_protocol_repairs": manual_protocol_repairs,
@@ -1114,6 +1226,8 @@ def collect_product_evidence(
         artifact["design_decision_evidence"] = design_decision_evidence
     if host_usage_attestation is not None:
         artifact["host_usage_attestation"] = host_usage_attestation
+    if host_usage_attestations is not None:
+        artifact["host_usage_attestations"] = host_usage_attestations
     try:
         write_json_output(output, artifact)
     except FileExistsError as exc:
@@ -1170,6 +1284,8 @@ def collect_product_evidence(
         }
     if host_usage_attestation is not None:
         evidence["host_usage_attestation"] = dict(host_usage_attestation)
+    if host_usage_attestations is not None:
+        evidence["host_usage_attestations"] = host_usage_attestations
     try:
         write_json_output(evidence_output, evidence)
     except FileExistsError as exc:

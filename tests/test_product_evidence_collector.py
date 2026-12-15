@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,8 +25,16 @@ from auto_engineering.host.attempt_manifest import (
     finish_attempt,
     start_attempt,
 )
+from auto_engineering.host.host_run_lease import HostRunLease, fencing_token_for
+from auto_engineering.host.native_result_capture import capture_bound_native_result
 from auto_engineering.host.outcome_journal import OutcomeJournal
 from auto_engineering.host.path_contract import worker_native_result_path
+from auto_engineering.host.run_chain import (
+    finish_resume,
+    record_first_interrupt,
+    start_resume,
+)
+from auto_engineering.host.stop_report import HostStopReport, HostStopReportStore
 from auto_engineering.host.worker_observation import (
     WorkerObservationContract,
     WorkerObservationRecord,
@@ -50,6 +59,7 @@ from scripts.collect_product_evidence import (
     EvidenceCollectionError,
     _native_result_manifest,
     _read_canary_evidence,
+    _read_project_start_evidence,
     _unexpected_stop_report_count,
     _usage_receipts,
     collect_product_evidence,
@@ -64,10 +74,42 @@ from scripts.product_acceptance import (
     evaluate_release_evidence,
 )
 from tests.release_archive_fixtures import create_candidate_archive
+from tests.test_run_chain import _first_run
 
 _collector_module = importlib.import_module("scripts.collect_product_evidence")
 _acceptance_module = importlib.import_module("scripts.product_acceptance")
 _CANDIDATE_CONTENT_BY_BUILD_ID: dict[str, str] = {}
+
+
+def test_collector_reads_two_run_start_proof_without_normal_first_receipt(
+    tmp_path: Path,
+) -> None:
+    output, _, _ = _first_run(tmp_path)
+    started = json.loads(
+        (tmp_path / ".ae-state/product-evidence/project-start.json").read_text()
+    )["captured_at_epoch"]
+    record_first_interrupt(
+        tmp_path, output, build_id="build-1", nonce="a" * 32,
+        started_at=started,
+    )
+    second_output = tmp_path / "second.jsonl"
+    start_resume(
+        tmp_path, second_output, build_id="build-1",
+        nonce="b" * 32, started_at=int(time.time()),
+    )
+    second_output.write_text("second native output\n", encoding="utf-8")
+    finish_resume(tmp_path, nonce="b" * 32, exit_code=0)
+
+    proof = _read_project_start_evidence(tmp_path, runtime_preflight={
+        "source": {"path": ".ae-state/product-evidence/build-identity.json"},
+        "build_id": "build-1",
+    })
+
+    assert proof["run_chain"]["mode"] == "two_run_recovery"
+    assert proof["run_chain"]["host_outputs"] == [
+        "host-output.jsonl", "second.jsonl",
+    ]
+    assert "run_receipt" not in proof
 
 
 @pytest.mark.parametrize("post_terminal_event", [
@@ -436,6 +478,40 @@ def test_native_manifest_discovers_private_result_when_event_action_is_canonical
     }]
 
 
+@pytest.mark.parametrize("generation", [1, 2])
+def test_native_manifest_accepts_bound_plain_completion(
+    tmp_path: Path, generation: int,
+) -> None:
+    from auto_engineering.host.action_mapper_contracts import worker_fencing_token
+    from auto_engineering.host.native_result_capture import capture_bound_native_result
+
+    message_id = "architect-action"
+    worker_id = "architect-0"
+    native_ref = worker_native_result_path(message_id, worker_id, generation)
+    action = {
+        "message_id": message_id,
+        "spawn": {"invocations": [{"worker_id": worker_id}]},
+    }
+    capture_bound_native_result(
+        tmp_path,
+        action_message_id=message_id,
+        worker_id=worker_id,
+        execution_generation=generation,
+        fencing_token=worker_fencing_token(message_id, worker_id, generation),
+        native_result_ref=native_ref,
+        raw_envelope=b"completed",
+    )
+
+    manifest = _native_result_manifest(tmp_path, [action])
+
+    assert manifest[0]["sha256"] == hashlib.sha256(b"completed").hexdigest()
+    assert manifest[0]["bytes"] == len(b"completed")
+
+    (tmp_path / f"{native_ref}.capture.json").unlink()
+    with pytest.raises(EvidenceCollectionError, match="NATIVE_RESULT_EVIDENCE_INVALID"):
+        _native_result_manifest(tmp_path, [action])
+
+
 def test_native_manifest_rejects_bound_path_drift(tmp_path: Path) -> None:
     action = {
         "message_id": "action-native-binding",
@@ -537,8 +613,15 @@ def _create_project(
     build_id: str,
     *,
     host: str = "codex",
+    architect_recovery: bool = True,
+    design_text: str = "# Fixture binding decision\n",
+    single_run_receipt: bool = True,
+    thread_id: str = "thread-1",
+    bound_native_results: bool = False,
     extra_architect_recovery: bool = False,
     extra_critic_action: bool = False,
+    omit_usage_stage: str | None = None,
+    on_architect_issued: Callable[[Path, str], None] | None = None,
 ) -> None:
     _set_business_gate_profile(root, _fixture_gate_commands())
     state = root / ".ae-state"
@@ -566,22 +649,23 @@ def _create_project(
         }),
         encoding="utf-8",
     )
-    (product_evidence / "adapter-run.json").write_text(
-        json.dumps({
-            "schema_version": "1.0",
-            "run_nonce": run_nonce,
-            "started_at_epoch": started_at,
-            "finished_at_epoch": started_at + 1,
-            "exit_code": 0,
-        }),
-        encoding="utf-8",
-    )
-    state_projection = EngineState(thread_id="thread-1", current_stage="architect")
+    if single_run_receipt:
+        (product_evidence / "adapter-run.json").write_text(
+            json.dumps({
+                "schema_version": "1.0",
+                "run_nonce": run_nonce,
+                "started_at_epoch": started_at,
+                "finished_at_epoch": started_at + 1,
+                "exit_code": 0,
+            }),
+            encoding="utf-8",
+        )
+    state_projection = EngineState(thread_id=thread_id, current_stage="architect")
     event_store = SQLiteEventStore(state / "events.db")
     actions = []
     sequence = 1
     design_source = root / "design.md"
-    design_source.write_text("# Fixture binding decision\n", encoding="utf-8")
+    design_source.write_text(design_text, encoding="utf-8")
     design_digest = hashlib.sha256(design_source.read_bytes()).hexdigest()
     design_ledger = DesignDecisionLedger(
         (
@@ -601,10 +685,10 @@ def _create_project(
         json.dumps(design_ledger.to_dict()), encoding="utf-8",
     )
     event_store.append([LoopEvent.create(
-            thread_id="thread-1", sequence=0,
+            thread_id=thread_id, sequence=0,
             event_type=LoopEventType.LOOP_INITIALIZED,
             payload={"state": state_projection.to_dict()},
-            correlation_id="thread-1",
+            correlation_id=thread_id,
         )])
     action_specs = [("architect", "architect-action", "architect-0")]
     if extra_architect_recovery:
@@ -625,7 +709,7 @@ def _create_project(
             "action": stage,
             "message_id": action_id,
             "stage": stage,
-            "thread_id": "thread-1",
+            "thread_id": thread_id,
             "extensions": {"ae": {"runtime_revision": {"engine_build_id": build_id}}},
             "spawn": {"invocations": [{"worker_id": worker_id}]},
             "worker_execution_identity": {
@@ -652,7 +736,7 @@ def _create_project(
                 }],
             },
         }
-        if stage == "architect":
+        if stage == "architect" and architect_recovery:
             action["host_execution"]["recovery"] = {
                 "status": "worker_outcomes_committed",
                 "spawn_permitted": False,
@@ -660,23 +744,25 @@ def _create_project(
             }
         actions.append(action)
         action_event = LoopEvent.create(
-            thread_id="thread-1", sequence=sequence,
+            thread_id=thread_id, sequence=sequence,
             event_type=LoopEventType.ACTION_ISSUED,
-            payload={"action": action}, correlation_id="thread-1",
+            payload={"action": action}, correlation_id=thread_id,
         )
         if stage == "architect":
             event_store.commit_tick(
                 events=[action_event], state=state_projection, action=action,
             )
+            if on_architect_issued is not None and action_id == "architect-action":
+                on_architect_issued(root, action_id)
         else:
             event_store.append([action_event])
         sequence += 1
         rejection_sha256 = hashlib.sha256(
             f"fixture-rejection:{action_id}".encode()
         ).hexdigest()
-        if stage == "architect":
+        if stage == "architect" and architect_recovery:
             event_store.append([LoopEvent.create(
-                thread_id="thread-1", sequence=sequence,
+                thread_id=thread_id, sequence=sequence,
                 event_type=LoopEventType.RESULT_REJECTION_RECORDED,
                 payload={
                     "action_message_id": action_id,
@@ -686,14 +772,14 @@ def _create_project(
                     "violations": [],
                     "rejection_source": "core_result",
                 },
-                correlation_id="thread-1", causation_id=action_id,
+                correlation_id=thread_id, causation_id=action_id,
             )])
             sequence += 1
         event_store.append([LoopEvent.create(
-            thread_id="thread-1", sequence=sequence,
+            thread_id=thread_id, sequence=sequence,
             event_type=LoopEventType.RESULT_ACCEPTED,
             payload={"result_message_id": f"result-{action_id}"},
-            correlation_id="thread-1", causation_id=action_id,
+            correlation_id=thread_id, causation_id=action_id,
         )])
         sequence += 1
         (state / "host-runtime" / "outcomes" / f"{action_id}.json").write_text(
@@ -701,7 +787,7 @@ def _create_project(
                 "schema_version": "1.1",
                 "status": "accepted",
                 "action_message_id": action_id,
-                "attempt": 2 if stage == "architect" else 1,
+                "attempt": 2 if stage == "architect" and architect_recovery else 1,
                 "repairable": False,
                 "fingerprint": f"fixture-{action_id}",
                 "result": {
@@ -715,7 +801,7 @@ def _create_project(
                     "candidate_sha256": rejection_sha256,
                     "candidate_result_message_id": f"rejected-result-{action_id}",
                     "rejection_source": "core_result",
-                }] if stage == "architect" else []),
+                }] if stage == "architect" and architect_recovery else []),
                 "outcomes": [{
                     "worker_id": worker_id,
                     "execution_generation": generation,
@@ -729,8 +815,22 @@ def _create_project(
         native_path = root / worker_native_result_path(
             action_id, worker_id, generation,
         )
-        native_path.parent.mkdir(parents=True, exist_ok=True)
-        native_path.write_bytes(b'{"content": [{"type": "text", "text": "{}"}]}\n')
+        native_raw = b'{"content": [{"type": "text", "text": "{}"}]}\n'
+        if bound_native_results:
+            capture_bound_native_result(
+                root,
+                action_message_id=action_id,
+                worker_id=worker_id,
+                execution_generation=generation,
+                fencing_token=fencing_token,
+                native_result_ref=worker_native_result_path(
+                    action_id, worker_id, generation,
+                ),
+                raw_envelope=native_raw,
+            )
+        else:
+            native_path.parent.mkdir(parents=True, exist_ok=True)
+            native_path.write_bytes(native_raw)
         observation = WorkerObservationRecord(
             schema_version="1.0",
             action_message_id=action_id,
@@ -749,7 +849,7 @@ def _create_project(
             json.dumps(observation.to_dict()), encoding="utf-8",
         )
     event_store.append([LoopEvent.create(
-        thread_id="thread-1",
+        thread_id=thread_id,
         sequence=sequence,
         event_type=LoopEventType.ARCHITECTURE_BASELINE_ACCEPTED,
         payload={"baseline": {
@@ -764,7 +864,7 @@ def _create_project(
                 }],
             },
         }},
-        correlation_id="thread-1",
+        correlation_id=thread_id,
     )])
     sequence += 1
     terminal = {
@@ -787,22 +887,24 @@ def _create_project(
         },
     }
     event_store.append([LoopEvent.create(
-        thread_id="thread-1", sequence=sequence,
+        thread_id=thread_id, sequence=sequence,
         event_type=LoopEventType.ACTION_ISSUED,
-        payload={"action": terminal}, correlation_id="thread-1",
+        payload={"action": terminal}, correlation_id=thread_id,
     )])
     sequence += 1
     event_store.append([LoopEvent.create(
-        thread_id="thread-1", sequence=sequence,
+        thread_id=thread_id, sequence=sequence,
         event_type=LoopEventType.LOOP_COMPLETED,
         payload={"action": "done", "verdict": "GOAL_ACHIEVED", "tick": terminal["tick"]},
-        correlation_id="thread-1", causation_id="done-action",
+        correlation_id=thread_id, causation_id="done-action",
     )])
     sequence += 1
     for stage, action_id, _worker_id in action_specs:
+        if omit_usage_stage in ("*", stage):
+            continue
         record = _record(action_id, stage)
         event_store.append([LoopEvent.create(
-            thread_id="thread-1", sequence=sequence,
+            thread_id=thread_id, sequence=sequence,
             event_type=LoopEventType.USAGE_RECORDED,
             payload={"usage": {
                 "session_id": record.session_id, "tick": record.tick,
@@ -827,7 +929,7 @@ def _create_project(
                     "model": record.model,
                     "round_trips": record.round_trips,
                 }],
-            }}, correlation_id="thread-1",
+            }}, correlation_id=thread_id,
         )])
         sequence += 1
     event_store.close()
@@ -1607,6 +1709,60 @@ def test_l3_collector_does_not_require_l4_business_evidence(
     assert json.loads(validator_output.out)["levels"] == {"L3": "pass"}
 
 
+def test_l3_acceptance_rechecks_bound_plain_worker_completion(tmp_path: Path) -> None:
+    from auto_engineering.host.native_result_capture import capture_bound_native_result
+
+    archive, build_id = _create_candidate(tmp_path)
+    canary = tmp_path / "loop-canary"
+    canary.mkdir()
+    _create_project(canary, build_id)
+    action_id = "architect-action"
+    worker_id = "architect-0"
+    native_ref = worker_native_result_path(action_id, worker_id, 1)
+    (canary / native_ref).unlink()
+    capture_bound_native_result(
+        canary,
+        action_message_id=action_id,
+        worker_id=worker_id,
+        execution_generation=1,
+        fencing_token=worker_fencing_token(action_id, worker_id, 1),
+        native_result_ref=native_ref,
+        raw_envelope=b"completed",
+    )
+    runtime = tmp_path / "runtime"
+    development = tmp_path / "development"
+    runtime.mkdir()
+    development.mkdir()
+
+    evidence = collect_product_evidence(
+        project_root=canary,
+        canary_project_root=canary,
+        host="codex",
+        archive=Path(archive),
+        runtime_root=runtime,
+        development_root=development,
+        output=tmp_path / "artifact.json",
+        evidence_output=tmp_path / "evidence.json",
+        validation_level="L3",
+    )
+
+    assert evaluate_host_evidence(
+        evidence,
+        evidence_root=tmp_path,
+        source_root=canary,
+        canary_root=canary,
+    )["levels"] == {"L3": "pass"}
+
+    (canary / f"{native_ref}.capture.json").unlink()
+    with pytest.raises(ProductAcceptanceError, match="CANARY_NATIVE_RESULT_INVALID"):
+        evaluate_host_evidence(
+            evidence,
+            evidence_root=tmp_path,
+            source_root=canary,
+            canary_root=canary,
+        )
+
+
 def test_l3_collector_rejects_action_missing_candidate_build_identity(
     tmp_path: Path,
 ) -> None:
@@ -1782,6 +1938,100 @@ def test_l3_collector_binds_worker_observation_without_host_projection(
             evidence_root=tmp_path,
             source_root=canary,
             canary_root=canary,
+        )
+
+
+def test_normal_canary_accepts_first_completed_codex_wait_but_legacy_does_not(
+    tmp_path: Path,
+) -> None:
+    _, build_id = _create_candidate(tmp_path)
+    canary = tmp_path / "normal-canary"
+    canary.mkdir()
+    _create_project(canary, build_id, bound_native_results=True)
+    observations = canary / ".ae-state/host-runtime/worker-observations"
+    for record_path in observations.glob("*.json"):
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["wait_attempt"] = 1
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+
+    with pytest.raises(EvidenceCollectionError, match="CANARY_WAIT_NOT_OBSERVED"):
+        _read_canary_evidence(canary, build_id=build_id, host="codex")
+    normal = _read_canary_evidence(
+        canary, build_id=build_id, host="codex", profile="normal",
+    )
+    assert normal["worker_observations"]["wait_verified"] is True
+    evidence = {
+        "host": "codex",
+        "canary": normal,
+        "canary_source": {
+            "native_result_manifest": normal["native_result_manifest"],
+        },
+    }
+    with pytest.raises(ProductAcceptanceError, match="CANARY_WAIT_NOT_OBSERVED"):
+        _acceptance_module._validate_canary_worker_observations(
+            evidence, canary_root=canary,
+        )
+    _acceptance_module._validate_canary_worker_observations(
+        evidence, canary_root=canary, profile="normal",
+    )
+
+    for record_path in observations.glob("*.json"):
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record["wait_attempt"] = 0
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(EvidenceCollectionError, match="CANARY_WAIT_NOT_OBSERVED"):
+        _read_canary_evidence(
+            canary, build_id=build_id, host="codex", profile="normal",
+        )
+
+
+def test_normal_canary_without_natural_rejection_keeps_terminal_proof(
+    tmp_path: Path,
+) -> None:
+    _, build_id = _create_candidate(tmp_path)
+    canary = tmp_path / "normal-without-rejection"
+    canary.mkdir()
+    _create_project(
+        canary, build_id, architect_recovery=False,
+        bound_native_results=True,
+    )
+
+    with pytest.raises(EvidenceCollectionError, match="CANARY_RECOVERY_MISSING"):
+        _read_canary_evidence(canary, build_id=build_id, host="codex")
+    normal = _read_canary_evidence(
+        canary, build_id=build_id, host="codex", profile="normal",
+    )
+    assert normal["recovery_actions"] == []
+    _acceptance_module._validate_canary_event_store(
+        {"canary": {
+            "recovery_actions": normal["recovery_actions"],
+            "event_store_source": normal["source"],
+        }},
+        canary_root=canary, profile="normal",
+    )
+
+
+def test_new_normal_profile_rejects_json_without_capture_receipts(
+    tmp_path: Path,
+) -> None:
+    _, build_id = _create_candidate(tmp_path)
+    canary = tmp_path / "legacy-json-canary"
+    canary.mkdir()
+    _create_project(canary, build_id)
+    legacy = _read_canary_evidence(canary, build_id=build_id, host="codex")
+
+    with pytest.raises(EvidenceCollectionError, match="NATIVE_RESULT_EVIDENCE_INVALID"):
+        _read_canary_evidence(
+            canary, build_id=build_id, host="codex", profile="normal",
+        )
+    evidence = {
+        "host": "codex",
+        "canary": {**legacy, "event_store_source": legacy["source"]},
+        "canary_source": legacy,
+    }
+    with pytest.raises(ProductAcceptanceError, match="CANARY_NATIVE_RESULT_INVALID"):
+        _acceptance_module._validate_canary_worker_observations(
+            evidence, canary_root=canary, profile="normal",
         )
 
 
@@ -3083,6 +3333,91 @@ def test_host_acceptance_rejects_artifacts_below_schema_1_3(
         )
 
 
+def test_claude_collector_accepts_bound_two_run_recovery(tmp_path: Path) -> None:
+    archive, build_id = _create_candidate(tmp_path)
+    project = tmp_path / "project"
+    project.mkdir()
+    evidence_root = project / ".ae-state/product-evidence"
+    first_output = project / "first.jsonl"
+    second_output = project / "second.jsonl"
+    for path, cost in ((first_output, 0.25), (second_output, 0.5)):
+        path.write_bytes(b"")
+        start_attempt(path, index=0)
+        path.write_text(json.dumps({
+            "type": "result", "total_cost_usd": cost,
+            "usage": {"input_tokens": 12, "cache_read_input_tokens": 30,
+                      "cache_creation_input_tokens": 4, "output_tokens": 5},
+        }) + "\n", encoding="utf-8")
+        finish_attempt(path, index=0, exit_code=0)
+    def record_at_architect_issue(root: Path, action_id: str) -> None:
+        (evidence_root / "adapter-run.json").unlink()
+        lease = HostRunLease(
+            schema_version="1.0", thread_id="thread-1",
+            action_message_id=action_id, platform="claude-code",
+            host_session_id="first-session", build_id=build_id,
+            disposition="CONTINUE", continuation_required=True,
+            yield_allowed=False,
+            fencing_token=fencing_token_for(action_id, "first-session", 1),
+        )
+        report = HostStopReport.from_lease(
+            lease, event_name="HostProcessExit",
+            termination_category="host_process_exited_with_continue",
+            reason="controlled stop", lease_cleared=True,
+            reason_code="HOST_PROCESS_INTERRUPTED",
+        )
+        report_path = HostStopReportStore(root).save(report)
+        Path(str(first_output) + ".stop-report.json").write_text(json.dumps({
+            "reason_code": "HOST_PROCESS_INTERRUPTED", "lease_cleared": True,
+            "stop_report_path": report_path.relative_to(root).as_posix(),
+        }), encoding="utf-8")
+        first_start = json.loads((evidence_root / "project-start.json").read_text())
+        record_first_interrupt(
+            root, first_output, build_id=build_id,
+            nonce=first_start["run_nonce"],
+            started_at=first_start["captured_at_epoch"],
+        )
+
+    _create_project(
+        project, build_id, host="claude-code",
+        on_architect_issued=record_at_architect_issue,
+    )
+    start_resume(
+        project, second_output, build_id=build_id,
+        nonce="b" * 32, started_at=int(time.time()),
+    )
+    finish_resume(project, nonce="b" * 32, exit_code=0)
+
+    runtime = tmp_path / "runtime"
+    development = tmp_path / "development"
+    runtime.mkdir()
+    development.mkdir()
+    artifact_path = tmp_path / "artifact.json"
+    evidence = collect_product_evidence(
+        project_root=project, canary_project_root=project,
+        host="claude-code", archive=Path(archive), runtime_root=runtime,
+        development_root=development, output=artifact_path,
+        evidence_output=tmp_path / "evidence.json", validation_level="L3",
+        host_output=second_output, max_claude_cost_usd=3.0,
+    )
+    assert evidence["usage"]["cost_usd"] == 0.75
+    assert evidence["unexpected_stops"] == 0
+    assert len(evidence["host_usage_attestations"]) == 2
+    assert json.loads(artifact_path.read_text())["trajectory"]["invocation_count"] == 2
+    _set_fixture_acceptance_counts(evidence, artifact_path)
+    assert evaluate_host_evidence(
+        evidence, evidence_root=tmp_path, source_root=project,
+        canary_root=project, max_claude_cost_usd=3.0,
+    )["status"] == "pass"
+    first_output.write_text("tampered\n", encoding="utf-8")
+    with pytest.raises(
+        ProductAcceptanceError, match=r"RUN_CHAIN_INVALID|HOST_ATTEMPT_MANIFEST_INVALID",
+    ):
+        evaluate_host_evidence(
+            evidence, evidence_root=tmp_path, source_root=project,
+            canary_root=project, max_claude_cost_usd=3.0,
+        )
+
+
 def test_claude_collector_reads_cost_from_native_stream_output(tmp_path: Path) -> None:
     archive, build_id = _create_candidate(tmp_path)
     project = tmp_path / "project"
@@ -3343,7 +3678,7 @@ def test_validator_rechecks_content_addressed_project_sources(
         )
 
 
-@pytest.mark.parametrize("canary_layout", ["separate", "reuse", "symlink", "shared"])
+@pytest.mark.parametrize("canary_layout", ["separate", "reuse", "symlink", "shared", "nested"])
 def test_dual_host_validator_cli_uses_separate_project_roots(
     tmp_path: Path,
     canary_layout: str,
@@ -3361,6 +3696,10 @@ def test_dual_host_validator_cli_uses_separate_project_roots(
         project_roots[host] = project
         if canary_layout == "reuse":
             canary = project
+        elif canary_layout == "nested":
+            canary = project / "canary"
+            canary.mkdir()
+            _create_project(canary, build_id, host=host)
         elif canary_layout == "symlink":
             canary = tmp_path / f"{host}-canary-link"
             canary.symlink_to(project, target_is_directory=True)
@@ -3442,6 +3781,9 @@ def test_dual_host_validator_cli_uses_separate_project_roots(
         assert _acceptance_module.main() == 0
         verdict = json.loads(capsys.readouterr().out)
         assert verdict["levels"] == {"L3": "pass", "L4": "pass"}
+    elif canary_layout == "nested":
+        with pytest.raises(ProductAcceptanceError, match="RELEASE_PROJECT_ROOT_OVERLAP"):
+            _acceptance_module.main()
     else:
         expected_error = (
             "CANARY_EVENT_STORE_ROOT_MISMATCH"

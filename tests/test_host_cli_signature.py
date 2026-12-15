@@ -158,3 +158,112 @@ def test_host_signature_rejects_invalid_apple_signature(
                 verify_exit_code=1,
             ),
         )
+
+
+@pytest.mark.parametrize("status,subject,should_pass", [
+    ("Valid", "CN=OpenAI OpCo, LLC, O=OpenAI OpCo, LLC, C=US", True),
+    ("HashMismatch", "CN=OpenAI OpCo, LLC, O=OpenAI OpCo, LLC, C=US", False),
+    ("Valid", "CN=Other Vendor, O=Other Vendor, C=US", False),
+])
+def test_windows_native_signature_checks_trust_and_publisher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    status: str, subject: str, should_pass: bool,
+) -> None:
+    monkeypatch.setattr(host_cli_signature.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(host_cli_signature.shutil, "which", lambda name: (
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        if name == "powershell.exe" else None
+    ))
+    native = tmp_path / "codex.exe"
+    native.write_bytes(b"fixture exe")
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        assert argv[0].endswith("powershell.exe")
+        assert argv[-1] == str(native)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "status": status,
+            "subject": subject,
+            "publisher": (
+                "Other Vendor" if "Other Vendor" in subject else "OpenAI OpCo, LLC"
+            ),
+            "thumbprint": "A" * 40,
+            "sha256": "b" * 64,
+        }), "")
+
+    if should_pass:
+        evidence = host_cli_signature.inspect_host_cli_signature(
+            "codex", str(native), command_runner=runner,
+        )
+        assert evidence["platform"] == "windows"
+        assert evidence["executables"][0]["subject"] == subject
+    else:
+        with pytest.raises(host_cli_signature.HostCliSignatureError):
+            host_cli_signature.inspect_host_cli_signature(
+                "codex", str(native), command_runner=runner,
+            )
+
+
+def test_windows_unbound_script_entrypoint_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_cli_signature.platform, "system", lambda: "Windows")
+    wrapper = tmp_path / "codex.js"
+    wrapper.write_text("// fixture", encoding="utf-8")
+    with pytest.raises(host_cli_signature.HostCliSignatureError) as error:
+        host_cli_signature.inspect_host_cli_signature("codex", str(wrapper))
+    assert str(error.value) == "HOST_CLI_PACKAGE_INVALID"
+
+
+def test_windows_cmd_shim_is_not_treated_as_signed_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_cli_signature.platform, "system", lambda: "Windows")
+    wrapper = tmp_path / "codex.cmd"
+    wrapper.write_text("@echo off", encoding="utf-8")
+    with pytest.raises(host_cli_signature.HostCliSignatureError) as error:
+        host_cli_signature.inspect_host_cli_signature("codex", str(wrapper))
+    assert str(error.value) == "HOST_CLI_EXECUTABLE_INVALID"
+
+
+def test_windows_codex_js_resolves_and_verifies_signed_native_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(host_cli_signature.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(host_cli_signature.shutil, "which", lambda name: {
+        "node": "C:/node.exe",
+        "powershell.exe": "C:/powershell.exe",
+    }.get(name))
+    package = tmp_path / "node_modules/@openai/codex"
+    (package / "bin").mkdir(parents=True)
+    (package / "package.json").write_text(json.dumps({
+        "name": "@openai/codex", "version": "0.145.0",
+    }), encoding="utf-8")
+    entry = package / "bin/codex.js"
+    entry.write_text("// fixture", encoding="utf-8")
+    native = (
+        package / "node_modules/@openai/codex-win32-x64/vendor/"
+        "x86_64-pc-windows-msvc/bin/codex.exe"
+    )
+    native.parent.mkdir(parents=True)
+    native.write_bytes(b"fixture exe")
+    manifest = native.parents[3] / "package.json"
+    manifest.write_text(json.dumps({
+        "name": "@openai/codex", "version": "0.145.0-win32-x64",
+    }), encoding="utf-8")
+
+    def runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "C:/node.exe":
+            return subprocess.CompletedProcess(argv, 0, json.dumps({
+                "binary": str(native), "platformManifest": str(manifest),
+            }), "")
+        assert argv[-1] == str(native)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "status": "Valid", "publisher": "OpenAI OpCo, LLC",
+            "subject": "CN=OpenAI OpCo, LLC", "thumbprint": "A" * 40,
+            "sha256": "b" * 64,
+        }), "")
+
+    evidence = host_cli_signature.inspect_host_cli_signature(
+        "codex", str(entry), command_runner=runner,
+    )
+    assert evidence["executables"][0]["path"] == str(native)

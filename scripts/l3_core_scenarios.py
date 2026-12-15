@@ -1,0 +1,184 @@
+"""新版 L3 三场景的 Core 事实预核验；不签发产品 L3 结论。"""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from auto_engineering.host.run_chain_validation import (
+    validate_two_run_chain,
+    validate_two_run_event_binding,
+)
+from auto_engineering.loop.event_store import SQLiteEventStore
+from scripts.collect_product_evidence import (
+    EvidenceCollectionError,
+    _read_canary_evidence,
+    _read_project_start_evidence,
+    _read_runtime_preflight,
+    _unexpected_stop_report_count,
+)
+from scripts.l3_host_output import (
+    L3HostOutputError,
+    validate_l3_host_outputs,
+    validate_worker_launch_provenance,
+)
+from scripts.l3_scenario_binding import (
+    L3ScenarioBindingError,
+    fixed_l3_design_digests,
+    validate_l3_bindings,
+)
+from scripts.l3_structure_rejection import (
+    L3StructureRejectionError,
+    validate_structure_rejection,
+)
+from scripts.product_acceptance import (
+    ProductAcceptanceError,
+    _read_candidate_build_info,
+    _validate_canary_event_store,
+    _validate_canary_worker_observations,
+)
+
+
+class L3CoreScenarioError(ValueError):
+    """三场景 Core 来源或运行事实不足。"""
+
+
+def _archive_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_terminal_canary(
+    root: Path, *, build_id: str, host: str, normal: bool,
+) -> dict[str, Any]:
+    canary = _read_canary_evidence(
+        root, build_id=build_id, host=host,
+        profile="normal", reject_unexpected_stops=normal,
+    )
+    if canary["manual_protocol_repairs"] != 0:
+        raise L3CoreScenarioError("L3_MANUAL_PROTOCOL_REPAIR")
+    evidence = {
+        "host": host,
+        "canary": {**canary, "event_store_source": canary["source"]},
+        "canary_source": canary,
+    }
+    _validate_canary_event_store(
+        evidence, canary_root=root, profile="normal",
+    )
+    _validate_canary_worker_observations(
+        evidence, canary_root=root, profile="normal",
+    )
+    return canary
+
+
+def validate_l3_core_scenarios(
+    manifest: dict[str, Any], *, archive: Path,
+) -> dict[str, str]:
+    """逐根重算 Core 与 CLI 原始输出；产品安装及桌面 Hook 另行验收。"""
+
+    try:
+        candidate = _read_candidate_build_info(archive)
+        archive_sha256 = _archive_digest(archive)
+        host = manifest.get("host")
+        if not isinstance(host, str) or host not in {"codex", "claude-code"}:
+            raise L3CoreScenarioError("L3_HOST_INVALID")
+        roots = validate_l3_bindings(
+            manifest,
+            expected_host=host,
+            expected_build_id=candidate["build_id"],
+            expected_archive_sha256=archive_sha256,
+            expected_design_sha256=fixed_l3_design_digests(archive),
+        )
+        for name in ("normal", "structure_rejection", "controlled_recovery"):
+            root = roots[name]
+            preflight = _read_runtime_preflight(
+                root / ".ae-state/product-evidence/build-identity.json",
+                project_root=root, candidate=candidate,
+            )
+            start = _read_project_start_evidence(
+                root, runtime_preflight=preflight,
+            )
+            if name == "controlled_recovery" and not isinstance(
+                start.get("run_chain"), dict
+            ):
+                raise L3CoreScenarioError("L3_RECOVERY_RUN_CHAIN_MISSING")
+            if name != "controlled_recovery" and not isinstance(
+                start.get("run_receipt"), dict
+            ):
+                raise L3CoreScenarioError("L3_RUN_RECEIPT_MISSING")
+        validate_l3_host_outputs(
+            manifest, roots=roots, expected_build_id=candidate["build_id"],
+        )
+        scenarios = manifest["scenarios"]
+        negative = scenarios["structure_rejection"]
+        validate_structure_rejection(
+            roots["structure_rejection"],
+            thread_id=negative["thread_id"],
+            design_path=negative["design_path"],
+            design_sha256=negative["design_sha256"],
+            expected_build_id=candidate["build_id"],
+        )
+        normal_canary = _verify_terminal_canary(
+            roots["normal"], build_id=candidate["build_id"],
+            host=host, normal=True,
+        )
+        recovery_root = roots["controlled_recovery"]
+        chain = validate_two_run_chain(
+            recovery_root, expected_build_id=candidate["build_id"],
+        )
+        if chain["thread_id"] != scenarios["controlled_recovery"]["thread_id"]:
+            raise L3CoreScenarioError("L3_RECOVERY_THREAD_MISMATCH")
+        validate_two_run_event_binding(recovery_root, chain)
+        report = chain["first_stop_report"]
+        if _unexpected_stop_report_count(
+            recovery_root, expected_recovery_report=report["path"],
+        ) != 0:
+            raise L3CoreScenarioError("L3_RECOVERY_UNEXPECTED_STOP")
+        with SQLiteEventStore(
+            recovery_root / ".ae-state/events.db", read_only=True,
+        ) as event_store:
+            stream = event_store.load_stream(chain["thread_id"])
+        original_actions = [
+            event.to_dict()["payload"].get("action")
+            for event in stream
+            if event.event_type.value == "ActionIssued"
+            and isinstance(event.to_dict()["payload"], dict)
+            and isinstance(event.to_dict()["payload"].get("action"), dict)
+            and event.to_dict()["payload"]["action"].get("message_id")
+            == chain["action_message_id"]
+        ]
+        if (
+            len(original_actions) != 1
+            or original_actions[0].get("stage") != "architect"
+            or not isinstance(original_actions[0].get("spawn"), dict)
+        ):
+            raise L3CoreScenarioError("L3_RECOVERY_ACTION_INVALID")
+        recovery_canary = _verify_terminal_canary(
+            recovery_root, build_id=candidate["build_id"],
+            host=host, normal=False,
+        )
+        validate_worker_launch_provenance(
+            manifest, roots=roots, host=host, normal_canary=normal_canary,
+            recovery_canary=recovery_canary,
+            recovery_action_id=chain["action_message_id"],
+        )
+    except L3CoreScenarioError:
+        raise
+    except (
+        L3ScenarioBindingError, L3StructureRejectionError,
+        L3HostOutputError,
+        EvidenceCollectionError, ProductAcceptanceError,
+        OSError, ValueError, sqlite3.Error,
+    ) as exc:
+        raise L3CoreScenarioError(str(exc)) from exc
+    return {
+        "status": "core_scenarios_verified",
+        "host": host,
+        "build_id": candidate["build_id"],
+        "archive_sha256": archive_sha256,
+    }

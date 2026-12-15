@@ -18,6 +18,11 @@ from auto_engineering.host.attempt_manifest import (
     finish_attempt,
     start_attempt,
 )
+from auto_engineering.host.run_chain import (
+    finish_resume,
+    record_first_interrupt,
+    start_resume,
+)
 from auto_engineering.loop.design_decision_ledger import (
     DecisionScope,
     DesignDecision,
@@ -28,6 +33,7 @@ from auto_engineering.loop.events import LoopEvent, LoopEventType
 from auto_engineering.metrics.usage import UsageRecord
 from scripts import product_acceptance as product_acceptance_module
 from scripts.business_gate_contract import BUSINESS_GATE_COMMANDS
+from scripts.collect_product_evidence import _read_project_start_evidence
 from scripts.product_acceptance import (
     ProductAcceptanceError,
     _number,
@@ -52,6 +58,85 @@ from tests.release_archive_fixtures import (
     rewrite_archive_members,
 )
 from tests.subprocess_env import build_test_subprocess_env
+from tests.test_run_chain import _first_run
+
+
+def test_acceptance_reloads_two_run_proof_and_rejects_drift(tmp_path: Path) -> None:
+    output, _, _ = _first_run(tmp_path)
+    started = json.loads(
+        (tmp_path / ".ae-state/product-evidence/project-start.json").read_text()
+    )["captured_at_epoch"]
+    record_first_interrupt(
+        tmp_path, output, build_id="build-1", nonce="a" * 32,
+        started_at=started,
+    )
+    second_output = tmp_path / "second.jsonl"
+    start_resume(
+        tmp_path, second_output, build_id="build-1",
+        nonce="b" * 32, started_at=int(time.time()),
+    )
+    second_output.write_text("second native output\n", encoding="utf-8")
+    finish_resume(tmp_path, nonce="b" * 32, exit_code=0)
+    proof = _read_project_start_evidence(tmp_path, runtime_preflight={
+        "source": {"path": ".ae-state/product-evidence/build-identity.json"},
+        "build_id": "build-1",
+    })
+    artifact = {"project_start_evidence": proof, "build_id": "build-1"}
+    evidence = {"project_start_evidence": proof, "build_id": "build-1"}
+
+    _validate_project_start_evidence(artifact, evidence, source_root=tmp_path)
+    second_output.write_text("altered native output\n", encoding="utf-8")
+    with pytest.raises(ProductAcceptanceError, match="RUN_CHAIN_INVALID"):
+        _validate_project_start_evidence(artifact, evidence, source_root=tmp_path)
+
+
+def test_claude_two_run_cost_requires_both_native_outputs(tmp_path: Path) -> None:
+    items = []
+    for index, cost in enumerate((0.25, 0.5), start=1):
+        path = tmp_path / f"run-{index}.jsonl"
+        path.write_bytes(b"")
+        start_attempt(path, index=0)
+        path.write_text(json.dumps({
+            "type": "result", "total_cost_usd": cost,
+            "usage": {"input_tokens": 100, "cache_read_input_tokens": 0,
+                      "cache_creation_input_tokens": 0, "output_tokens": 10},
+        }) + "\n", encoding="utf-8")
+        finish_attempt(path, index=0, exit_code=0)
+        manifest = attempt_manifest_path(path)
+        items.append({
+            "path": path.name,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "bytes": path.stat().st_size,
+            "source": "claude-cli-result",
+            "attempt_manifest": {
+                "path": manifest.name,
+                "sha256": hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                "bytes": manifest.stat().st_size,
+            },
+        })
+    artifact = {
+        "project_start_evidence": {"run_chain": {
+            "host_outputs": ["run-1.jsonl", "run-2.jsonl"],
+        }},
+        "host_usage_attestations": items,
+    }
+
+    _validate_host_usage_attestation(
+        artifact, required=True, source_root=tmp_path, declared_cost_usd=0.75,
+    )
+    without_first_run = {
+        **artifact, "host_usage_attestations": None,
+        "host_usage_attestation": items[1],
+    }
+    with pytest.raises(ProductAcceptanceError, match="HOST_USAGE_ATTESTATION_MISSING"):
+        _validate_host_usage_attestation(
+            without_first_run, required=True, source_root=tmp_path,
+            declared_cost_usd=0.5,
+        )
+    with pytest.raises(ProductAcceptanceError, match="HOST_USAGE_COST_MISMATCH"):
+        _validate_host_usage_attestation(
+            artifact, required=True, source_root=tmp_path, declared_cost_usd=0.5,
+        )
 
 
 def test_golden_terminal_event_accepts_core_loop_completed_payload() -> None:
@@ -967,6 +1052,45 @@ def _fixture_registry(root: Path, host: str, build_id: str) -> dict[str, object]
             }],
         },
     }
+
+
+@pytest.mark.parametrize("publisher,sha256,accepted", [
+    ("OpenAI OpCo, LLC", "d" * 64, True),
+    ("Other Vendor", "d" * 64, False),
+    ("OpenAI OpCo, LLC", "invalid", False),
+])
+def test_windows_installation_signature_evidence_checks_publisher_and_digest(
+    tmp_path: Path, publisher: str, sha256: str, accepted: bool,
+) -> None:
+    build_id = "5.8.0-rc.5+sha256." + "a" * 16
+    registry = _fixture_registry(tmp_path, "codex", build_id)
+    registry["cli_signature"] = {
+        "verification_status": "verified",
+        "platform": "windows",
+        "executables": [{
+            "path": str((tmp_path / "codex.exe").resolve()),
+            "publisher": publisher,
+            "subject": "CN=OpenAI OpCo, LLC, O=OpenAI OpCo, LLC, C=US",
+            "thumbprint": "c" * 40,
+            "sha256": sha256,
+        }],
+    }
+    installation = {
+        "source_kind": "marketplace",
+        "source_ref": registry["marketplace_root"],
+        "source_build_id": build_id,
+        "source_content_sha256": "a" * 64,
+        "registry_evidence": registry,
+    }
+    if accepted:
+        product_acceptance_module._validate_installation_source(
+            installation, build_id=build_id, host="codex",
+        )
+    else:
+        with pytest.raises(product_acceptance_module.ProductAcceptanceError):
+            product_acceptance_module._validate_installation_source(
+                installation, build_id=build_id, host="codex",
+            )
 
 
 @pytest.mark.parametrize(
