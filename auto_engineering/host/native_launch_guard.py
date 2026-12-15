@@ -17,7 +17,8 @@ from auto_engineering.host.native_launch_contract_policy import (
     _SPAWN_TOOLS,
     _WAIT_TOOLS,
     _WORKER_OUTCOME,
-    _apply_patch_target_paths,
+    mutation_target_paths,
+    resolved_mutation_targets,
 )
 from auto_engineering.host.native_launch_contract_policy import (
     is_binding_design_mutation as _is_binding_design_mutation,
@@ -36,6 +37,9 @@ from auto_engineering.host.native_launch_contract_policy import (
 )
 from auto_engineering.host.native_launch_contract_policy import (
     validate_spawn_prompt as _validate_spawn_prompt,
+)
+from auto_engineering.host.native_launch_contract_policy import (
+    validate_wait_timeout as _validate_wait_timeout,
 )
 from auto_engineering.host.native_launch_contract_policy import (
     validate_worker_prompt_read as _validate_worker_prompt_read,
@@ -74,14 +78,11 @@ def _validate_state_mutation(
     worker_context: bool,
 ) -> None:
     if tool_name in _MUTATING_FILE_TOOLS:
-        values = [value for value in tool_input.values() if isinstance(value, str)]
-        outcome_values = values
-        if tool_name == "apply_patch":
-            patch_targets = _apply_patch_target_paths(tool_input)
-            if patch_targets:
-                outcome_values = patch_targets
+        values = resolved_mutation_targets(
+            mutation_target_paths(tool_name, tool_input), project_root,
+        )
         _validate_worker_outcome_mutation(
-            values=outcome_values,
+            values=values,
             workers=workers,
             project_root=project_root,
             worker_context=worker_context,
@@ -194,6 +195,7 @@ def validate_native_tool_call(
     _validate_assembler_work_file_mutation(
         tool_name=tool_name,
         tool_input=tool_input,
+        project_root=project_root,
     )
     if platform == HostPlatform.CLAUDE_CODE.value and tool_name == "TaskStop":
         raise NativeLaunchGuardError("NATIVE_WORKER_STOP_FORBIDDEN")
@@ -236,27 +238,6 @@ def validate_native_tool_call(
             )
 
 
-def _validate_wait_timeout(
-    *,
-    tool_input: Mapping[str, object],
-    workers: Sequence[Mapping[str, object]],
-) -> None:
-    """强制 Codex wait 消费 Action 的机器等待预算。"""
-
-    expected: set[int] = set()
-    for worker in workers:
-        observation = worker.get("worker_observation")
-        if isinstance(observation, Mapping):
-            timeout = observation.get("wait_timeout_ms")
-            if isinstance(timeout, int) and not isinstance(timeout, bool):
-                expected.add(timeout)
-    if len(expected) != 1:
-        raise NativeLaunchGuardError("NATIVE_WAIT_CONTRACT_MISSING")
-    supplied = tool_input.get("timeout_ms")
-    if supplied != next(iter(expected)):
-        raise NativeLaunchGuardError("NATIVE_WAIT_TIMEOUT_MISMATCH")
-
-
 def guard_active_native_tool_call(
     payload: Mapping[str, object],
     *,
@@ -297,19 +278,21 @@ def guard_active_native_tool_call(
         and _SHARED_STATE.search(command) is not None
     )
     if tool_name in _MUTATING_FILE_TOOLS:
+        target_values = resolved_mutation_targets(
+            mutation_target_paths(tool_name, tool_input), project_root,
+        )
         relevant = relevant or _is_binding_design_mutation(
             tool_name=tool_name,
             tool_input=tool_input,
             project_root=project_root,
         )
         relevant = relevant or any(
-            isinstance(value, str)
-            and (
+            (
                 _SHARED_STATE.search(value) is not None
                 or _ASSEMBLER_OWNED_WORK_FILE.search(value) is not None
                 or _WORKER_OUTCOME.search(value) is not None
             )
-            for value in tool_input.values()
+            for value in target_values
         )
     if tool_name in {"Bash", "shell", "command_execution"}:
         relevant = relevant or (
@@ -327,7 +310,9 @@ def guard_active_native_tool_call(
         # 就放行第二条证据路径。普通项目工具、普通 Agent 和 Read 仍不受影响。
         protocol_mutation = False
         if tool_name in _MUTATING_FILE_TOOLS:
-            values = [value for value in tool_input.values() if isinstance(value, str)]
+            values = resolved_mutation_targets(
+                mutation_target_paths(tool_name, tool_input), project_root,
+            )
             protocol_mutation = any(
                 _SHARED_STATE.search(value)
                 or _ASSEMBLER_OWNED_WORK_FILE.search(value)
@@ -356,6 +341,7 @@ def guard_active_native_tool_call(
     _validate_assembler_work_file_mutation(
         tool_name=tool_name,
         tool_input=tool_input,
+        project_root=project_root,
     )
     if not workers:
         if tool_name == "Read":

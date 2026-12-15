@@ -31,6 +31,7 @@ MAX_RESUMES=16
 MAX_PROTOCOL_REFUSALS=8
 MAX_COORDINATOR_POLLS=32
 EXPECTED_BUILD_ID=
+RESUME_EXISTING=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -78,6 +79,10 @@ while [ "$#" -gt 0 ]; do
             EXPECTED_BUILD_ID=$2
             shift 2
             ;;
+        --resume-existing)
+            RESUME_EXISTING=1
+            shift
+            ;;
         --)
             shift
             break
@@ -90,7 +95,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$PROJECT_ROOT" ] || [ -z "$OUTPUT" ] || [ "$#" -eq 0 ]; then
-    printf '%s\n' '用法: ae-host-run --project-root <path> --output <file> [--expect-build-id <id>] [--max-runtime-seconds <n>] [--max-idle-seconds <n>] [--max-protocol-refusals <n>] [--max-coordinator-polls <n>] [--auto-resume [--max-resumes <n>]] -- <host command ...>' >&2
+    printf '%s\n' '用法: ae-host-run --project-root <path> --output <file> [--expect-build-id <id>] [--resume-existing] [--max-runtime-seconds <n>] [--max-idle-seconds <n>] [--max-protocol-refusals <n>] [--max-coordinator-polls <n>] [--auto-resume [--max-resumes <n>]] -- <host command ...>' >&2
+    exit 2
+fi
+if [ "$RESUME_EXISTING" -eq 1 ] && [ -z "$EXPECTED_BUILD_ID" ]; then
+    printf '%s\n' 'RESUME_BUILD_ID_REQUIRED: 接续现有项目必须指定候选 Build 身份' >&2
     exit 2
 fi
 if [ -n "$EXPECTED_BUILD_ID" ]; then
@@ -359,15 +368,28 @@ if [ "$AE_COMMAND_PLATFORM" = "codex" ]; then
     export AE_HOST_ADAPTER_SESSION_RUN_ID
 fi
 
-# 发布级真跑只能从没有 Loop 状态的新项目启动。这个检查必须早于下面的
-# watchdog/runtime bootstrap，因为 ae-run 自己会创建 .ae-state。
+# 首次发布级真跑只能从没有 Loop 状态的新项目启动；显式接续则核验
+# 首次证据，不改写它。检查必须早于 runtime bootstrap。
 PROJECT_START_CAPTURED_AT=
 PROJECT_RUN_NONCE=
+RESUME_RUN_NONCE=
 if [ -n "$EXPECTED_BUILD_ID" ]; then
     STATE_ROOT="$PROJECT_ROOT/.ae-state"
     EVIDENCE_DIR="$STATE_ROOT/product-evidence"
     IDENTITY_PATH="$EVIDENCE_DIR/build-identity.json"
-    if [ -L "$STATE_ROOT" ] ||
+    if [ "$RESUME_EXISTING" -eq 1 ]; then
+        if [ -L "$STATE_ROOT" ] || [ ! -d "$STATE_ROOT" ] ||
+            [ -L "$EVIDENCE_DIR" ] || [ ! -d "$EVIDENCE_DIR" ] ||
+            [ -L "$IDENTITY_PATH" ] || [ ! -f "$IDENTITY_PATH" ] ||
+            [ -L "$EVIDENCE_DIR/project-start.json" ] ||
+            [ ! -f "$EVIDENCE_DIR/project-start.json" ] ||
+            [ -L "$EVIDENCE_DIR/adapter-run.json" ] ||
+            { [ -e "$EVIDENCE_DIR/adapter-run.json" ] &&
+              [ ! -f "$EVIDENCE_DIR/adapter-run.json" ]; }; then
+            printf '%s\n' 'RESUME_EVIDENCE_UNSAFE: 既有项目缺少安全的首次运行证据' >&2
+            exit 75
+        fi
+    elif [ -L "$STATE_ROOT" ] ||
         { [ -e "$STATE_ROOT" ] && [ ! -d "$STATE_ROOT" ]; } ||
         [ -L "$EVIDENCE_DIR" ] ||
         { [ -e "$EVIDENCE_DIR" ] && [ ! -d "$EVIDENCE_DIR" ]; } ||
@@ -375,10 +397,11 @@ if [ -n "$EXPECTED_BUILD_ID" ]; then
         printf '%s\n' 'BUILD_IDENTITY_EVIDENCE_UNSAFE: 预检证据路径已存在或不安全，拒绝启动宿主' >&2
         exit 75
     fi
-    if [ -e "$STATE_ROOT" ]; then
+    if [ "$RESUME_EXISTING" -eq 0 ] && [ -e "$STATE_ROOT" ]; then
         printf '%s\n' 'PROJECT_STATE_NOT_FRESH: 发布验收要求宿主启动前不存在 .ae-state' >&2
         exit 75
     fi
+    if [ "$RESUME_EXISTING" -eq 0 ]; then
     PROJECT_START_CAPTURED_AT=$(date +%s) || {
         printf '%s\n' 'PROJECT_START_EVIDENCE_FAILED: 无法记录项目起始时间' >&2
         exit 75
@@ -405,6 +428,7 @@ if [ -n "$EXPECTED_BUILD_ID" ]; then
     fi
     AE_PRODUCT_RUN_NONCE=$PROJECT_RUN_NONCE
     export AE_PRODUCT_RUN_NONCE
+    fi
 fi
 
 # Watchdog 必须在宿主命令开始前使用与 ae-run 相同的项目运行时启动。
@@ -432,7 +456,7 @@ if [ ! -x "$AE_RUNTIME_PYTHON" ]; then
     fi
 fi
 
-if [ -n "$EXPECTED_BUILD_ID" ]; then
+if [ -n "$EXPECTED_BUILD_ID" ] && [ "$RESUME_EXISTING" -eq 0 ]; then
     EVIDENCE_DIR="$PROJECT_ROOT/.ae-state/product-evidence"
     PROJECT_START_PATH="$EVIDENCE_DIR/project-start.json"
     if ! mkdir -p "$EVIDENCE_DIR"; then
@@ -643,6 +667,12 @@ cleanup_run_dir() {
     fi
 }
 finish_adapter_run() {
+    if [ "$RESUME_EXISTING" -eq 1 ] && [ -n "${RESUME_RUN_NONCE:-}" ]; then
+        "$AE_RUNNER" --run-module auto_engineering.host.run_chain finish \
+            --project-root "$PROJECT_ROOT" --nonce "$RESUME_RUN_NONCE" \
+            --exit-code "$1"
+        return $?
+    fi
     [ -n "${PROJECT_RUN_NONCE:-}" ] || return 0
     receipt_path="$PROJECT_ROOT/.ae-state/product-evidence/adapter-run.json"
     receipt_dir=${receipt_path%/*}
@@ -734,6 +764,16 @@ interrupt_handler() {
                 > "${OUTPUT}.stop-report.json" 2>/dev/null || true
         fi
     fi
+    if [ "$RESUME_EXISTING" -eq 0 ] && [ -n "$PROJECT_RUN_NONCE" ] &&
+        [ -f "${OUTPUT}.stop-report.json" ]; then
+        if ! "$AE_RUNNER" --run-module auto_engineering.host.run_chain interrupt \
+            --project-root "$PROJECT_ROOT" --output "$OUTPUT" \
+            --build-id "$EXPECTED_BUILD_ID" --nonce "$PROJECT_RUN_NONCE" \
+            --started-at "$PROJECT_START_CAPTURED_AT"; then
+            printf '%s\n' 'ADAPTER_INTERRUPT_RECEIPT_FAILED: 受控停止证明未能记录' >&2
+            exit 75
+        fi
+    fi
     exit 130
 }
 load_host_identity() {
@@ -795,12 +835,30 @@ if [ -n "$EXPECTED_BUILD_ID" ]; then
     STATE_ROOT="$PROJECT_ROOT/.ae-state"
     EVIDENCE_DIR="$STATE_ROOT/product-evidence"
     IDENTITY_PATH="$EVIDENCE_DIR/build-identity.json"
-    if [ -L "$STATE_ROOT" ] || [ -L "$EVIDENCE_DIR" ] ||
+    if [ "$RESUME_EXISTING" -eq 1 ]; then
+        PREFLIGHT_TMP=$(mktemp "$EVIDENCE_DIR/.build-identity-check.XXXXXX") || {
+            printf '%s\n' 'RESUME_BUILD_IDENTITY_FAILED: 无法核验候选 Build' >&2
+            exit 75
+        }
+        if ! "$AE_RUNNER" build-info --expect-build-id "$EXPECTED_BUILD_ID" > "$PREFLIGHT_TMP" ||
+            ! cmp -s "$PREFLIGHT_TMP" "$IDENTITY_PATH"; then
+            printf '%s\n' 'RESUME_BUILD_IDENTITY_FAILED: 既有证据与当前候选 Build 不一致' >&2
+            exit 75
+        fi
+        rm -f "$PREFLIGHT_TMP"
+        PREFLIGHT_TMP=
+        if ! "$AE_RUNNER" --run-module auto_engineering.host.resume_preflight \
+            --project-root "$PROJECT_ROOT"; then
+            printf '%s\n' 'RESUME_EVIDENCE_INVALID: 首次运行证据无效，拒绝启动宿主' >&2
+            exit 75
+        fi
+    elif [ -L "$STATE_ROOT" ] || [ -L "$EVIDENCE_DIR" ] ||
         { [ -e "$EVIDENCE_DIR" ] && [ ! -d "$EVIDENCE_DIR" ]; } ||
         [ -e "$IDENTITY_PATH" ] || [ -L "$IDENTITY_PATH" ]; then
         printf '%s\n' 'BUILD_IDENTITY_EVIDENCE_UNSAFE: 预检证据路径已存在或不安全，拒绝启动宿主' >&2
         exit 75
     fi
+    if [ "$RESUME_EXISTING" -eq 0 ]; then
     if ! mkdir -p "$EVIDENCE_DIR"; then
         printf '%s\n' 'BUILD_IDENTITY_EVIDENCE_WRITE_FAILED: 无法创建预检证据目录，拒绝启动宿主' >&2
         exit 75
@@ -819,6 +877,23 @@ if [ -n "$EXPECTED_BUILD_ID" ]; then
     fi
     rm -f "$PREFLIGHT_TMP"
     PREFLIGHT_TMP=
+    fi
+fi
+
+if [ "$RESUME_EXISTING" -eq 1 ]; then
+    RESUME_STARTED_AT=$(date +%s) || exit 75
+    RESUME_RUN_NONCE=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]') || exit 75
+    case "$RESUME_RUN_NONCE" in ''|*[!0-9a-f]*) exit 75 ;; esac
+    if [ "${#RESUME_RUN_NONCE}" -ne 32 ] ||
+        ! "$AE_RUNNER" --run-module auto_engineering.host.run_chain start \
+            --project-root "$PROJECT_ROOT" --output "$OUTPUT" \
+            --build-id "$EXPECTED_BUILD_ID" --nonce "$RESUME_RUN_NONCE" \
+            --started-at "$RESUME_STARTED_AT"; then
+        printf '%s\n' 'RESUME_RUN_START_FAILED: 无法保存本次接续身份' >&2
+        exit 75
+    fi
+    AE_PRODUCT_RUN_NONCE=$RESUME_RUN_NONCE
+    export AE_PRODUCT_RUN_NONCE
 fi
 
 ATTEMPT=0
@@ -1033,6 +1108,24 @@ while :; do
             exit 75
         fi
         exit "$HOST_EXIT"
+    fi
+
+    # 上游额度耗尽不会因立即重开同一宿主而恢复；即使 Core 的旧租约
+    # 仍显示 CONTINUE，也必须保留现场并停止自动续驱动。
+    if "$AE_RUNTIME_PYTHON" -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        quota_exhausted = json.load(stream).get("reason_code") == "HOST_PROVIDER_USAGE_LIMIT"
+except (OSError, ValueError, TypeError):
+    quota_exhausted = False
+raise SystemExit(0 if quota_exhausted else 1)
+' "${OUTPUT}.stop-report.json"; then
+        printf '%s\n' 'Codex 额度已用完；已保留当前任务，等待额度恢复及原 Worker 终态证明' >&2
+        finish_adapter_run 75 || exit 75
+        exit 75
     fi
 
     if [ "$PROTOCOL_RETRY_EXHAUSTED" -eq 1 ]; then

@@ -15,6 +15,7 @@ from auto_engineering.host.process_identity import (
 )
 from auto_engineering.host.runtime_driver import HostRunLeaseStore
 from auto_engineering.host.stop_report import (
+    HOST_PROVIDER_USAGE_LIMIT,
     classify_host_observation,
     handle_host_session_end,
 )
@@ -79,11 +80,24 @@ def _stream_termination_reason(path: Path) -> str | None:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return None
+    codex_turn_failed = False
     for line in reversed(lines):
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(value, Mapping) and value.get("type") == "turn.failed":
+            codex_turn_failed = True
+            continue
+        if (
+            codex_turn_failed
+            and isinstance(value, Mapping)
+            and value.get("type") == "error"
+            and isinstance(value.get("message"), str)
+            and "you've hit your usage limit" in value["message"].lower()
+        ):
+            return HOST_PROVIDER_USAGE_LIMIT
+        codex_turn_failed = False
         reason = _termination_reason_from_value(value)
         if reason is not None:
             return reason
@@ -229,7 +243,7 @@ def main(
 
     effective_reason_code = (
         observed_reason
-        if observed_reason == "HOST_PROVIDER_STREAM_IDLE_TIMEOUT"
+        if observed_reason in {"HOST_PROVIDER_STREAM_IDLE_TIMEOUT", HOST_PROVIDER_USAGE_LIMIT}
         else args.reason_code
     )
     response = handle_host_session_end(

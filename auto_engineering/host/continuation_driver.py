@@ -21,6 +21,38 @@ from auto_engineering.host.host_run_lease import (
 from auto_engineering.host.outcome_journal_path import is_safe_action_message_id
 
 
+def bound_protocol_failure_allows_stop(
+    project_root: Path, lease: HostRunLease,
+) -> bool:
+    """仅凭当前 Action 已固化的协议失败事实允许原宿主正式停止。"""
+
+    from auto_engineering.host.outcome_journal import (
+        OutcomeJournal,
+        OutcomeJournalTransitionError,
+    )
+
+    try:
+        record = OutcomeJournal(project_root).load(lease.action_message_id)
+    except (OutcomeJournalTransitionError, OSError, ValueError):
+        return False
+    if not isinstance(record, Mapping):
+        return False
+    result = record.get("result")
+    return (
+        record.get("schema_version") == "1.0"
+        and record.get("status") == "protocol_failed"
+        and record.get("failure_kind") == "protocol"
+        and record.get("action_message_id") == lease.action_message_id
+        and record.get("core_error_code") == "HOST_PROTOCOL_RETRY_EXHAUSTED"
+        and isinstance(result, Mapping)
+        and result.get("message_type") == "result"
+        and result.get("thread_id") == lease.thread_id
+        and result.get("causation_id") == lease.action_message_id
+        and result.get("spawned") is False
+        and result.get("spawn_error_code") == "HOST_PROTOCOL_FAILURE"
+    )
+
+
 def should_resume_host(
     status: Mapping[str, Any] | None,
     lease: Mapping[str, Any] | None,

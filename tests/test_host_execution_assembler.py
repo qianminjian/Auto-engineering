@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from auto_engineering.cli.result_recovery_projection import (
+    project_submitted_worker_failure_recovery,
+)
 from auto_engineering.host import HostPlatform
 from auto_engineering.host.execution_assembler import (
     HostEvidenceValidationError,
@@ -718,6 +721,79 @@ def test_record_worker_outcome_routes_business_test_failure_to_worker_failure(
     )
     assert result["spawned"] is False
     assert result["spawn_error_code"] == "HOST_WORKER_FAILED"
+
+
+def test_record_worker_outcome_accepts_native_completion_with_bound_business_failure(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    action["host_execution"]["work_files"] = {
+        "outcomes": ".ae-state/host-runtime/work/outcomes.json",
+    }
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    business = {
+        "worker_id": "critic-0",
+        "status": "failed",
+        "payload": {"test_results": {"passed": 2, "failed": 1, "total": 3}},
+        "summary": "测试失败",
+    }
+    private_path = tmp_path / action["spawn"]["invocations"][0]["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    private_path.write_text(json.dumps(business), encoding="utf-8")
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(json.dumps(business), encoding="utf-8")
+
+    recorded = HostExecutionAssembler(tmp_path).record_worker_outcome(
+        action=action,
+        worker_id="critic-0",
+        native_worker_handle="native-host-1",
+        native_result_file=native_path,
+        status="completed",
+        actual_model="host-model",
+        isolation_evidence="fork_turns=none",
+    )
+
+    assert recorded["status"] == "failed"
+    assert recorded["payload"] == business["payload"]
+
+
+def test_record_worker_outcome_rejects_divergent_native_business_failure(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    business = {
+        "worker_id": "critic-0",
+        "status": "failed",
+        "payload": {"test_results": {"passed": 2, "failed": 1, "total": 3}},
+        "summary": "测试失败",
+    }
+    private_path = tmp_path / action["spawn"]["invocations"][0]["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    private_path.write_text(json.dumps(business), encoding="utf-8")
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(json.dumps({
+        **business,
+        "payload": {"test_results": {"passed": 3, "failed": 1, "total": 4}},
+    }), encoding="utf-8")
+
+    with pytest.raises(
+        HostEvidenceValidationError,
+        match="WORKER_NATIVE_RESULT_CONFLICT:critic-0",
+    ):
+        HostExecutionAssembler(tmp_path).record_worker_outcome(
+            action=action,
+            worker_id="critic-0",
+            native_worker_handle="native-host-1",
+            native_result_file=native_path,
+            status="completed",
+            actual_model="host-model",
+            isolation_evidence="fork_turns=none",
+        )
 
 
 def test_record_worker_outcome_repairs_host_only_shared_work_file(
@@ -2104,6 +2180,56 @@ def test_native_business_conflict_cannot_be_repaired_by_rewriting_private_file(
     assert json.loads(
         (tmp_path / action["host_execution"]["work_files"]["outcomes"]).read_text()
     )["outcomes"] == [failure]
+
+
+def test_native_private_conflict_failure_is_not_reprojected_as_same_generation_repair(
+    tmp_path: Path,
+) -> None:
+    action = _action(tmp_path)
+    action["host_execution"]["work_files"] = {
+        "outcomes": ".ae-state/host-runtime/work/outcomes.json",
+    }
+    native_ref = ".ae-state/host-runtime/native-results/native.json"
+    action["host_execution"]["workers"][0]["native_result_path"] = native_ref
+    private_path = tmp_path / action["spawn"]["invocations"][0]["outcome_path"]
+    private_path.parent.mkdir(parents=True, exist_ok=True)
+    private_path.write_text(json.dumps({
+        "worker_id": "critic-0", "status": "completed",
+        "payload": {"verdict": "APPROVE"}, "summary": "私有结果",
+    }), encoding="utf-8")
+    native_path = tmp_path / native_ref
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    native_path.write_text(json.dumps({
+        "content": [{"type": "text", "text": '{"verdict":"REJECT"}'}],
+    }), encoding="utf-8")
+    assembler = HostExecutionAssembler(tmp_path)
+    with pytest.raises(HostEvidenceValidationError, match="WORKER_NATIVE_RESULT_CONFLICT"):
+        assembler.record_worker_outcome(
+            action=action, worker_id="critic-0", native_worker_handle="native-host-1",
+            native_result_file=native_path, status="completed", actual_model="host-model",
+            isolation_evidence="fork_turns=none",
+        )
+    assembler.record_host_protocol_failure(
+        action=action, worker_id="critic-0", native_worker_handle="native-host-1",
+        actual_model="host-model", isolation_evidence="fork_turns=none",
+        detail="WORKER_NATIVE_RESULT_CONFLICT:critic-0", native_output_available=True,
+    )
+    private_path.write_text(json.dumps({
+        "worker_id": "critic-0", "status": "completed",
+        "payload": {"verdict": "REJECT"}, "summary": "事后改写",
+    }), encoding="utf-8")
+
+    recovered = project_submitted_worker_failure_recovery(
+        action=action,
+        submitted_result={"spawned": False, "spawn_error_code": "HOST_PROTOCOL_FAILURE"},
+        root=tmp_path,
+        map_bound_action_fn=lambda value, _root, include_failure_journal: value,
+        root_bound_path_fn=lambda path, root: root / path,
+        project_host_attestation_repair_action_fn=lambda *args, **kwargs: {
+            "unexpected_repair": True,
+        },
+    )
+    assert recovered is None
 
 
 def test_record_worker_outcome_replaces_failed_prior_generation_on_retry(

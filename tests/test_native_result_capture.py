@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from auto_engineering.host.native_result_capture import (
     NativeResultCaptureError,
     capture_bound_native_result,
     capture_unbound_native_result,
+    validate_native_result_evidence,
     verify_bound_native_result,
 )
 from auto_engineering.host.path_contract import worker_native_result_path
@@ -84,6 +87,122 @@ def test_bound_capture_rejects_changed_bytes_without_overwriting_evidence(tmp_pa
 
     assert (tmp_path / native_ref).read_bytes() == original
     assert (tmp_path / receipt_ref).read_bytes() == receipt_before
+
+
+def test_plain_completion_evidence_requires_matching_capture_receipt(tmp_path) -> None:
+    native_ref, receipt_ref = _capture_bound(tmp_path, b"completed")
+    kwargs = {
+        "action_message_id": "action-1",
+        "worker_id": "developer-0",
+        "execution_generation": 2,
+        "fencing_token": "f" * 64,
+        "native_result_ref": native_ref,
+        "raw_envelope": b"completed",
+    }
+
+    validate_native_result_evidence(tmp_path, **kwargs)
+    (tmp_path / receipt_ref).unlink()
+
+    with pytest.raises(
+        NativeResultCaptureError,
+        match="WORKER_NATIVE_RESULT_CONTENT_MISMATCH",
+    ):
+        validate_native_result_evidence(tmp_path, **kwargs)
+
+
+def test_bound_json_evidence_rejects_changed_bytes_after_capture(tmp_path) -> None:
+    native_ref, _ = _capture_bound(tmp_path, b'{"result":{"ok":true}}')
+    changed = b'{"result":{"ok":false}}'
+    (tmp_path / native_ref).write_bytes(changed)
+
+    with pytest.raises(
+        NativeResultCaptureError,
+        match="WORKER_NATIVE_RESULT_CONTENT_MISMATCH",
+    ):
+        validate_native_result_evidence(
+            tmp_path,
+            action_message_id="action-1",
+            worker_id="developer-0",
+            execution_generation=2,
+            fencing_token="f" * 64,
+            native_result_ref=native_ref,
+            raw_envelope=changed,
+        )
+
+
+def test_bound_json_evidence_rejects_receipt_symlink(tmp_path) -> None:
+    payload = b'{"result":{"ok":true}}'
+    native_ref, receipt_ref = _capture_bound(tmp_path, payload)
+    receipt = tmp_path / receipt_ref
+    outside = tmp_path.parent / f"{tmp_path.name}-external-receipt.json"
+    outside.write_bytes(receipt.read_bytes())
+    receipt.unlink()
+    os.symlink(outside, receipt)
+
+    with pytest.raises(
+        NativeResultCaptureError,
+        match="WORKER_NATIVE_RESULT_CONTENT_MISMATCH",
+    ):
+        validate_native_result_evidence(
+            tmp_path,
+            action_message_id="action-1",
+            worker_id="developer-0",
+            execution_generation=2,
+            fencing_token="f" * 64,
+            native_result_ref=native_ref,
+            raw_envelope=payload,
+        )
+
+
+def test_legacy_json_evidence_without_capture_receipt_remains_accepted(tmp_path) -> None:
+    native_ref = worker_native_result_path("action-1", "developer-0", 2)
+    payload = b'{"result":{"ok":true}}'
+    capture_unbound_native_result(
+        tmp_path, native_result_ref=native_ref, raw_envelope=payload,
+    )
+
+    validate_native_result_evidence(
+        tmp_path,
+        action_message_id="action-1",
+        worker_id="developer-0",
+        execution_generation=2,
+        fencing_token=None,
+        native_result_ref=native_ref,
+        raw_envelope=payload,
+    )
+
+    with pytest.raises(
+        NativeResultCaptureError,
+        match="WORKER_NATIVE_RESULT_CONTENT_MISMATCH",
+    ):
+        validate_native_result_evidence(
+            tmp_path,
+            action_message_id="action-1",
+            worker_id="developer-0",
+            execution_generation=2,
+            fencing_token="f" * 64,
+            native_result_ref=native_ref,
+            raw_envelope=payload,
+            require_receipt=True,
+        )
+
+
+def test_unrecognized_plain_native_result_is_rejected(tmp_path) -> None:
+    native_ref, _ = _capture_bound(tmp_path, b"complete")
+
+    with pytest.raises(
+        NativeResultCaptureError,
+        match="WORKER_NATIVE_RESULT_CONTENT_INVALID",
+    ):
+        validate_native_result_evidence(
+            tmp_path,
+            action_message_id="action-1",
+            worker_id="developer-0",
+            execution_generation=2,
+            fencing_token="f" * 64,
+            native_result_ref=native_ref,
+            raw_envelope=b"complete",
+        )
 
 
 @pytest.mark.parametrize("receipt_state", ["missing", "altered"])

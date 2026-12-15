@@ -372,6 +372,47 @@ def test_assurance_bundle_recounts_findings_instead_of_trusting_worker() -> None
     )
 
 
+def test_assurance_count_mismatch_names_missing_fields_for_same_action_repair() -> None:
+    decision = CriticHandler().apply(
+        {"majors_in_a_row": 0, "total_majors": 0},
+        {
+            "verdict": "APPROVE",
+            "findings": [],
+            "assurance_bundle": {
+                "component_verification": {
+                    "component": "Goal",
+                    "coverage_map": [{
+                        "design_item": "A1", "status": "IMPLEMENTED",
+                        "file": "a.py", "line": 1, "note": "",
+                    }],
+                },
+                "system_audit": {
+                    "dimensions": [
+                        "architecture", "code_quality", "engineering",
+                        "virtualization", "team_design_coverage",
+                    ],
+                    "findings": [],
+                    "p0_count": 0, "p1_count": 0, "p2_count": 0,
+                    "total_audited_files": 1,
+                },
+            },
+        },
+        _context(
+            has_more_batches=False,
+            assurance_component="Goal",
+            audit_scope_files=["a.py"],
+        ),
+    )
+
+    error = decision.action_context["error"]
+    assert error["error_code"] == "ASSURANCE_COVERAGE_COUNT_MISMATCH"
+    assert error["violations"] == [
+        "component_verification.missing_count",
+        "component_verification.diverged_count",
+    ]
+    assert "0" in error["suggestion"]
+
+
 def test_assurance_bundle_rejects_audited_file_count_outside_core_scope() -> None:
     decision = CriticHandler().apply(
         {"majors_in_a_row": 0, "total_majors": 0},

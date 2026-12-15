@@ -648,7 +648,7 @@ def test_codex_post_tool_recognizes_native_spawn_agent_tool_name(
         "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
         lambda _store: _active_lease(),
     )
-    raw = '{"receiver_thread_ids":["agent-1"]}'
+    raw = {"receiver_thread_ids": ["agent-1"]}
     output = StringIO()
 
     assert codex_hooks.main(StringIO(json.dumps({
@@ -698,7 +698,7 @@ def test_codex_post_tool_persists_only_target_completed_body_byte_for_byte(
     assert "完成证据已固化" in json.loads(output.getvalue())["systemMessage"]
 
 
-def test_codex_post_tool_recognizes_native_wait_agent_tool_name(
+def test_codex_post_tool_recognizes_flattened_native_wait_agent_tool_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """当前 Codex Hook 的 wait_agent 名称也必须固化原生回包。"""
@@ -722,14 +722,22 @@ def test_codex_post_tool_recognizes_native_wait_agent_tool_name(
     )
     path = tmp_path / str(worker["native_result_path"])
     _record_spawn(codex_hooks, tmp_path, worker, action_id="action-1", handle="agent-1")
-    _pre_wait(codex_hooks, tmp_path, ["agent-1"])
+    pre_output = StringIO()
+    assert codex_hooks.main(StringIO(json.dumps({
+        "hook_event_name": "PreToolUse", "cwd": str(tmp_path),
+        "tool_name": "multi_agent_v1wait_agent",
+        "tool_input": {"targets": ["agent-1"], "timeout_ms": 300_000},
+    })), pre_output) == 0
+    assert json.loads(pre_output.getvalue()).get(
+        "hookSpecificOutput", {}
+    ).get("permissionDecision") != "deny"
     completed = '{"worker_id":"developer-0","status":"completed"}'
     wait_raw = json.dumps({"status": {"agent-1": {"completed": completed}}})
     output = StringIO()
 
     assert codex_hooks.main(StringIO(json.dumps({
         "hook_event_name": "PostToolUse", "cwd": str(tmp_path),
-        "tool_name": "wait_agent",
+        "tool_name": "multi_agent_v1wait_agent",
         "tool_input": {"targets": ["agent-1"]}, "tool_response": wait_raw,
     })), output) == 0
 
@@ -783,11 +791,11 @@ def test_codex_wait_alias_records_intent_and_completed_native_result(
         "hook_event_name": "PostToolUse", "cwd": str(tmp_path),
         "tool_name": "wait",
         "tool_input": {"targets": ["agent-1"], "timeout_ms": 300_000},
-        "tool_response": json.dumps({
+        "tool_response": {
             "agents_states": {
                 "agent-1": {"status": "completed", "message": completed_body},
             },
-        }),
+        },
     })), post_output) == 0
 
     assert native_path.read_text(encoding="utf-8") == completed_body
@@ -947,6 +955,55 @@ def test_codex_wait_post_tool_records_running_observation(
     assert observation["native_status"] == "running"
     assert observation["wait_attempt"] == 1
     assert observation["owner_known"] is True
+
+
+def test_codex_wait_errored_is_terminal_without_business_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """宿主用量错误是原生终态，错误消息不能变成业务结果。"""
+
+    from auto_engineering.host import codex_hooks
+
+    worker = {
+        "worker_id": "architect-0",
+        "execution_generation": 1,
+        "fencing_token": "a" * 64,
+        "worker_observation": {"mode": "native_wait", "wait_timeout_ms": 300_000},
+        "native_result_path": ".ae-state/host-runtime/native-results/architect.json",
+    }
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [worker],
+    )
+    monkeypatch.setattr(
+        "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
+        lambda _store: _active_lease(),
+    )
+    native_path = tmp_path / str(worker["native_result_path"])
+    _record_spawn(codex_hooks, tmp_path, worker, action_id="action-1", handle="agent-1")
+    _pre_wait(codex_hooks, tmp_path, ["agent-1"])
+
+    output = StringIO()
+    assert codex_hooks.main(StringIO(json.dumps({
+        "hook_event_name": "PostToolUse", "cwd": str(tmp_path),
+        "tool_name": "multi_agent_v1wait_agent",
+        "tool_input": {"targets": ["agent-1"], "timeout_ms": 300_000},
+        "tool_response": json.dumps({
+            "agents_states": {
+                "agent-1": {"status": "errored", "message": "usage limit"},
+            },
+            "timed_out": False,
+        }),
+    })), output) == 0
+
+    observation = json.loads((
+        tmp_path / ".ae-state/host-runtime/worker-observations/"
+        "action-1-architect-0-g1.json"
+    ).read_text(encoding="utf-8"))
+    assert observation["native_status"] == "failed"
+    assert observation["owner_known"] is True
+    assert not native_path.exists()
+    assert "--native-status-only" in json.loads(output.getvalue())["systemMessage"]
 
 
 def test_codex_pre_wait_reserves_per_worker_attempt_and_post_wait_records_batch(
@@ -1352,7 +1409,7 @@ def test_codex_wait_third_observation_requires_owner_recovery(
     assert observation["owner_known"] is False
 
 
-def test_codex_post_tool_does_not_reencode_structured_response(
+def test_codex_post_tool_preserves_structured_response_from_wire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from auto_engineering.host import codex_hooks
@@ -1372,7 +1429,18 @@ def test_codex_post_tool_does_not_reencode_structured_response(
         "tool_input": {"prompt": "native-prompt"},
         "tool_response": {"receiver_thread_ids": ["agent-1"]},
     })), output) == 0
-    assert "未提供原始返回" in json.loads(output.getvalue())["systemMessage"]
+    assert "spawn 无法绑定 Worker" in json.loads(output.getvalue())["systemMessage"]
+
+
+def test_codex_hook_extracts_exact_json_object_bytes() -> None:
+    from auto_engineering.host.codex_native_result import raw_hook_response
+
+    wire = '{"tool_name":"spawn_agent","tool_response": { "receiver_thread_ids" : ["agent-1"] }}'
+
+    assert raw_hook_response(wire) == b'{ "receiver_thread_ids" : ["agent-1"] }'
+    assert raw_hook_response(
+        '{"tool_response":{"agent_id":"first"},"tool_response":{"agent_id":"second"}}'
+    ) is None
 
 
 def test_codex_pre_tool_blocks_native_contract_guard_failure(
@@ -1403,6 +1471,39 @@ def test_codex_pre_tool_blocks_native_contract_guard_failure(
     assert response["hookSpecificOutput"]["permissionDecisionReason"] == response[
         "systemMessage"
     ]
+    assert "原生 Worker 启动" in response["systemMessage"]
+
+
+def test_codex_pre_tool_blocks_changed_flat_spawn_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_engineering.host import codex_hooks
+
+    worker = {
+        "worker_id": "architect-0",
+        "native_launch_prompt": "AUTO_ENGINEERING_NATIVE_WORKER_LAUNCH_V1\n"
+        "VERBATIM=1;NO_EXTRA\n"
+        '{"outcome_path":"expected.json","prompt_sha256":"abc"}',
+    }
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [worker],
+    )
+    output = StringIO()
+
+    assert codex_hooks.main(StringIO(json.dumps({
+        "hook_event_name": "PreToolUse", "cwd": str(tmp_path),
+        "tool_name": "spawn_agent",
+        "tool_input": {
+            "message": str(worker["native_launch_prompt"]).replace(
+                "expected.json", "changed.json",
+            ),
+            "fork_context": False,
+        },
+    })), output) == 0
+
+    response = json.loads(output.getvalue())
+    assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "原生 Worker 启动" in response["systemMessage"]
 
 
@@ -1664,6 +1765,87 @@ def test_stop_hook_blocks_same_session_with_continue_lease(
         "reason": "Auto-Engineering 仍有必须继续执行的 Action；请按当前 Action 继续，不要重新启动已完成的 Worker。",
         "systemMessage": "Auto-Engineering 仍有必须继续执行的 Action",
     }
+
+
+def test_stop_hook_allows_bound_protocol_failure_to_stop_once(
+    tmp_path: Path,
+) -> None:
+    """宿主交接协议已经正式失败时，不能用旧 CONTINUE 租约制造重复循环。"""
+
+    from auto_engineering.host.codex_hooks import main
+    from auto_engineering.host.runtime_driver import HostRunLease, HostRunLeaseStore
+
+    lease = HostRunLease(
+        schema_version="1.0", thread_id="thread-1", action_message_id="action-1",
+        platform="codex", host_session_id="session-1", build_id="build-1",
+        disposition="CONTINUE", continuation_required=True, yield_allowed=False,
+    )
+    HostRunLeaseStore(tmp_path).save(lease)
+    stored_lease = HostRunLeaseStore(tmp_path).load()
+    journal_path = tmp_path / ".ae-state/host-runtime/outcomes/action-1.json"
+    journal_path.parent.mkdir(parents=True)
+    journal_path.write_text(json.dumps({
+        "schema_version": "1.0", "status": "protocol_failed",
+        "failure_kind": "protocol", "action_message_id": "action-1",
+        "core_error_code": "HOST_PROTOCOL_RETRY_EXHAUSTED",
+        "result": {
+            "message_type": "result", "thread_id": "thread-1",
+            "causation_id": "action-1", "spawned": False,
+            "spawn_error_code": "HOST_PROTOCOL_FAILURE",
+        },
+    }), encoding="utf-8")
+
+    output = StringIO()
+    assert main(StringIO(json.dumps({
+        "hook_event_name": "Stop", "cwd": str(tmp_path),
+        "session_id": "session-1",
+    })), output) == 0
+    response = json.loads(output.getvalue())
+    assert "decision" not in response
+    assert "协议" in response["systemMessage"]
+    assert HostRunLeaseStore(tmp_path).load() == stored_lease
+
+
+@pytest.mark.parametrize(
+    "change", ["thread_id", "causation_id", "status", "core_error_code"],
+)
+def test_stop_hook_keeps_blocking_unbound_protocol_failure(
+    tmp_path: Path, change: str,
+) -> None:
+    from auto_engineering.host.codex_hooks import main
+    from auto_engineering.host.runtime_driver import HostRunLease, HostRunLeaseStore
+
+    HostRunLeaseStore(tmp_path).save(HostRunLease(
+        schema_version="1.0", thread_id="thread-1", action_message_id="action-1",
+        platform="codex", host_session_id="session-1", build_id="build-1",
+        disposition="CONTINUE", continuation_required=True, yield_allowed=False,
+    ))
+    result = {
+        "message_type": "result", "thread_id": "thread-1",
+        "causation_id": "action-1", "spawned": False,
+        "spawn_error_code": "HOST_PROTOCOL_FAILURE",
+    }
+    journal = {
+        "schema_version": "1.0", "status": "protocol_failed",
+        "failure_kind": "protocol", "action_message_id": "action-1",
+        "core_error_code": "HOST_PROTOCOL_RETRY_EXHAUSTED",
+        "result": result,
+    }
+    if change == "status":
+        journal["status"] = "prepared"
+    elif change == "core_error_code":
+        journal.pop("core_error_code")
+    else:
+        result[change] = "other"
+    journal_path = tmp_path / ".ae-state/host-runtime/outcomes/action-1.json"
+    journal_path.parent.mkdir(parents=True)
+    journal_path.write_text(json.dumps(journal), encoding="utf-8")
+    output = StringIO()
+    assert main(StringIO(json.dumps({
+        "hook_event_name": "Stop", "cwd": str(tmp_path),
+        "session_id": "session-1",
+    })), output) == 0
+    assert json.loads(output.getvalue())["decision"] == "block"
 
 
 def test_stop_hook_warns_and_yields_when_lease_is_corrupt(

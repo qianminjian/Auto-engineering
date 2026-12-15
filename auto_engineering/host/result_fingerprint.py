@@ -65,6 +65,27 @@ def result_payloads_match(
         return False
 
 
+def core_protocol_failure_confirms_result(
+    record: object,
+    submitted_result: Mapping[str, Any],
+    core_response: Mapping[str, Any],
+) -> bool:
+    """Core 的协议失败必须与同一 Action 的候选 Result 精确绑定。"""
+
+    if not isinstance(record, Mapping):
+        return False
+    marker = record.get("core_error_code")
+    return (
+        record.get("status") == "protocol_failed"
+        and record.get("failure_kind") == "protocol"
+        and record.get("action_message_id") == submitted_result.get("causation_id")
+        and (marker is None or marker == "HOST_PROTOCOL_RETRY_EXHAUSTED")
+        and result_payloads_match(record.get("result"), submitted_result)
+        and core_response.get("action") == "error"
+        and core_response.get("error_code") == "HOST_PROTOCOL_RETRY_EXHAUSTED"
+    )
+
+
 def serialize_and_fingerprint_outcomes(
     *,
     action_message_id: str,
@@ -93,6 +114,7 @@ def serialize_and_fingerprint_outcomes(
 
 __all__ = [
     "assembly_rejection_fingerprint",
+    "core_protocol_failure_confirms_result",
     "outcomes_fingerprint",
     "result_payloads_match",
     "serialize_and_fingerprint_outcomes",

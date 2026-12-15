@@ -35,6 +35,59 @@ def test_candidate_is_not_accepted_until_core_confirms(tmp_path: Path) -> None:
     assert "accepted_result_message_id" not in record
 
 
+def test_protocol_failure_is_marked_exhausted_only_after_matching_core_error(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    result = {
+        **_result("action-1"), "thread_id": "thread-1", "spawned": False,
+        "spawn_error_code": "HOST_PROTOCOL_FAILURE",
+    }
+    path = journal.path_for("action-1")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "schema_version": "1.0", "status": "protocol_failed",
+        "failure_kind": "protocol", "action_message_id": "action-1",
+        "result": result,
+    }), encoding="utf-8")
+
+    assert journal.complete_from_core(
+        {**result, "message_id": "other"},
+        {"action": "error", "error_code": "HOST_PROTOCOL_RETRY_EXHAUSTED"},
+    ) is False
+    assert "core_error_code" not in (journal.load("action-1") or {})
+
+    assert journal.complete_from_core(
+        result, {"action": "error", "error_code": "HOST_PROTOCOL_RETRY_EXHAUSTED"},
+    ) is False
+    record = journal.load("action-1")
+    assert record is not None
+    assert record["status"] == "protocol_failed"
+    assert record["core_error_code"] == "HOST_PROTOCOL_RETRY_EXHAUSTED"
+
+
+def test_malformed_protocol_failure_marker_cannot_authorize_stop(
+    tmp_path: Path,
+) -> None:
+    journal = OutcomeJournal(tmp_path)
+    result = {
+        **_result("action-1"), "thread_id": "thread-1", "spawned": False,
+        "spawn_error_code": "HOST_PROTOCOL_FAILURE",
+    }
+    path = journal.path_for("action-1")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({
+        "schema_version": "1.0", "status": "protocol_failed",
+        "failure_kind": "protocol", "action_message_id": "action-1",
+        "core_error_code": [], "result": result,
+    }), encoding="utf-8")
+
+    assert journal.complete_from_core(
+        result, {"action": "error", "error_code": "HOST_PROTOCOL_RETRY_EXHAUSTED"},
+    ) is False
+    assert (journal.load("action-1") or {}).get("core_error_code") == []
+
+
 def test_core_cannot_accept_same_result_id_with_different_payload(
     tmp_path: Path,
 ) -> None:

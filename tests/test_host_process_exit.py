@@ -48,6 +48,7 @@ def _save_lease(
     root: Path,
     *,
     session_id: str = "session-1",
+    platform: str = "claude-code",
     disposition: str = "CONTINUE",
     continuation_required: bool = True,
     yield_allowed: bool = False,
@@ -56,7 +57,7 @@ def _save_lease(
         schema_version="1.0",
         thread_id="thread-1",
         action_message_id="action-1",
-        platform="claude-code",
+        platform=platform,
         host_session_id=session_id,
         build_id="build-1",
         disposition=disposition,
@@ -303,6 +304,64 @@ def test_process_exit_classifies_provider_stream_idle_timeout(tmp_path: Path) ->
     assert report["last_host_observation"]["reason"] == (
         "HOST_PROVIDER_STREAM_IDLE_TIMEOUT"
     )
+
+
+def test_process_exit_classifies_codex_usage_limit_without_worker_completion(
+    tmp_path: Path,
+) -> None:
+    """原生 turn.failed 的额度错误应被标记为资源问题。"""
+
+    from auto_engineering.host.process_exit import main
+
+    _save_lease(tmp_path, platform="codex")
+    host_output = tmp_path / "codex.jsonl"
+    host_output.write_text("\n".join(json.dumps(item) for item in (
+        {"type": "error", "message": "You've hit your usage limit. Try again later."},
+        {"type": "turn.failed"},
+    )) + "\n", encoding="utf-8")
+
+    assert _run_process_exit(main, [
+        "--project-root", str(tmp_path),
+        "--host-output", str(host_output),
+        "--exit-code", "1",
+    ]) == 0
+
+    report = json.loads(next(
+        (tmp_path / ".ae-state/host-runtime/stop-reports").glob("*.json")
+    ).read_text(encoding="utf-8"))
+    assert report["reason_code"] == "HOST_PROVIDER_USAGE_LIMIT"
+    assert report["last_host_observation"]["reason"] == "HOST_PROVIDER_USAGE_LIMIT"
+
+
+def test_codex_usage_text_without_failed_turn_is_not_a_terminal_reason(
+    tmp_path: Path,
+) -> None:
+    """普通文本提及额度时不能伪造宿主终止原因。"""
+
+    from auto_engineering.host.process_exit import _stream_termination_reason
+
+    host_output = tmp_path / "codex.jsonl"
+    host_output.write_text(json.dumps({
+        "type": "item.completed",
+        "item": {"type": "agent_message", "text": "You've hit your usage limit"},
+    }) + "\n", encoding="utf-8")
+    assert _stream_termination_reason(host_output) is None
+
+
+def test_codex_usage_error_must_immediately_precede_failed_turn(
+    tmp_path: Path,
+) -> None:
+    """历史额度消息不能覆盖本轮其他失败。"""
+
+    from auto_engineering.host.process_exit import _stream_termination_reason
+
+    host_output = tmp_path / "codex.jsonl"
+    host_output.write_text("\n".join(json.dumps(item) for item in (
+        {"type": "error", "message": "You've hit your usage limit"},
+        {"type": "item.completed"},
+        {"type": "turn.failed"},
+    )) + "\n", encoding="utf-8")
+    assert _stream_termination_reason(host_output) is None
 
 
 def test_process_exit_classifies_provider_stream_idle_timeout_from_stderr(
@@ -2557,6 +2616,43 @@ def test_host_run_wrapper_does_not_resume_when_process_exit_proof_fails(
     assert result.returncode == 75, result.stderr
     assert host_count.read_text(encoding="utf-8") == "1"
     assert "退出事实未能落盘" in result.stderr
+
+
+def test_host_run_wrapper_stops_after_codex_usage_limit(tmp_path: Path) -> None:
+    """额度耗尽后不论旧 Action 是否仍是 CONTINUE，都不重开宿主。"""
+
+    _save_lease(tmp_path, platform="codex")
+    wrapper = Path(__file__).parents[1] / "scripts" / "ae-host-run"
+    host_count = tmp_path / "host-count"
+    host_command = (
+        "import json; from pathlib import Path; "
+        f"p=Path({str(host_count)!r}); "
+        "p.write_text(str(int(p.read_text())+1) if p.exists() else '1'); "
+        "print(json.dumps({'type':'error','message':\"You've hit your usage limit\"})); "
+        "print(json.dumps({'type':'turn.failed'})); "
+        "raise SystemExit(1)"
+    )
+    result = subprocess.run(
+        [
+            str(wrapper),
+            "--project-root", str(tmp_path),
+            "--output", str(tmp_path / "codex.jsonl"),
+            "--auto-resume", "--max-resumes", "2",
+            "--", sys.executable, "-c", host_command,
+        ],
+        cwd=tmp_path,
+        env=build_test_subprocess_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+    assert result.returncode == 75, result.stderr
+    assert host_count.read_text(encoding="utf-8") == "1"
+    assert "额度已用完" in result.stderr
+    report = json.loads((tmp_path / "codex.jsonl.stop-report.json").read_text())
+    assert report["reason_code"] == "HOST_PROVIDER_USAGE_LIMIT"
 
 
 def test_host_run_wrapper_does_not_resume_from_stale_snapshot_without_lease(

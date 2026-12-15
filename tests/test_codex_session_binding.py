@@ -140,6 +140,37 @@ def test_host_session_lookup_uses_only_the_current_adapter_binding(
     ) is None
 
 
+def test_codex_action_identity_uses_current_adapter_session_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_engineering.cli.host_action_identity import (
+        bind_worker_execution_identity,
+    )
+    from auto_engineering.host.path_contract import worker_outcome_path
+
+    run_id = "7" * 32
+    CodexAdapterSessionBindingStore(tmp_path, run_id).bind("native-codex-session")
+    monkeypatch.setenv("AE_HOST_PLATFORM", "codex")
+    monkeypatch.setenv("AE_HOST_ADAPTER_ACTIVE", "1")
+    monkeypatch.setenv("AE_HOST_ADAPTER_SESSION_RUN_ID", run_id)
+    monkeypatch.delenv("CODEX_SESSION_ID", raising=False)
+    action = {
+        "message_id": "architect-action",
+        "thread_id": "loop-thread",
+        "spawn": {"invocations": [{
+            "worker_id": "architect-0",
+            "outcome_path": ".ae-state/host-runtime/worker-outcomes/old.json",
+        }]},
+    }
+
+    bound = bind_worker_execution_identity(action, tmp_path)
+
+    assert bound["execution_generation"] == 1
+    assert bound["spawn"]["invocations"][0]["outcome_path"] == (
+        worker_outcome_path("architect-action", "architect-0", 1)
+    )
+
+
 def test_bounded_resume_reuses_the_same_codex_session_and_original_prompt() -> None:
     command = [
         "/usr/bin/codex", "--config", "sandbox_workspace_write.network_access=true",

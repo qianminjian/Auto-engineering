@@ -9,11 +9,17 @@ from pathlib import Path
 
 from auto_engineering.host import HostPlatform
 from auto_engineering.host.native_launch_messages import NativeLaunchGuardError
+from auto_engineering.host.native_launch_paths import (
+    mutation_target_paths,
+    resolved_mutation_targets,
+    tool_path,
+)
 
 _SPAWN_TOOLS = {
     HostPlatform.CODEX.value: {
         "collaboration.spawn_agent",
         "multi_agent_v1__spawn_agent",
+        "spawn_agent",
     },
     HostPlatform.CLAUDE_CODE.value: {"Agent"},
 }
@@ -21,6 +27,7 @@ _WAIT_TOOLS = {
     HostPlatform.CODEX.value: {
         "collaboration.wait_agent",
         "multi_agent_v1__wait_agent",
+        "multi_agent_v1wait_agent",
         "wait",
     },
 }
@@ -52,26 +59,6 @@ _BINDING_DESIGN_TOOLS = {"Edit", "Write", "MultiEdit", "apply_patch"}
 _LAUNCH_HEADER = "AUTO_ENGINEERING_NATIVE_WORKER_LAUNCH_V1\nVERBATIM=1;NO_EXTRA\n"
 
 
-def _apply_patch_target_paths(tool_input: Mapping[str, object]) -> list[str]:
-    """从 apply_patch wire 输入中提取实际写入目标。"""
-
-    patch = tool_input.get("patch")
-    if not isinstance(patch, str):
-        patch = tool_input.get("command")
-    if not isinstance(patch, str):
-        return []
-    targets: list[str] = []
-    for line in patch.splitlines():
-        match = re.match(r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$", line)
-        if match is not None:
-            targets.append(match.group(1))
-            continue
-        move = re.match(r"^\*\*\* Move to:\s*(.+?)\s*$", line)
-        if move is not None:
-            targets.append(move.group(1))
-    return targets
-
-
 def option(command: str, name: str) -> str | None:
     pattern = re.compile(
         rf"(?:^|\s){re.escape(name)}(?:=|\s+)"
@@ -83,12 +70,25 @@ def option(command: str, name: str) -> str | None:
     )
 
 
-def tool_path(tool_input: Mapping[str, object]) -> str | None:
-    for key in ("file_path", "filepath", "path"):
-        value = tool_input.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
+def validate_wait_timeout(
+    *,
+    tool_input: Mapping[str, object],
+    workers: Sequence[Mapping[str, object]],
+) -> None:
+    """强制 Codex wait 消费 Action 的机器等待预算。"""
+
+    expected: set[int] = set()
+    for worker in workers:
+        observation = worker.get("worker_observation")
+        if isinstance(observation, Mapping):
+            timeout = observation.get("wait_timeout_ms")
+            if isinstance(timeout, int) and not isinstance(timeout, bool):
+                expected.add(timeout)
+    if len(expected) != 1:
+        raise NativeLaunchGuardError("NATIVE_WAIT_CONTRACT_MISSING")
+    supplied = tool_input.get("timeout_ms")
+    if supplied != next(iter(expected)):
+        raise NativeLaunchGuardError("NATIVE_WAIT_TIMEOUT_MISMATCH")
 
 
 def binding_design_path(project_root: Path) -> Path | None:
@@ -109,18 +109,20 @@ def is_binding_design_mutation(
 ) -> bool:
     if tool_name not in _BINDING_DESIGN_TOOLS:
         return False
-    supplied = tool_path(tool_input)
-    if not supplied:
-        return False
-    try:
-        candidate = Path(supplied)
-        supplied_path = (
-            candidate if candidate.is_absolute() else project_root / candidate
-        ).resolve()
-    except (OSError, RuntimeError):
-        return False
     binding_path = binding_design_path(project_root)
-    return binding_path is not None and supplied_path == binding_path
+    if binding_path is None:
+        return False
+    for supplied in mutation_target_paths(tool_name, tool_input):
+        try:
+            candidate = Path(supplied)
+            supplied_path = (
+                candidate if candidate.is_absolute() else project_root / candidate
+            ).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if supplied_path == binding_path:
+            return True
+    return False
 
 
 def validate_binding_design_mutation(
@@ -133,11 +135,13 @@ def validate_binding_design_mutation(
 
 
 def validate_assembler_work_file_mutation(
-    *, tool_name: str, tool_input: Mapping[str, object]
+    *, tool_name: str, tool_input: Mapping[str, object], project_root: Path,
 ) -> None:
     if tool_name not in _MUTATING_FILE_TOOLS:
         return
-    values = [value for value in tool_input.values() if isinstance(value, str)]
+    values = resolved_mutation_targets(
+        mutation_target_paths(tool_name, tool_input), project_root,
+    )
     if any(_ASSEMBLER_OWNED_WORK_FILE.search(value) for value in values):
         raise NativeLaunchGuardError("NATIVE_ASSEMBLER_WORK_FILE_FORBIDDEN")
 

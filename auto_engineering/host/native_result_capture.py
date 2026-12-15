@@ -158,6 +158,8 @@ def verify_bound_native_result(
 
     target = _target_path(project_root, native_result_ref)
     receipt_path = target.with_name(f"{target.name}.capture.json")
+    if receipt_path.is_symlink():
+        raise NativeResultCaptureError("WORKER_NATIVE_RESULT_CONTENT_MISMATCH")
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -180,9 +182,54 @@ def verify_bound_native_result(
         )
 
 
+def validate_native_result_evidence(
+    project_root: Path,
+    *,
+    action_message_id: str,
+    worker_id: str,
+    execution_generation: int,
+    fencing_token: str | None,
+    native_result_ref: str,
+    raw_envelope: bytes,
+    require_receipt: bool = False,
+) -> None:
+    """旧 JSON 可兼容无回执；新版场景强制每份原生回包有绑定回执。"""
+
+    if raw_envelope == b"completed":
+        if not isinstance(fencing_token, str) or len(fencing_token) != 64:
+            raise NativeResultCaptureError("WORKER_NATIVE_RESULT_CONTENT_MISMATCH")
+        verify_bound_native_result(
+            project_root,
+            action_message_id=action_message_id,
+            worker_id=worker_id,
+            execution_generation=execution_generation,
+            fencing_token=fencing_token,
+            native_result_ref=native_result_ref,
+            raw_envelope=raw_envelope,
+        )
+        return
+    try:
+        json.loads(raw_envelope.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise NativeResultCaptureError("WORKER_NATIVE_RESULT_CONTENT_INVALID") from exc
+    target = _target_path(project_root, native_result_ref)
+    receipt_path = target.with_name(f"{target.name}.capture.json")
+    if require_receipt or receipt_path.exists() or receipt_path.is_symlink():
+        verify_bound_native_result(
+            project_root,
+            action_message_id=action_message_id,
+            worker_id=worker_id,
+            execution_generation=execution_generation,
+            fencing_token=fencing_token or "",
+            native_result_ref=native_result_ref,
+            raw_envelope=raw_envelope,
+        )
+
+
 __all__ = [
     "NativeResultCaptureError",
     "capture_bound_native_result",
     "capture_unbound_native_result",
+    "validate_native_result_evidence",
     "verify_bound_native_result",
 ]

@@ -174,9 +174,18 @@ if command -v uv >/dev/null 2>&1; then
     # 在错误 cwd 执行 uv 后生成的 .venv 劫持内容寻址 Release。
     UV_PROJECT_ENVIRONMENT="$RUNTIME_ROOT"
     export UV_PROJECT_ENVIRONMENT
-    # 依赖缓存不是运行时状态：默认保留 uv 的公共缓存，避免每个项目首次启动
-    # 重复联网解析；验收或受控镜像可显式传入 UV_CACHE_DIR 覆盖。运行时本身仍
-    # 始终绑定当前项目，插件树保持只读。
+    # Codex 的 workspace-write 沙箱无法写用户级 uv 缓存。该宿主首次
+    # 启动使用项目内缓存；其他宿主继续共用默认缓存。显式覆盖始终优先。
+    if [ "${AE_HOST_PLATFORM:-}" = "codex" ] && [ -z "${UV_CACHE_DIR:-}" ]; then
+        UV_CACHE_DIR="$STATE_ROOT/.ae-uv-cache"
+        if [ -L "$UV_CACHE_DIR" ] || \
+            { [ -e "$UV_CACHE_DIR" ] && [ ! -d "$UV_CACHE_DIR" ]; }; then
+            printf '%s\n' "AE_RUNTIME_INVALID: 项目依赖缓存路径不是安全目录" >&2
+            exit 2
+        fi
+        export UV_CACHE_DIR
+    fi
+    # 缓存与专用运行时分开；显式传入 UV_CACHE_DIR 时保留调用方选择。
     # 依赖 bootstrap 属于宿主启动链；网络异常必须在有界时间内失败，不能把
     # loop 表现成无输出卡死。
     UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-15}"
@@ -248,11 +257,24 @@ if command -v uv >/dev/null 2>&1; then
         trap - EXIT HUP INT TERM
         cleanup_bootstrap_lock
     fi
-    if [ -n "${AE_REQUIRED_BUILD_ID:-}" ] &&
-        ! uv run --frozen --no-dev --project "$PLUGIN_ROOT" ae build-info \
-            --expect-build-id "$AE_REQUIRED_BUILD_ID" >/dev/null 2>&1; then
-        printf '%s\n' "AE_BUILD_IDENTITY_MISMATCH: 实际运行版本与宿主要求不一致" >&2
-        exit 75
+    if [ -n "${AE_REQUIRED_BUILD_ID:-}" ]; then
+        # 先确认运行时能启动，再比较它报告的身份。uv 构建/缓存故障不能
+        # 伪装为 Build 错配，否则真实宿主会在错误方向上反复重装插件。
+        observed_build_info=$(uv run --frozen --no-dev --project "$PLUGIN_ROOT" \
+            ae build-info --format json 2>/dev/null)
+        identity_probe_status=$?
+        if [ "$identity_probe_status" -ne 0 ]; then
+            printf '%s\n' \
+                "AE_RUNTIME_BOOTSTRAP_FAILED: 无法启动插件运行时完成版本预检" >&2
+            exit 75
+        fi
+        observed_build_id=$(printf '%s\n' "$observed_build_info" | \
+            sed -n 's/.*"build_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')
+        if [ -z "$observed_build_id" ] || \
+            [ "$observed_build_id" != "$AE_REQUIRED_BUILD_ID" ]; then
+            printf '%s\n' "AE_BUILD_IDENTITY_MISMATCH: 实际运行版本与宿主要求不一致" >&2
+            exit 75
+        fi
     fi
     if [ -n "$RUN_MODULE" ]; then
         uv run --frozen --no-dev --project "$PLUGIN_ROOT" python -m "$RUN_MODULE" "$@"

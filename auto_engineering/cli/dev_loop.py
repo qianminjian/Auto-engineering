@@ -1784,6 +1784,13 @@ def run_tick_status(root: Path, verbose: bool = False) -> None:
                     return
                 active_status_action = _status_action_summary(mapped_active_action)
                 summary["active_action"] = active_status_action
+                from auto_engineering.cli.recovery_cutpoint import (
+                    observe_recovery_cutpoint,
+                )
+
+                summary["recovery_cutpoint"] = observe_recovery_cutpoint(
+                    root, mapped_active_action, events
+                )
                 resume_operation = _status_resume_operation(active_thread, active_status_action)
                 if resume_operation is not None:
                     summary["next_operation"] = resume_operation

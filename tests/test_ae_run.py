@@ -172,6 +172,45 @@ def test_preserves_explicit_uv_cache_override(tmp_path: Path) -> None:
     )
 
 
+def test_codex_uses_project_writable_uv_cache_by_default(tmp_path: Path) -> None:
+    launcher = _copy_launcher(tmp_path)
+    uv = tmp_path / "bin" / "uv"
+    _write_fake_uv(uv, "uv:${UV_PROJECT_ENVIRONMENT}:${UV_CACHE_DIR}")
+
+    result = _run(
+        launcher,
+        str(uv.parent),
+        "status",
+        env_overrides={"AE_HOST_PLATFORM": "codex"},
+    )
+
+    runtime = tmp_path / ".ae-state" / ".ae-runtime"
+    cache = tmp_path / ".ae-state" / ".ae-uv-cache"
+    assert result.returncode == 0
+    assert result.stdout == (
+        f"uv:{runtime}:{cache}:run --frozen --no-dev --project "
+        f"{tmp_path / 'plugin'} ae status"
+    )
+
+
+def test_codex_preserves_explicit_uv_cache_override(tmp_path: Path) -> None:
+    launcher = _copy_launcher(tmp_path)
+    uv = tmp_path / "bin" / "uv"
+    _write_fake_uv(uv, "uv:${UV_PROJECT_ENVIRONMENT}:${UV_CACHE_DIR}")
+    cache = tmp_path / "explicit-cache"
+
+    result = _run(
+        launcher,
+        str(uv.parent),
+        "status",
+        cache_dir=cache,
+        env_overrides={"AE_HOST_PLATFORM": "codex"},
+    )
+
+    assert result.returncode == 0
+    assert f":{cache}:" in result.stdout
+
+
 def test_explicit_project_root_controls_writable_runtime_location(tmp_path: Path) -> None:
     launcher = _copy_launcher(tmp_path)
     project = tmp_path / "project"
@@ -669,6 +708,85 @@ def test_required_build_id_rejects_source_runner_before_creating_state(
     assert result.stdout == ""
     assert "AE_BUILD_IDENTITY_MISMATCH" in result.stderr
     assert not (tmp_path / ".ae-state").exists()
+
+
+def test_required_build_id_reports_uv_preflight_failure_as_runtime_failure(
+    tmp_path: Path,
+) -> None:
+    launcher = _copy_launcher(tmp_path)
+    plugin = tmp_path / "plugin"
+    content_sha = "c" * 64
+    (plugin / "build-info.json").write_text(
+        f'{{"version":"5.8.0","build_id":"candidate-build",'
+        f'"content_sha256":"{content_sha}"}}\n',
+        encoding="utf-8",
+    )
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "venv" ]; then\n'
+        '  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        '  touch "$UV_PROJECT_ENVIRONMENT/bin/python"\n'
+        '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"\n'
+        '  exit 0\n'
+        "fi\n"
+        "exit 17\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    result = _run(
+        launcher,
+        str(uv.parent),
+        "dev-loop",
+        "--init",
+        "实现 X",
+        env_overrides={"AE_REQUIRED_BUILD_ID": "candidate-build"},
+    )
+
+    assert result.returncode == 75
+    assert "AE_RUNTIME_BOOTSTRAP_FAILED" in result.stderr
+    assert "AE_BUILD_IDENTITY_MISMATCH" not in result.stderr
+
+
+def test_required_build_id_rejects_observed_uv_build_mismatch(tmp_path: Path) -> None:
+    launcher = _copy_launcher(tmp_path)
+    plugin = tmp_path / "plugin"
+    content_sha = "d" * 64
+    (plugin / "build-info.json").write_text(
+        f'{{"version":"5.8.0","build_id":"candidate-build",'
+        f'"content_sha256":"{content_sha}"}}\n',
+        encoding="utf-8",
+    )
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "venv" ]; then\n'
+        '  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"\n'
+        '  touch "$UV_PROJECT_ENVIRONMENT/bin/python"\n'
+        '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"\n'
+        '  exit 0\n'
+        "fi\n"
+        "printf '%s\\n' '{\"build_id\":\"different-build\"}'\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+
+    result = _run(
+        launcher,
+        str(uv.parent),
+        "dev-loop",
+        "--init",
+        "实现 X",
+        env_overrides={"AE_REQUIRED_BUILD_ID": "candidate-build"},
+    )
+
+    assert result.returncode == 75
+    assert "AE_BUILD_IDENTITY_MISMATCH" in result.stderr
+    assert "AE_RUNTIME_BOOTSTRAP_FAILED" not in result.stderr
+    assert result.stdout == ""
 
 
 def test_build_info_uses_release_root_with_fingerprinted_project_runtime(

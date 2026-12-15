@@ -8,12 +8,15 @@ import sys
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from scripts.build_release import build_archive
 from tests.subprocess_env import build_test_subprocess_env
 
 ROOT = Path(__file__).parents[1]
 
 
+@pytest.mark.timeout(180)
 def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
     archive = build_archive(ROOT, tmp_path / "release.tar.gz")
     install_root = tmp_path / "plugin"
@@ -76,6 +79,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=120,
     )
     assert hook.returncode == 0, hook.stderr
     assert "安全跳过" in json.loads(hook.stdout)["systemMessage"]
@@ -94,6 +98,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert blocked_hook.returncode == 0, blocked_hook.stderr
     blocked_payload = json.loads(blocked_hook.stdout)
@@ -112,6 +117,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert malformed_hook.returncode == 2
     assert malformed_hook.stdout == ""

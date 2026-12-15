@@ -321,6 +321,123 @@ def test_existing_project_state_blocks_fresh_release_launch(tmp_path: Path) -> N
     assert not (project / "host-started").exists()
 
 
+@pytest.mark.parametrize("first_receipt", [True, False])
+def test_explicit_resume_preserves_first_run_evidence(
+    tmp_path: Path, first_receipt: bool,
+) -> None:
+    wrapper, host, project = _prepare_adapter(tmp_path)
+    env = build_test_subprocess_env({"FAKE_BUILD_ID": "candidate-build"})
+    first = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "first.jsonl"),
+         "--expect-build-id", "candidate-build", "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+    assert first.returncode == 0, first.stderr
+    evidence = project / ".ae-state/product-evidence"
+    if not first_receipt:
+        (evidence / "adapter-run.json").unlink()
+    originals = {
+        name: (evidence / name).read_bytes()
+        for name in ("build-identity.json", "project-start.json")
+    }
+    if first_receipt:
+        originals["adapter-run.json"] = (evidence / "adapter-run.json").read_bytes()
+    (project / "host-started").unlink()
+
+    second = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "second.jsonl"),
+         "--expect-build-id", "candidate-build", "--resume-existing",
+         "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+
+    if not first_receipt:
+        assert second.returncode == 75
+        assert "RUN_CHAIN_INVALID" in second.stderr
+        assert not (project / "host-started").exists()
+        assert {name: (evidence / name).read_bytes() for name in originals} == originals
+        return
+    assert second.returncode == 0, second.stderr
+    assert (project / "host-started").is_file()
+    assert {name: (evidence / name).read_bytes() for name in originals} == originals
+    assert (evidence / "adapter-run.json").exists() is first_receipt
+    resume_starts = list((evidence / "resume-runs").glob("*.start.json"))
+    assert len(resume_starts) == 1
+    resume_start = json.loads(resume_starts[0].read_text(encoding="utf-8"))
+    assert resume_start["run_nonce"] != json.loads(originals["project-start.json"])["run_nonce"]
+    assert (project / "host-run-nonce").read_text() == resume_start["run_nonce"]
+    resume_finish = evidence / "resume-runs" / f"{resume_start['run_nonce']}.finish.json"
+    assert json.loads(resume_finish.read_text(encoding="utf-8"))["exit_code"] == 0
+
+
+def test_explicit_resume_rejects_mismatched_or_missing_evidence(tmp_path: Path) -> None:
+    wrapper, host, project = _prepare_adapter(tmp_path)
+    env = build_test_subprocess_env({"FAKE_BUILD_ID": "candidate-build"})
+    first = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "first.jsonl"),
+         "--expect-build-id", "candidate-build", "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+    assert first.returncode == 0, first.stderr
+    (project / "host-started").unlink()
+
+    mismatch = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "mismatch.jsonl"),
+         "--expect-build-id", "other-build", "--resume-existing",
+         "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+    assert mismatch.returncode == 75
+    assert not (project / "host-started").exists()
+
+    evidence = project / ".ae-state/product-evidence"
+    (evidence / "project-start.json").unlink()
+    missing = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "missing.jsonl"),
+         "--expect-build-id", "candidate-build", "--resume-existing",
+         "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+    assert missing.returncode == 75
+    assert not (project / "host-started").exists()
+
+
+@pytest.mark.parametrize("corrupt", ["project-start.json", "adapter-run.json"])
+def test_explicit_resume_rejects_corrupt_first_run_evidence(
+    tmp_path: Path, corrupt: str,
+) -> None:
+    wrapper, host, project = _prepare_adapter(tmp_path)
+    env = build_test_subprocess_env({"FAKE_BUILD_ID": "candidate-build"})
+    first = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "first.jsonl"),
+         "--expect-build-id", "candidate-build", "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+    assert first.returncode == 0, first.stderr
+    (project / "host-started").unlink()
+    evidence_path = project / ".ae-state/product-evidence" / corrupt
+    evidence_path.write_text("{}\n", encoding="utf-8")
+
+    second = subprocess.run(
+        [str(wrapper), "--project-root", str(project),
+         "--output", str(project / "second.jsonl"),
+         "--expect-build-id", "candidate-build", "--resume-existing",
+         "--", str(host)],
+        cwd=project, env=env, capture_output=True, text=True, check=False,
+    )
+
+    assert second.returncode == 75
+    assert "RESUME_EVIDENCE_INVALID" in second.stderr
+    assert not (project / "host-started").exists()
+    assert evidence_path.read_text(encoding="utf-8") == "{}\n"
+
+
 def test_claude_auto_resume_rejects_nonpersistent_session_before_launch(
     tmp_path: Path,
 ) -> None:

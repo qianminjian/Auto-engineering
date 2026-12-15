@@ -103,6 +103,7 @@ from auto_engineering.loop.design_authority import (
 from auto_engineering.loop.design_decision_ledger import DesignDecisionLedger
 from auto_engineering.loop.design_preflight import (
     build_design_structure_preflight_gate,
+    is_structure_preflight_waiting,
     prepare_design_ledger,
     resolve_design_structure_preflight_gate,
 )
@@ -668,6 +669,16 @@ class TickOrchestrator(TickProjectSetupMixin):
         if self._guardrail is None:
             self._guardrail = GuardrailChain.default()
 
+        design_gate = build_design_structure_preflight_gate(
+            "gap_scan", self._design_doc
+        )
+        if design_gate is not None:
+            self._state.current_stage = "gap_scan"
+            self._state.expected_stage = "gap_scan"
+            self._state.tick = 0
+            self._persist_state()
+            return self.build_action(pre_gate=design_gate)
+
         try:
             self._project_profile_resolution = self._project_profile_resolver.resolve(
                 self.project_root,
@@ -836,9 +847,13 @@ class TickOrchestrator(TickProjectSetupMixin):
             design_doc_path=state.design_doc_path,
             require_test_command=False,
         )
+        structure_gate_waiting = is_structure_preflight_waiting(
+            state.current_stage, self._active_action,
+        )
         if (
             resolution.status is not ResolutionStatus.RESOLVED
             and state.current_stage != "project_setup"
+            and not structure_gate_waiting
         ):
             raise ProjectProfileRevalidationError(
                 tuple(resolution.missing_capabilities)

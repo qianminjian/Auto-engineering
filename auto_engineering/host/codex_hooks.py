@@ -41,6 +41,7 @@ _CODEX_SPAWN_TOOLS = {
 }
 _CODEX_WAIT_TOOLS = {
     "collaboration.wait_agent",
+    "multi_agent_v1wait_agent",
     "multi_agent_v1__wait_agent",
     "wait_agent",
     "wait",

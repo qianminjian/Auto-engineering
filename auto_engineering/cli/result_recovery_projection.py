@@ -222,13 +222,26 @@ def project_submitted_worker_failure_recovery(
     from auto_engineering.host.worker_evidence import (
         worker_failure_outcomes_are_ready,
     )
-    if (
-        not protocol_recovery_requested
-        and worker_failure_outcomes_are_ready(
-            action=mapped_action,
-            outcome_items=outcome_items,
+    failure_ready = worker_failure_outcomes_are_ready(
+        action=mapped_action,
+        outcome_items=outcome_items,
+    )
+    native_private_conflict = (
+        isinstance(outcome_items, list)
+        and any(
+            isinstance(item, Mapping)
+            and isinstance(item.get("payload"), Mapping)
+            and isinstance(item["payload"].get("detail"), str)
+            and "WORKER_NATIVE_RESULT_CONFLICT:" in item["payload"]["detail"]
+            for item in outcome_items
         )
+    )
+    if (
+        failure_ready
+        and (not protocol_recovery_requested or native_private_conflict)
     ):
+        # 已记录的原生/私有内容冲突不能通过事后改写私有文件洗成同代成功。
+        # 让 Core 正式处理原协议失败，并按现有有界重试策略推进。
         return None
     classification = classify_private_worker_artifacts(
         project_root=root,

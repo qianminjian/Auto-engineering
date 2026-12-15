@@ -25,9 +25,11 @@ from auto_engineering.host.stop_report_recovery import owner_report_lease_is_ina
 
 HOST_RUNTIME_PROTOCOL_ERROR = "HOST_RUNTIME_PROTOCOL_ERROR"
 HOST_PROVIDER_STREAM_IDLE_TIMEOUT = "HOST_PROVIDER_STREAM_IDLE_TIMEOUT"
+HOST_PROVIDER_USAGE_LIMIT = "HOST_PROVIDER_USAGE_LIMIT"
 HOST_STOP_REASON_CODES = frozenset({
     HOST_RUNTIME_PROTOCOL_ERROR,
     HOST_PROVIDER_STREAM_IDLE_TIMEOUT,
+    HOST_PROVIDER_USAGE_LIMIT,
     "HOST_PROCESS_INTERRUPTED",
     "HOST_PROCESS_IDLE_TIMEOUT",
     "HOST_PROCESS_TIMEOUT",
@@ -174,6 +176,7 @@ class HostStopReportStore:
         expected_build_id: str,
         expected_owner_session_id: str | None = None,
         expected_platform: str | None = None,
+        expected_fencing_token: str | None = None,
     ) -> bool:
         """确认匹配 Action 的 owner 已正常结束并放弃 CONTINUE lease。
 
@@ -240,6 +243,7 @@ class HostStopReportStore:
                 )
                 or not isinstance(fencing_token, str)
                 or not re.fullmatch(r"[0-9a-f]{64}", fencing_token)
+                or expected_fencing_token not in (None, fencing_token)
                 or fencing_token
                 != fencing_token_for(
                     action_message_id,

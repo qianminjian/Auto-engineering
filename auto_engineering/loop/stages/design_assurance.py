@@ -105,13 +105,25 @@ def apply_assurance_bundle(
         for item in coverage
         if isinstance(item, Mapping)
     )
-    if (
-        component.get("missing_count") != missing
-        or component.get("diverged_count") != diverged
-    ):
+    count_violations = [
+        field for field, expected in (
+            ("missing_count", missing),
+            ("diverged_count", diverged),
+        )
+        if component.get(field) != expected
+    ]
+    if count_violations:
         return TransitionDecision(action_context={"error": {
             "error_code": "ASSURANCE_COVERAGE_COUNT_MISMATCH",
             "message": "Assurance 覆盖计数与 coverage_map 不一致",
+            "violations": [
+                f"component_verification.{field}"
+                for field in count_violations
+            ],
+            "suggestion": (
+                "保持当前 coverage_map，按其中 status 重新填写 "
+                f"missing_count={missing}、diverged_count={diverged}。"
+            ),
         }})
     deduped, p0, p1, p2 = recount_findings(findings)
     if (

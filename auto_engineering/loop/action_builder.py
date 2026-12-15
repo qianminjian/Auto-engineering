@@ -1391,17 +1391,17 @@ class ActionBuilder(ActionBuilderEffectsMixin):
                 ],
             }
             expected_format["assurance_bundle"] = (
-                "必须严格按以下 JSON 结构提交（不要把 findings 放进 dimensions： "
+                "必须严格按以下 JSON 结构提交（不要把 findings 放进 dimensions）： "
                 "{\"component_verification\":{\"component\":\""
                 f"{component.name}\",\"coverage_map\":[{{\"design_item\":\"...\","
                 "\"status\":\"IMPLEMENTED|MISSING|DIVERGED\",\"file\":\"...\",\"line\":\"...\","
-                "\"note\":\"...\"}}],"
+                "\"note\":\"...\"}],"
                 "\"missing_count\":0,\"diverged_count\":0,\"recheck_log\":[]},"
                 "\"system_audit\":{\"dimensions\":[\"architecture\","
                 "\"code_quality\",\"engineering\",\"virtualization\",\"team_design_coverage\"],"
                 "\"findings\":[],\"p0_count\":0,\"p1_count\":0,\"p2_count\":0,"
                 "\"total_audited_files\":0,\"design_docs_stale\":false,\"design_doc_suggestions\":[],"
-                "\"missing_count\":0,\"diverged_count\":0}}}. "
+                "\"missing_count\":0,\"diverged_count\":0}}。 "
                 "有审计发现时，只将对象追加到 system_audit.findings 数组。")
         action = self._build_stage_action(
             base,

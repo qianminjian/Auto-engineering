@@ -21,6 +21,7 @@ from auto_engineering.host.outcome_rejection import (
 )
 from auto_engineering.host.result_fingerprint import (
     assembly_rejection_fingerprint,
+    core_protocol_failure_confirms_result,
     result_payloads_match,
 )
 from auto_engineering.host.result_fingerprint import (
@@ -370,6 +371,12 @@ class OutcomeJournal:
         if not isinstance(action_message_id, str) or not action_message_id:
             return False
         record = self.load(action_message_id)
+        if core_protocol_failure_confirms_result(record, submitted_result, core_response):
+            assert record is not None
+            if record.get("core_error_code") is None:
+                record["core_error_code"] = "HOST_PROTOCOL_RETRY_EXHAUSTED"
+                _atomic_write(self.path_for(action_message_id), record)
+            return False
         if record is None or record.get("status") != "prepared":
             return False
         if not result_payloads_match(record.get("result"), submitted_result):
@@ -378,19 +385,11 @@ class OutcomeJournal:
             raw_code = core_response.get("error_code")
             raw_violations = core_response.get("violations")
             error_code = raw_code if isinstance(raw_code, str) else "RESULT_REJECTED"
-            violations = (
-                [str(item) for item in raw_violations]
-                if isinstance(raw_violations, list) else []
+            violations = [str(item) for item in raw_violations] if isinstance(raw_violations, list) else []
+            safe_violations = safe_core_rejection_violations(
+                error_code, core_response.get("message"), violations,
             )
-            self.reject(
-                action_message_id,
-                error_code=error_code,
-                violations=safe_core_rejection_violations(
-                    error_code,
-                    core_response.get("message"),
-                    violations,
-                ),
-            )
+            self.reject(action_message_id, error_code=error_code, violations=safe_violations)
             return True
         if isinstance(result_message_id, str) and result_message_id:
             self.accept(

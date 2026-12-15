@@ -72,6 +72,8 @@ def workers_without_terminal_observation(
     generation: int,
     *,
     recoverable_artifact_for_worker: Callable[[str], bool] | None = None,
+    expected_host_fencing_token: str | None = None,
+    host_fencing_token_is_valid: Callable[[str], bool] | None = None,
 ) -> list[str]:
     """列出未由同 Action/代际/围栏终态观察证明已停止的 Worker。"""
 
@@ -123,6 +125,19 @@ def workers_without_terminal_observation(
             or record.execution_generation != generation
             or record.fencing_token
             != worker_fencing_token(message_id, worker_id, generation)
+            or (
+                record.schema_version == "1.1"
+                and expected_host_fencing_token is not None
+                and record.host_fencing_token != expected_host_fencing_token
+            )
+            or (
+                record.schema_version == "1.1"
+                and host_fencing_token_is_valid is not None
+                and (
+                    record.host_fencing_token is None
+                    or not host_fencing_token_is_valid(record.host_fencing_token)
+                )
+            )
             or record.native_status
             not in {"completed", "failed", "cancelled", "timed_out"}
             or not record.owner_known

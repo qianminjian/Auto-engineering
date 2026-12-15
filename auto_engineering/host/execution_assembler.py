@@ -255,7 +255,7 @@ class HostExecutionAssembler(ResultFinalizationMixin):
         outcome_path = (self.project_root / outcome_ref).resolve()
         if outcome_path == self.project_root or self.project_root not in outcome_path.parents:
             raise HostEvidenceValidationError((f"WORKER_OUTCOME_PATH_INVALID:{worker_id}",))
-        def load_native_business() -> dict[str, Any]:
+        def load_native_business(*, business_status: str | None = None) -> dict[str, Any]:
             if native_result_file is None:
                 raise HostEvidenceValidationError((
                     f"WORKER_NATIVE_RESULT_MISSING:{worker_id}",
@@ -303,7 +303,7 @@ class HostExecutionAssembler(ResultFinalizationMixin):
                 return _native_business_artifact(
                     native_raw,
                     worker_id=worker_id,
-                    status=status,
+                    status=business_status or status,
                 )
             except (
                 OSError,
@@ -480,7 +480,9 @@ class HostExecutionAssembler(ResultFinalizationMixin):
         native_business_for_consistency: dict[str, Any] | None = None
         if native_result_file is not None and native_result_file.is_file():
             try:
-                native_business_for_consistency = load_native_business()
+                native_business_for_consistency = load_native_business(
+                    business_status=raw_business.get("status"),
+                )
             except HostEvidenceValidationError:
                 # 已经具备完整私有业务 envelope 时，native 摘要-only 回包不
                 # 是第二个业务权威；只有 native 同样可解析为业务对象时才
@@ -503,7 +505,13 @@ class HostExecutionAssembler(ResultFinalizationMixin):
         business_status = raw_business.get("status")
         status_key = _canonical_worker_business_status(status)
         business_status_key = _canonical_worker_business_status(business_status)
-        if business_status_key != status_key:
+        bound_test_failure = (
+            status_key == "completed"
+            and business_status_key == "failed"
+            and _business_payload_reports_test_failure(raw_business["payload"])
+            and native_business_for_consistency is not None
+        )
+        if business_status_key != status_key and not bound_test_failure:
             raise HostEvidenceValidationError((f"WORKER_STATUS_CONFLICT:{worker_id}",))
         # Worker 可能已经完成执行，但其业务测试仍然失败。这个事实由
         # payload 自身确定性分类为 Host failure；不修改私有 artifact，

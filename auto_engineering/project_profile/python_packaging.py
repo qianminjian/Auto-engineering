@@ -214,6 +214,33 @@ def python_packaging_gap_diagnostics(
             "Hatchling sdist 必须使用完整运行态排除项，或仅列源码根、测试根和 "
             "pyproject.toml 的安全 include 白名单。"
         )
+        tool = pyproject.get("tool")
+        hatch = tool.get("hatch") if isinstance(tool, Mapping) else None
+        build = hatch.get("build") if isinstance(hatch, Mapping) else None
+        targets = build.get("targets") if isinstance(build, Mapping) else None
+        sdist = targets.get("sdist") if isinstance(targets, Mapping) else None
+        includes = sdist.get("include") if isinstance(sdist, Mapping) else None
+        pytest_tool = tool.get("pytest") if isinstance(tool, Mapping) else None
+        pytest_options = (
+            pytest_tool.get("ini_options")
+            if isinstance(pytest_tool, Mapping) else None
+        )
+        testpaths = (
+            pytest_options.get("testpaths")
+            if isinstance(pytest_options, Mapping) else None
+        )
+        if (
+            isinstance(includes, list)
+            and any(item in {"tests", "tests/"} for item in includes if isinstance(item, str))
+            and not (
+                testpaths == "tests"
+                or (isinstance(testpaths, list) and "tests" in testpaths)
+            )
+        ):
+            diagnostics.append(
+                "sdist include 列出 tests/，但测试根未声明；请在 "
+                "[tool.pytest.ini_options] 添加 testpaths = ['tests']。"
+            )
     if "src" in source_roots:
         packages = hatch_wheel_packages(pyproject)
         if (

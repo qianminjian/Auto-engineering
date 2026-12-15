@@ -460,6 +460,14 @@ def test_critic_assurance_format_is_copyable_and_names_nested_findings(
 
     assurance_format = action["expected_format"]["assurance_bundle"]
 
+    example_text = assurance_format[assurance_format.index("{"):]
+    example, end = json.JSONDecoder().raw_decode(example_text)
+    assert example_text[end:].startswith("。")
+    assert example["component_verification"]["missing_count"] == 0
+    assert example["component_verification"]["diverged_count"] == 0
+    assert example["system_audit"]["missing_count"] == 0
+    assert example["system_audit"]["diverged_count"] == 0
+
     assert '"component_verification":{"component"' in assurance_format
     assert '"system_audit":{"dimensions"' in assurance_format
     assert '"findings":[]' in assurance_format

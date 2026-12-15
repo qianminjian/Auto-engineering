@@ -102,6 +102,41 @@ def test_native_spawn_must_use_exact_action_bound_prompt() -> None:
         )
 
 
+def test_codex_flat_spawn_tool_blocks_changed_action_prompt_before_launch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_active_native_tool_call,
+    )
+
+    worker = _worker_template()
+    monkeypatch.setattr(
+        "auto_engineering.host.native_launch_guard.active_native_workers",
+        lambda **_: [worker],
+    )
+    valid = {
+        "tool_name": "spawn_agent",
+        "tool_input": {"message": worker["native_launch_prompt"], "fork_context": False},
+    }
+    guard_active_native_tool_call(
+        valid, project_root=tmp_path, platform=HostPlatform.CODEX,
+    )
+
+    changed = {
+        **valid,
+        "tool_input": {
+            "message": str(worker["native_launch_prompt"]).replace("abc", "def"),
+            "fork_context": False,
+        },
+    }
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_LAUNCH_PROMPT_MISMATCH"):
+        guard_active_native_tool_call(
+            changed, project_root=tmp_path, platform=HostPlatform.CODEX,
+        )
+
+
 def test_claude_agent_must_not_override_action_fresh_context_with_worktree() -> None:
     from auto_engineering.host.native_launch_guard import (
         NativeLaunchGuardError,
@@ -261,6 +296,74 @@ def test_binding_design_is_read_only_for_active_host_mutation(tmp_path: Path) ->
     )
 
 
+def test_patch_checks_binding_design_source_and_move_target(tmp_path: Path) -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    ledger = tmp_path / ".ae-state" / "design-decision-ledger.json"
+    ledger.parent.mkdir()
+    ledger.write_text(json.dumps({"source_ref": "design/binding.md"}), encoding="utf-8")
+    for patch in (
+        "*** Begin Patch\n*** Update File: design/binding.md\n*** End Patch",
+        "*** Begin Patch\n*** Update File: README.md\n"
+        "*** Move to: design/binding.md\n*** End Patch",
+    ):
+        with pytest.raises(NativeLaunchGuardError, match="BINDING_DESIGN_READ_ONLY"):
+            validate_native_tool_call(
+                platform="codex", tool_name="apply_patch",
+                tool_input={"patch": patch}, workers=[], project_root=tmp_path,
+            )
+
+
+def test_patch_body_reference_does_not_count_as_target(tmp_path: Path) -> None:
+    from auto_engineering.host.native_launch_guard import validate_native_tool_call
+
+    validate_native_tool_call(
+        platform="codex", tool_name="apply_patch",
+        tool_input={"patch": (
+            "*** Begin Patch\n*** Update File: README.md\n"
+            "+Documentation mentions .ae-state/events.db without writing it\n"
+            "*** End Patch"
+        )},
+        workers=[], project_root=tmp_path,
+    )
+
+
+def test_patch_without_effective_target_is_rejected(tmp_path: Path) -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_PATCH_TARGET_UNPARSEABLE"):
+        validate_native_tool_call(
+            platform="codex", tool_name="apply_patch",
+            tool_input={"patch": "*** Begin Patch\n*** Move to: README.md\n*** End Patch"},
+            workers=[], project_root=tmp_path,
+        )
+
+
+def test_patch_symlink_target_cannot_write_shared_state(tmp_path: Path) -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        validate_native_tool_call,
+    )
+
+    state = tmp_path / ".ae-state"
+    state.mkdir()
+    (tmp_path / "alias").symlink_to(state, target_is_directory=True)
+    with pytest.raises(NativeLaunchGuardError, match="AE_STATE_MUTATION_FORBIDDEN"):
+        validate_native_tool_call(
+            platform="codex", tool_name="apply_patch",
+            tool_input={"patch": (
+                "*** Begin Patch\n*** Add File: alias/events.db\n*** End Patch"
+            )},
+            workers=[], project_root=tmp_path,
+        )
+
+
 def test_binding_design_guard_only_applies_while_host_lease_is_active(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -367,10 +470,14 @@ def test_native_prompt_requires_worker_to_read_bound_prompt_artifact() -> None:
 
     assert "read prompt_ref exactly" in prompt
     assert "no bare payload" in prompt
-    assert (
-        "native JSON=outcome_path.payload exactly"
-        in prompt
-    )
+    assert "private ok=>reply=completed;plain;no JSON" in prompt
+    assert "private fail=>reply=full outcome JSON;exact" in prompt
+    lines = prompt.splitlines()
+    assert "outcome_path:{worker_id,status,payload,summary} private;no_native_result" in lines
+    assert "private_schema=object;payload_nested;no bare payload" in lines
+    assert "private ok=>reply=completed;plain;no JSON" in lines
+    assert "private fail=>reply=full outcome JSON;exact" in lines
+    assert lines[-1].startswith("{")
 
 
 def test_coordinator_must_not_read_worker_prompt_artifact() -> None:

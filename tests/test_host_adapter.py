@@ -417,15 +417,15 @@ def test_adapter_materializes_strict_worker_evidence_templates(
         assert "private;no_native_result" in launcher
         assert "private_schema=object" in launcher
         assert "payload_nested" in launcher
-        assert "never write payload directly" in launcher
+        assert "no bare payload" in launcher
         assert "stage_fields_only" in launcher
         assert "no_expected_fields" in launcher
         assert "expected_fields in payload" not in launcher
         assert "status=completed|failed|cancelled|timed_out" in launcher
         assert "aliases host" in launcher
-        assert "no host fields/shared outcomes" in launcher
-        assert "host metadata is read-only" in launcher
-        assert "never write generation/fence to outcome_path" in launcher
+        assert "no host fields/outcomes" in launcher
+        assert "host meta read-only" in launcher
+        assert "no generation/fence in outcome_path" in launcher
         assert '必须 object {"outcomes":[...]}' not in launcher
         if platform_name == "CODEX":
             launch_contract = json.loads(launcher.splitlines()[-1])

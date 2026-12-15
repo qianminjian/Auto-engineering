@@ -11,6 +11,9 @@ from auto_engineering.cli.host_worker_artifact_paths import (
     existing_worker_generations,
     has_worker_generation_artifact,
 )
+from auto_engineering.cli.host_worker_artifact_paths import (
+    valid_native_result_artifact as _has_valid_native_result_artifact,
+)
 from auto_engineering.cli.host_worker_ownership import (
     ExecutionOwnershipUncertainError,
     worker_has_recoverable_artifact,
@@ -20,10 +23,7 @@ from auto_engineering.host.outcome_journal import (
     OutcomeJournal,
     OutcomeJournalTransitionError,
 )
-from auto_engineering.host.path_contract import (
-    worker_native_result_path,
-    worker_outcome_path,
-)
+from auto_engineering.host.path_contract import worker_outcome_path
 from auto_engineering.host.runtime_driver import host_build_id_from_action
 from auto_engineering.host.worker_evidence import HostEvidenceValidationError
 
@@ -37,6 +37,7 @@ def _owner_termination_proven(
     expected_owner_session_id: str | None = None,
     expected_build_id: str | None = None,
     expected_platform: str | None = None,
+    expected_fencing_token: str | None = None,
 ) -> bool:
     thread_id = action.get("thread_id")
     message_id = action.get("message_id")
@@ -57,6 +58,7 @@ def _owner_termination_proven(
         expected_build_id=build_id,
         expected_owner_session_id=expected_owner_session_id,
         expected_platform=expected_platform,
+        expected_fencing_token=expected_fencing_token,
     ))
 
 
@@ -114,7 +116,9 @@ def bind_worker_execution_identity(
     detection = detect_host()
     if detection.platform is HostPlatform.UNKNOWN:
         return action
-    session_id = host_session_id_from_environ(detection.platform)
+    session_id = host_session_id_from_environ(
+        detection.platform, project_root=root,
+    )
     if not session_id:
         return action
     previous = HostRunLeaseStore(root).load()
@@ -168,6 +172,7 @@ def bind_worker_execution_identity(
                         action,
                         root,
                         candidate,
+                        expected_host_fencing_token=previous.fencing_token,
                         recoverable_artifact_for_worker=(
                             _artifact_checker_for_generation(
                                 action, root, candidate
@@ -183,7 +188,8 @@ def bind_worker_execution_identity(
                     break
             if recovered_generation is None:
                 uncertain_workers = workers_without_terminal_observation(
-                    action, root, previous.execution_generation
+                    action, root, previous.execution_generation,
+                    expected_host_fencing_token=previous.fencing_token,
                 )
                 if uncertain_workers:
                     raise ExecutionOwnershipUncertainError(
@@ -210,6 +216,14 @@ def bind_worker_execution_identity(
                 raise ExecutionOwnershipUncertainError(
                     [], latest_generation, owner_uncertain=True
                 )
+            def matches_proven_owner_fence(token: str) -> bool:
+                return _owner_termination_proven(
+                    stop_reports, action=action, generation=latest_generation,
+                    current_session_id=session_id,
+                    expected_platform=detection.platform.value,
+                    expected_fencing_token=token,
+                )
+
             # Stop Report 清理 lease 后，不能无条件回到 generation 1。
             # 只有最新代的 native 或私有业务 artifact 能被唯一边界接受时
             # 才复用；否则递增到新路径，保留旧证据并避免重复消费半成品。
@@ -220,6 +234,7 @@ def bind_worker_execution_identity(
                 action,
                 root,
                 latest_generation,
+                host_fencing_token_is_valid=matches_proven_owner_fence,
                 recoverable_artifact_for_worker=(
                     lambda worker_id: worker_has_recoverable_artifact(
                         action,
@@ -280,55 +295,6 @@ def bind_worker_execution_identity(
         ]
         bound["spawn"] = bound_spawn
     return bound
-
-
-def _has_valid_native_result_artifact(
-    action: Mapping[str, object], root: Path, generation: int
-) -> bool:
-    """只有能被唯一 native 解析器接受的结果才可复用旧代。"""
-
-    if generation < 1:
-        return False
-    message_id = action.get("message_id")
-    spawn = action.get("spawn")
-    invocations = spawn.get("invocations") if isinstance(spawn, Mapping) else None
-    if not isinstance(message_id, str) or not message_id or not isinstance(invocations, list):
-        return False
-    from auto_engineering.host.worker_evidence import _native_business_artifact
-    from auto_engineering.host.worker_native_result_parser import (
-        load_native_worker_json,
-    )
-
-    root = root.resolve()
-    for invocation in invocations:
-        if not isinstance(invocation, Mapping):
-            continue
-        worker_id = invocation.get("worker_id")
-        if not isinstance(worker_id, str) or not worker_id:
-            continue
-        native_path = (root / worker_native_result_path(
-            message_id, worker_id, generation
-        )).resolve()
-        if root not in native_path.parents or not native_path.is_file():
-            continue
-        try:
-            native_value = load_native_worker_json(
-                native_path.read_text(encoding="utf-8")
-            )
-            native_status = (
-                native_value.get("status")
-                if isinstance(native_value, Mapping)
-                else None
-            )
-            _native_business_artifact(
-                native_value,
-                worker_id=worker_id,
-                status=native_status if isinstance(native_status, str) else "completed",
-            )
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            continue
-        return True
-    return False
 
 
 def _has_valid_private_outcome_artifact(

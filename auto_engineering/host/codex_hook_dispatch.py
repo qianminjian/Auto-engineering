@@ -23,7 +23,8 @@ def main(
     payload: object = None
     expected_event = os.environ.get("AE_CODEX_HOOK_EVENT")
     try:
-        payload = json.load(stdin)
+        wire = stdin.read()
+        payload = json.loads(wire)
         if not isinstance(payload, dict):
             raise ValueError("Hook 输入必须是 JSON object")
         if expected_event and payload.get("hook_event_name") != expected_event:
@@ -56,6 +57,12 @@ def main(
             stdout.write("\n")
             return 0
         if event.event == "post_tool":
+            from auto_engineering.host.codex_native_result import raw_hook_response
+
+            if isinstance(payload.get("tool_response"), (dict, list)):
+                raw = raw_hook_response(wire)
+                if raw is not None:
+                    payload["tool_response_raw"] = raw
             message = codex_hooks._capture_codex_post_tool(payload)
             if message is not None:
                 json.dump({"systemMessage": message}, stdout, ensure_ascii=False)
@@ -172,6 +179,23 @@ def main(
                 host_session_id=normalized_session,
             ) is StopGuardDecision.BLOCK:
                 assert lease is not None
+                from auto_engineering.host.continuation_driver import (
+                    bound_protocol_failure_allows_stop,
+                )
+
+                if bound_protocol_failure_allows_stop(event.project_root, lease):
+                    json.dump(
+                        {
+                            "systemMessage": (
+                                "Auto-Engineering 宿主协议失败已记录；"
+                                "允许正式停止，保留当前任务与原始证据。"
+                            ),
+                        },
+                        stdout,
+                        ensure_ascii=False,
+                    )
+                    stdout.write("\n")
+                    return 0
                 json.dump(
                     {
                         "decision": "block",

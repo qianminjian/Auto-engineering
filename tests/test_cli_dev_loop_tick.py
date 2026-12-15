@@ -424,6 +424,21 @@ def test_public_cli_routes_invalid_native_business_result_to_failure_outcome(
 def test_public_cli_finalize_preserves_invalid_native_failure(
     tmp_path: Path,
 ) -> None:
+    _assert_public_cli_finalize_preserves_native_failure(tmp_path, "invalid_native")
+
+
+def test_public_cli_finalizes_native_private_conflict_as_protocol_failure(
+    tmp_path: Path,
+) -> None:
+    _assert_public_cli_finalize_preserves_native_failure(
+        tmp_path, "native_private_conflict"
+    )
+
+
+def _assert_public_cli_finalize_preserves_native_failure(
+    tmp_path: Path,
+    failure_mode: str,
+) -> None:
     """record 与 finalize 串联时不得把已记录失败改写成缺失结果。"""
 
     (tmp_path / "pyproject.toml").write_text(
@@ -449,10 +464,20 @@ def test_public_cli_finalize_preserves_invalid_native_failure(
     )
     mapped = adapter.map_action(action, profile=profile).payload
     worker = mapped["host_execution"]["workers"][0]
+    if failure_mode == "native_private_conflict":
+        private_path = tmp_path / worker["outcome_path"]
+        private_path.parent.mkdir(parents=True, exist_ok=True)
+        private_path.write_text(json.dumps({
+            "worker_id": worker["worker_id"], "status": "completed",
+            "payload": {"plan": "私有计划"}, "summary": "私有结果",
+        }), encoding="utf-8")
     native_path = _stage_native_result(tmp_path, mapped, worker, {
         "agentId": "claude-native-invalid-finalize",
         "status": "completed",
-        "content": [{"type": "text", "text": "只有自然语言"}],
+        "content": [{"type": "text", "text": (
+            '{"plan":"原生计划"}'
+            if failure_mode == "native_private_conflict" else "只有自然语言"
+        )}],
     })
 
     recorded = runner.invoke(main, [
@@ -484,7 +509,11 @@ def test_public_cli_finalize_preserves_invalid_native_failure(
     result = _last_json_line(finalized.output)
     assert result["spawned"] is False
     assert result["spawn_error_code"] == "HOST_PROTOCOL_FAILURE"
-    assert "WORKER_NATIVE_RESULT_INVALID" in result["spawn_error"]
+    assert (
+        "WORKER_NATIVE_RESULT_CONFLICT"
+        if failure_mode == "native_private_conflict"
+        else "WORKER_NATIVE_RESULT_INVALID"
+    ) in result["spawn_error"]
     assert "HOST_PROTOCOL_FAILURE" in result["spawn_error"]
     assert "HOST_WORKER_OUTPUT_MISSING" not in result["spawn_error"]
 
@@ -502,6 +531,7 @@ def test_public_cli_finalize_preserves_invalid_native_failure(
     journal = OutcomeJournal(tmp_path).load(action["message_id"])
     assert journal is not None
     assert journal["status"] == "protocol_failed"
+    assert journal["core_error_code"] == "HOST_PROTOCOL_RETRY_EXHAUSTED"
     assert journal["result"]["spawn_error_code"] == "HOST_PROTOCOL_FAILURE"
     with SQLiteEventStore(tmp_path / ".ae-state" / "events.db") as events:
         stream = events.load_stream(action["thread_id"])
@@ -3212,7 +3242,24 @@ class TestInitMode:
     @pytest.mark.loop_scenario(id="R09", level="L2")
     @pytest.mark.parametrize("owner_ended", [True, False])
     def test_public_resume_rotates_worker_generation_after_matching_terminal_observation(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_ended: bool
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_ended: bool,
+    ) -> None:
+        self._assert_resume_with_terminal_observation(
+            tmp_path, monkeypatch, owner_ended=owner_ended,
+            host_fence_matches=True,
+        )
+
+    def test_public_resume_rejects_terminal_observation_from_other_host(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._assert_resume_with_terminal_observation(
+            tmp_path, monkeypatch, owner_ended=True,
+            host_fence_matches=False,
+        )
+
+    def _assert_resume_with_terminal_observation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        *, owner_ended: bool, host_fence_matches: bool,
     ) -> None:
         """owner 与 Worker 均有终态证据才允许跨 Session 接管。"""
         from auto_engineering.host.action_mapper_contracts import worker_fencing_token
@@ -3255,7 +3302,7 @@ class TestInitMode:
             canonical_action = events.load_action_snapshot(action["thread_id"])
             stream_before = events.load_stream(action["thread_id"])
         record = WorkerObservationRecord(
-            schema_version="1.0",
+            schema_version="1.1",
             action_message_id=action["message_id"],
             worker_id=worker_id,
             execution_generation=generation,
@@ -3267,6 +3314,9 @@ class TestInitMode:
             wait_attempt=3,
             owner_known=True,
             native_worker_handle="native-worker-terminal",
+            host_fencing_token=(
+                action["fencing_token"] if host_fence_matches else "b" * 64
+            ),
         )
         assert observation_path_for(tmp_path, record).is_relative_to(tmp_path.resolve())
         WorkerObservationStore(tmp_path).save(record)
@@ -3283,7 +3333,7 @@ class TestInitMode:
 
         assert resumed.exit_code == 0, resumed.output
         recovered = _last_json_line(resumed.output)
-        if owner_ended:
+        if owner_ended and host_fence_matches:
             assert recovered["action"] == action["action"]
             assert recovered["message_id"] == action["message_id"]
             assert recovered["execution_generation"] == generation + 1
@@ -3293,7 +3343,10 @@ class TestInitMode:
         else:
             assert recovered["action"] == "resource_wait"
             assert recovered["message_id"] == action["message_id"]
-            assert recovered["reason_code"] == "OWNER_SESSION_OWNERSHIP_UNCERTAIN"
+            assert recovered["reason_code"] == (
+                "WORKER_OWNERSHIP_UNCERTAIN"
+                if owner_ended else "OWNER_SESSION_OWNERSHIP_UNCERTAIN"
+            )
             assert recovered["active_action_message_id"] == action["message_id"]
             assert "spawn" not in recovered
             assert recovered["extensions"]["ae"]["execution_control"][

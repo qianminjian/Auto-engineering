@@ -97,6 +97,8 @@ def build_project_setup_capability_hints(missing_capabilities: list[str]) -> lis
             "声明的测试根和 `pyproject.toml`，不得写通配符、项目根 `.`、越界路径、"
             "运行态目录或 symlink；若源码根和测试根分别为 `src/`、`tests/`，配置示例为 "
             '`include = ["src/", "tests/", "pyproject.toml"]`，不得只列单个源文件。'
+            "采用此示例时，还须在 `[tool.pytest.ini_options]` 中声明 "
+            '`testpaths = ["tests"]`，否则 `tests/` 不算已声明的测试根。'
             "也可使用经检查完整的 sdist 排除项："
             f"`{HATCHLING_SDIST_EXCLUDE_EXAMPLE}`。配置后必须真实执行 `uv build`。"
         )
@@ -104,6 +106,15 @@ def build_project_setup_capability_hints(missing_capabilities: list[str]) -> lis
         hints.extend([
             "先建立项目自己的工具环境，不得使用插件 .ae-state/.ae-runtime。先按设计文档和现有配置"
             "区分必须执行的门禁与缺少的工具；通用门禁名称本身不授权改写项目依赖策略。",
+            "Python 项目在 `[tool.auto-engineering.commands]` 声明显式命令时，只使用"
+            " `install`、`lint`、`type_check`、`test`、`build`、`browser_e2e` 这些支持的键；"
+            "`typecheck`、`type` 都不是支持的命令键。若设计允许 mypy 且 `src/`、`tests/`"
+            " 均含 Python 文件，可写 `type_check = [\"uv\", \"run\", \"mypy\", \"src\", \"tests\"]`；"
+            "仅填写实际存在且含 Python 文件的目标，先原样执行命令验证。",
+            "Python 类型检查目标不能只有空目录或文本占位文件；文本占位文件不会让 mypy 发现 Python 源码。"
+            "若设计允许 Setup 最小入口，在源码根放至少一个带 AE_SETUP_SMOKE 标记的 `.py` 文件，"
+            "仅作工具链自检，不导入或实现业务模块；否则使用已有 Python 文件或在缺少合法目标时"
+            "按 Setup 失败合同报告，不能靠调整为永远通过的命令绕过门禁。",
             "Python 项目若不存在 .venv/bin/python，执行 env -u UV_PROJECT_ENVIRONMENT "
             "-u VIRTUAL_ENV uv venv .venv。只有设计允许新增开发依赖且对应门禁确实缺少工具时，"
             "才将该工具加入 PEP 735 的 [dependency-groups] dev = [...]；若测试根由 pytest 使用，"

@@ -297,7 +297,8 @@ def test_node_design_setup_action_explains_missing_vite_source_root(
 ) -> None:
     """Vite 项目缺源码根时，Setup 应给出不越界的标准目录修复提示。"""
     (tmp_path / "design.md").write_text(
-        "# Web App\n\n- Build a Vite, React, TypeScript single-page app.\n",
+        "# Web App\n\n## Frontend\n\n"
+        "- Build a Vite, React, TypeScript single-page app.\n",
         encoding="utf-8",
     )
     (tmp_path / "package.json").write_text(
@@ -450,6 +451,10 @@ def test_setup_gate_instruction_respects_declared_tooling_policy(
     assert "[project]" in instruction
     assert "[tool.auto-engineering.commands]" in instruction
     assert "unittest" in instruction
+    assert '`type_check = ["uv", "run", "mypy", "src", "tests"]`' in instruction
+    assert "`typecheck`、`type` 都不是支持的命令键" in instruction
+    assert "至少一个带 AE_SETUP_SMOKE 标记的 `.py` 文件" in instruction
+    assert "文本占位文件不会让 mypy 发现 Python 源码" in instruction
 
 
 def test_setup_gate_explains_how_to_repair_missing_required_pytest(
@@ -706,6 +711,37 @@ def test_unverified_python_packaging_feedback_names_failed_hatchling_settings(
     assert "安全 include 白名单" in action["feedback"]
     assert "[tool.hatch.build.targets.wheel].packages" in action["feedback"]
     assert orchestrator._state.current_stage == "project_setup"
+
+
+def test_python_packaging_feedback_names_undeclared_test_root(
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "src" / "canary_math"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "pyproject.toml").write_text(
+        "[build-system]\nrequires=['hatchling']\n"
+        "build-backend='hatchling.build'\n"
+        "[project]\nname='canary-math'\nversion='0.1.0'\n"
+        "[tool.hatch.build.targets.wheel]\npackages=['src/canary_math']\n"
+        "[tool.hatch.build.targets.sdist]\n"
+        "include=['src/','tests/','pyproject.toml']\n"
+        "[tool.pytest.ini_options]\npythonpath=['src']\n",
+        encoding="utf-8",
+    )
+    orchestrator = _orchestrator(tmp_path)
+    initial = orchestrator.init("建立 Python 包工程")
+
+    assert "testpaths = [\"tests\"]" in initial["instruction"]
+    action = orchestrator.tick_dict({
+        "stage": "project_setup",
+        "result_type": "project_setup_completed",
+        "artifacts": ["pyproject.toml", "src/canary_math/__init__.py", "tests"],
+    })
+
+    assert action["action"] == "project_setup_required"
+    assert "testpaths = ['tests']" in action["feedback"]
 
 
 def test_unverified_setup_result_records_core_failure_event(

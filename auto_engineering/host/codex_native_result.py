@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 
 from auto_engineering.host.worker_native_result_parser import load_native_worker_json
@@ -14,6 +15,52 @@ _RAW_RESPONSE_FIELDS = (
     "tool_output",
     "tool_result",
 )
+
+
+def raw_hook_response(wire: str) -> bytes | None:
+    """从 Hook 原始 JSON 中截取唯一对象回包，不重编码解析后的对象。"""
+
+    decoder = json.JSONDecoder()
+    index = 0
+
+    def skip_space(position: int) -> int:
+        while position < len(wire) and wire[position] in " \t\r\n":
+            position += 1
+        return position
+
+    index = skip_space(index)
+    if index >= len(wire) or wire[index] != "{":
+        return None
+    index += 1
+    result: bytes | None = None
+    seen = False
+    try:
+        while True:
+            index = skip_space(index)
+            if wire[index] == "}":
+                return result if skip_space(index + 1) == len(wire) else None
+            key, index = decoder.raw_decode(wire, index)
+            if not isinstance(key, str):
+                return None
+            index = skip_space(index)
+            if wire[index] != ":":
+                return None
+            start = skip_space(index + 1)
+            value, index = decoder.raw_decode(wire, start)
+            if key == "tool_response":
+                if seen:
+                    return None
+                seen = True
+                if isinstance(value, (dict, list)):
+                    result = wire[start:index].encode("utf-8")
+            index = skip_space(index)
+            if wire[index] == "}":
+                return result if skip_space(index + 1) == len(wire) else None
+            if wire[index] != ",":
+                return None
+            index += 1
+    except (IndexError, UnicodeEncodeError, ValueError):
+        return None
 
 
 def raw_tool_response(payload: Mapping[str, object]) -> bytes | None:
@@ -113,11 +160,15 @@ def native_wait_status(raw: bytes, target_id: str, completed: str | None) -> str
         state = states.get(target_id)
         if isinstance(state, Mapping):
             status = state.get("status")
+            if status == "errored":
+                return "failed"
             if status in {"completed", "failed", "cancelled", "timed_out"}:
                 return status
             completed_value = state.get("completed")
             if isinstance(completed_value, str):
                 return wait_status(completed_value)
+        elif state == "errored":
+            return "failed"
         elif isinstance(state, str) and state in {
             "completed", "failed", "cancelled", "timed_out",
         }:

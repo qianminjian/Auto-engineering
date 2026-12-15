@@ -94,6 +94,41 @@ def test_empty_worker_manifest_is_valid_for_zero_worker_action(
     ) == []
 
 
+def test_terminal_observation_must_match_previous_host_fence(
+    tmp_path: Path,
+) -> None:
+    from auto_engineering.cli.host_worker_ownership import (
+        workers_without_terminal_observation,
+    )
+    from auto_engineering.host.action_mapper_contracts import worker_fencing_token
+    from auto_engineering.host.worker_observation import WorkerObservationRecord
+    from auto_engineering.host.worker_observation_store import WorkerObservationStore
+
+    action = {"message_id": "action-1", "spawn": {
+        "count": 1, "invocations": [{"worker_id": "worker-1"}],
+    }}
+    record = WorkerObservationRecord(
+        schema_version="1.1",
+        action_message_id="action-1",
+        worker_id="worker-1",
+        execution_generation=1,
+        fencing_token=worker_fencing_token("action-1", "worker-1", 1),
+        host_fencing_token="b" * 64,
+        observed_at="2026-12-07T00:00:00Z",
+        native_status="failed",
+        wait_attempt=1,
+        owner_known=True,
+        native_worker_handle="old-worker-handle",
+    )
+    WorkerObservationStore(tmp_path).save(record)
+    assert workers_without_terminal_observation(
+        action, tmp_path, 1, expected_host_fencing_token="a" * 64,
+    ) == ["worker-1"]
+    assert workers_without_terminal_observation(
+        action, tmp_path, 1, expected_host_fencing_token="b" * 64,
+    ) == []
+
+
 @pytest.mark.parametrize(
     ("platform_name", "mode", "wait_timeout_ms", "max_waits", "heartbeat"),
     [

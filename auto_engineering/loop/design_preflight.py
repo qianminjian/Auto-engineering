@@ -14,6 +14,22 @@ from auto_engineering.loop.design_decision_ledger import DesignDecisionLedger
 DESIGN_STRUCTURE_PREFLIGHT_REQUIRED = "DESIGN_STRUCTURE_PREFLIGHT_REQUIRED"
 
 
+def is_structure_preflight_waiting(
+    stage: str, active_action: Mapping[str, Any] | None,
+) -> bool:
+    """结构 Gate 等待用户修复设计时，恢复不要求先补项目能力。"""
+
+    gate = active_action.get("gate") if active_action is not None else None
+    return (
+        stage == "gap_scan"
+        and active_action is not None
+        and active_action.get("action") == "gate"
+        and isinstance(gate, dict)
+        and gate.get("id") == "design_structure_preflight"
+        and gate.get("reason_code") == DESIGN_STRUCTURE_PREFLIGHT_REQUIRED
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DesignPreflight:
     """只描述设计输入是否具备进入 Gap Scan 的最小结构。"""
