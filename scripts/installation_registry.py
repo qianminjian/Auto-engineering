@@ -280,7 +280,8 @@ def _probe_codex(
         [host_cli_path, "plugin", "marketplace", "list"], runner=runner,
     )
     plugins_output = _run(
-        [host_cli_path, "plugin", "list", "--json"], runner=runner,
+        [host_cli_path, "plugin", "list", "--marketplace", MARKETPLACE_NAME, "--json"],
+        runner=runner,
     )
     try:
         plugins_payload = json.loads(plugins_output)

@@ -107,7 +107,7 @@ def test_codex_probe_rejects_a_writable_registered_plugin_tree(
     outputs = {
         ("codex", "plugin", "marketplace", "list"):
             f"auto-engineering {marketplace}\n",
-        ("codex", "plugin", "list", "--json"): json.dumps({
+        ("codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"): json.dumps({
             "installed": [{
                 "pluginId": "auto-engineering@auto-engineering",
                 "version": "5.8.0-rc.5",
@@ -163,7 +163,7 @@ def test_codex_probe_pins_resolved_cli_path_for_registry_queries(
     outputs = {
         ("codex", "plugin", "marketplace", "list"):
             f"auto-engineering {marketplace}\n",
-        ("codex", "plugin", "list", "--json"): json.dumps({
+        ("codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"): json.dumps({
             "installed": [{
                 "pluginId": "auto-engineering@auto-engineering",
                 "version": "5.8.0-rc.5",
@@ -205,7 +205,7 @@ def test_codex_registry_binds_marketplace_plugin_path_and_build(tmp_path: Path) 
         ("codex", "plugin", "marketplace", "list"): (
             f"auto-engineering {marketplace}\n"
         ),
-        ("codex", "plugin", "list", "--json"): json.dumps({
+        ("codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"): json.dumps({
             "available": [],
             "installed": [{
                 "pluginId": "auto-engineering@auto-engineering",
@@ -287,7 +287,7 @@ def test_codex_registry_rejects_tampered_installed_plugin_bytes(
     outputs = {
         ("codex", "plugin", "marketplace", "list"):
             f"auto-engineering {marketplace}\n",
-        ("codex", "plugin", "list", "--json"): json.dumps({
+        ("codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"): json.dumps({
             "installed": [{
                 "pluginId": "auto-engineering@auto-engineering",
                 "version": "5.8.0-rc.5",
@@ -328,7 +328,7 @@ def test_codex_registry_rejects_plugin_outside_registered_marketplace(
         ("codex", "plugin", "marketplace", "list"): (
             f"auto-engineering {marketplace}\n"
         ),
-        ("codex", "plugin", "list", "--json"): json.dumps({
+        ("codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"): json.dumps({
             "installed": [{
                 "pluginId": "auto-engineering@auto-engineering",
                 "version": "5.8.0-rc.5",
@@ -426,7 +426,7 @@ def test_registry_rejects_a_different_installed_build(tmp_path: Path) -> None:
         ("codex", "plugin", "marketplace", "list"): (
             f"auto-engineering {marketplace}\n"
         ),
-        ("codex", "plugin", "list", "--json"): json.dumps({
+        ("codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"): json.dumps({
             "installed": [{
                 "pluginId": "auto-engineering@auto-engineering",
                 "version": "5.8.0-rc.5",

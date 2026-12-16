@@ -551,7 +551,9 @@ def verify_codex_install(release: StagedRelease, development_root: Path) -> None
     """运行真实 Codex 枚举和插件内 Python，形成安装后来源证明。"""
     source = development_root.resolve()
     marketplace = _default_runner(["codex", "plugin", "marketplace", "list"])
-    plugins = _default_runner(["codex", "plugin", "list", "--json"])
+    plugins = _default_runner([
+        "codex", "plugin", "list", "--marketplace", MARKETPLACE_NAME, "--json",
+    ])
     for result, label in ((marketplace, "Marketplace"), (plugins, "Plugin")):
         if result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip()

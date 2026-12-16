@@ -446,8 +446,7 @@ def test_codex_install_rejects_loaded_plugin_with_different_build_identity(
     def list_command(command: list[str]) -> subprocess.CompletedProcess[str]:
         if command[-1] == "list" and "marketplace" in command:
             return subprocess.CompletedProcess(command, 0, str(release_root), "")
-        if command == ["codex", "plugin", "list"]:
-            return subprocess.CompletedProcess(command, 0, f"PLUGIN TABLE {plugin_root}", "")
+        assert command == ["codex", "plugin", "list", "--marketplace", "auto-engineering", "--json"]
         return subprocess.CompletedProcess(
             command,
             0,
