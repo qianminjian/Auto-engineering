@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from scripts.recovery_cutpoint_controller import attempt_recovery_interrupt
-from tests.subprocess_env import build_test_subprocess_env
+from tests.subprocess_env import offline_runtime_env
 
 
 @pytest.mark.skipif(os.name == "nt", reason="ae-host-run 是 POSIX 脚本")
@@ -73,7 +73,7 @@ while True:
             "--", sys.executable, str(host_driver), str(runner), requirement,
         ],
         cwd=project,
-        env=build_test_subprocess_env({
+        env=offline_runtime_env({
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_SESSION_ID": "design-old-session",
         }),
@@ -106,7 +106,7 @@ while True:
                 "--design-doc", "design.md", "--project-root", str(project),
             ],
             cwd=project,
-            env=build_test_subprocess_env({
+            env=offline_runtime_env({
                 "AE_HOST_PLATFORM": "claude-code",
                 "CLAUDE_CODE_SESSION_ID": "design-new-session",
             }),
@@ -130,7 +130,7 @@ while True:
                 "--design-doc", "design.md", "--project-root", str(project),
             ],
             cwd=project,
-            env=build_test_subprocess_env({
+            env=offline_runtime_env({
                 "AE_HOST_PLATFORM": "claude-code",
                 "CLAUDE_CODE_SESSION_ID": "design-new-session",
             }),
@@ -242,7 +242,7 @@ while True:
          str(host_driver), str(runner), requirement,
          "yes" if record_outcome else "no"],
         cwd=project,
-        env=build_test_subprocess_env({
+        env=offline_runtime_env({
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_SESSION_ID": "design-worker-old-session",
         }),
@@ -269,7 +269,7 @@ while True:
             [str(runner), "dev-loop", "--status", "--format", "json",
              "--project-root", str(project)],
             cwd=project,
-            env=build_test_subprocess_env({
+            env=offline_runtime_env({
                 "AE_HOST_PLATFORM": "claude-code",
                 "CLAUDE_CODE_SESSION_ID": "design-worker-old-session",
             }),
@@ -288,7 +288,7 @@ while True:
                 [str(runner), "dev-loop", "--status", "--format", "json",
                  "--project-root", str(project)],
                 cwd=project,
-                env=build_test_subprocess_env({
+                env=offline_runtime_env({
                     "AE_HOST_PLATFORM": "claude-code",
                     "CLAUDE_CODE_SESSION_ID": "another-session",
                 }),
@@ -308,7 +308,7 @@ while True:
                     [str(runner), "dev-loop", "--status", "--format", "json",
                      "--project-root", str(project)],
                     cwd=project,
-                    env=build_test_subprocess_env({
+                    env=offline_runtime_env({
                         "AE_HOST_PLATFORM": "claude-code",
                         "CLAUDE_CODE_SESSION_ID": "design-worker-old-session",
                     }),
@@ -341,7 +341,7 @@ while True:
         assert report["thread_id"] == original["thread_id"]
         assert report["lease_cleared"] is True
 
-        env = build_test_subprocess_env({
+        env = offline_runtime_env({
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_SESSION_ID": "design-worker-new-session",
         })

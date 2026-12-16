@@ -18,7 +18,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 from contextlib import suppress
 from pathlib import Path
 
@@ -27,7 +26,7 @@ import pytest
 from click.testing import CliRunner
 
 from auto_engineering.cli import main
-from tests.subprocess_env import build_test_subprocess_env
+from tests.subprocess_env import offline_runtime_env
 
 pytestmark = pytest.mark.usefixtures("codex_host_context")
 
@@ -4107,11 +4106,8 @@ class TestStatusMode:
 
         source_root = str(Path(__file__).parents[1])
         # 使用测试准备阶段已缓存的锁定依赖，仍由真实入口创建独立运行时。
-        environment = build_test_subprocess_env({
+        environment = offline_runtime_env({
             "PYTHONPATH": source_root,
-            "UV_OFFLINE": "1",
-            "UV_PYTHON": sys.executable,
-            "UV_PYTHON_DOWNLOADS": "never",
         })
 
         def run_cli(*arguments: str) -> dict:

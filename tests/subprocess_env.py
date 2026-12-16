@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping
 
 _INHERITED_ENV_KEYS = (
@@ -29,3 +30,13 @@ def build_test_subprocess_env(
     }
     environment.update(overrides or {})
     return environment
+
+
+def offline_runtime_env(overrides: Mapping[str, str]) -> dict[str, str]:
+    """用已准备的解释器和 uv 缓存测试独立运行时，不在启动时下载。"""
+    return build_test_subprocess_env({
+        **overrides,
+        "UV_OFFLINE": "1",
+        "UV_PYTHON": sys.executable,
+        "UV_PYTHON_DOWNLOADS": "never",
+    })

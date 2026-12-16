@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from auto_engineering.loop.event_store import SQLiteEventStore
-from tests.subprocess_env import build_test_subprocess_env
+from tests.subprocess_env import offline_runtime_env
 
 
 @pytest.mark.skipif(os.name == "nt", reason="ae-host-run 是 POSIX 脚本")
@@ -101,7 +101,7 @@ print(json.dumps({"type": "result", "session_id": "handoff-session",
             "--", sys.executable, str(host_driver), str(runner),
         ],
         cwd=project,
-        env=build_test_subprocess_env({
+        env=offline_runtime_env({
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_SESSION_ID": "handoff-session",
         }),
