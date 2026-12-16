@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -82,8 +81,8 @@ def workers_without_terminal_observation(
     worker_ids = _worker_ids(action)
 
     from auto_engineering.host.action_mapper_contracts import worker_fencing_token
+    from auto_engineering.host.worker_native_result_parser import load_native_worker_json
     from auto_engineering.host.worker_observation import (
-        WorkerObservationContractError,
         WorkerObservationRecord,
         observation_relative_path,
     )
@@ -96,27 +95,23 @@ def workers_without_terminal_observation(
             and recoverable_artifact_for_worker(worker_id)
         ):
             continue
-        observation_path = (
-            root / observation_relative_path(message_id, worker_id, generation)
-        ).resolve()
-        if root not in observation_path.parents:
+        path = root / observation_relative_path(message_id, worker_id, generation)
+        try:
+            observation_path = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            # Python 3.12 遇到循环链接会抛出 RuntimeError。
+            unresolved.append(worker_id)
+            continue
+        if root not in observation_path.parents or not observation_path.is_file():
             unresolved.append(worker_id)
             continue
         try:
-            record = WorkerObservationRecord.from_dict(
-                json.loads(observation_path.read_text(encoding="utf-8"))
-            )
-        except FileNotFoundError:
-            unresolved.append(worker_id)
-            continue
-        except (
-            OSError,
-            UnicodeDecodeError,
-            json.JSONDecodeError,
-            WorkerObservationContractError,
-            TypeError,
-            ValueError,
-        ):
+            raw = load_native_worker_json(observation_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                unresolved.append(worker_id)
+                continue
+            record = WorkerObservationRecord.from_dict(raw)
+        except (OSError, TypeError, ValueError):
             unresolved.append(worker_id)
             continue
         if (
@@ -200,14 +195,17 @@ def execution_ownership_wait_action(
         "retry_stage": stage,
         "reason_code": reason_code,
         "message": (
-            "无法证明上一协调会话已结束；已保留当前任务，未启动新执行者。"
+            "无法确认原会话是否已结束，当前任务已暂停。"
             if owner_uncertain
-            else "无法证明上一宿主创建的 Worker 已终止；已保留当前任务，未启动重复 Worker。"
+            else "无法确认原来的子任务是否已结束，当前任务已暂停。"
         ),
         "suggestion": (
-            "等待并取得匹配当前任务的原协调会话终止报告后，再从同一任务恢复。"
-            if owner_uncertain
-            else "等待并取得原 Worker 的终态观察后，再从同一任务恢复。"
+            (
+                "请先查看原会话，等宿主记录该会话的停止报告后再恢复原任务。"
+                if owner_uncertain
+                else "请先查看原会话中的子任务，等宿主记录所有子任务的结束状态后再恢复原任务。"
+            )
+            + "如果原会话已崩溃且缺少记录，请保留现场，交由维护人员核查。不要重复启动。"
         ),
         "active_action_message_id": message_id,
     })

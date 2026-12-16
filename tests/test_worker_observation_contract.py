@@ -94,14 +94,15 @@ def test_empty_worker_manifest_is_valid_for_zero_worker_action(
     ) == []
 
 
-def test_terminal_observation_must_match_previous_host_fence(
-    tmp_path: Path,
+@pytest.mark.parametrize("case", ["valid", "cycle", "outside", "directory", "duplicate_status"])
+def test_only_unambiguous_terminal_observation_with_matching_host_fence_is_accepted(
+    tmp_path: Path, case: str,
 ) -> None:
     from auto_engineering.cli.host_worker_ownership import (
         workers_without_terminal_observation,
     )
     from auto_engineering.host.action_mapper_contracts import worker_fencing_token
-    from auto_engineering.host.worker_observation import WorkerObservationRecord
+    from auto_engineering.host.worker_observation import WorkerObservationRecord, observation_path_for
     from auto_engineering.host.worker_observation_store import WorkerObservationStore
 
     action = {"message_id": "action-1", "spawn": {
@@ -120,13 +121,27 @@ def test_terminal_observation_must_match_previous_host_fence(
         owner_known=True,
         native_worker_handle="old-worker-handle",
     )
-    WorkerObservationStore(tmp_path).save(record)
+
+    root = tmp_path / "project"
+    path = observation_path_for(root, record)
+    path.parent.mkdir(parents=True)
+    if case == "cycle":
+        path.symlink_to(path.name)
+    elif case == "directory":
+        path.mkdir()
+    elif case == "outside":
+        path.symlink_to(WorkerObservationStore(tmp_path).save(record))
+    else:
+        WorkerObservationStore(root).save(record)
+        if case == "duplicate_status":
+            raw = path.read_text(encoding="utf-8")
+            path.write_text(raw.replace("{", '{"native_status":"running",', 1), encoding="utf-8")
     assert workers_without_terminal_observation(
-        action, tmp_path, 1, expected_host_fencing_token="a" * 64,
+        action, root, 1, expected_host_fencing_token="a" * 64,
     ) == ["worker-1"]
     assert workers_without_terminal_observation(
-        action, tmp_path, 1, expected_host_fencing_token="b" * 64,
-    ) == []
+        action, root, 1, expected_host_fencing_token="b" * 64,
+    ) == ([] if case == "valid" else ["worker-1"])
 
 
 @pytest.mark.parametrize(

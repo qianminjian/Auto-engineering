@@ -3350,6 +3350,9 @@ class TestInitMode:
                 "WORKER_OWNERSHIP_UNCERTAIN"
                 if owner_ended else "OWNER_SESSION_OWNERSHIP_UNCERTAIN"
             )
+            assert ("子任务" if owner_ended else "原会话") in recovered["suggestion"]
+            assert "不要重复启动" in recovered["suggestion"]
+            assert "保留现场" in recovered["suggestion"]
             assert recovered["active_action_message_id"] == action["message_id"]
             assert "spawn" not in recovered
             assert recovered["extensions"]["ae"]["execution_control"][
