@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from auto_engineering.host.process_identity import process_is_running
-from tests.subprocess_env import offline_runtime_env
+from tests.subprocess_env import build_test_subprocess_env
 
 
 def _wait_until(predicate, *, timeout: float = 15) -> bool:
@@ -81,7 +81,7 @@ print(json.dumps({"type": "result", "session_id": "old-owner-session",
             "--", sys.executable, str(host_driver), str(runner),
         ],
         cwd=project,
-        env=offline_runtime_env({
+        env=build_test_subprocess_env({
             "AE_HOST_PLATFORM": "claude-code",
             "CLAUDE_CODE_SESSION_ID": "old-owner-session",
         }),
@@ -109,7 +109,7 @@ print(json.dumps({"type": "result", "session_id": "old-owner-session",
                 "--project-root", str(project),
             ],
             cwd=project,
-            env=offline_runtime_env({
+            env=build_test_subprocess_env({
                 "AE_HOST_PLATFORM": "claude-code",
                 "CLAUDE_CODE_SESSION_ID": "new-owner-session",
             }),

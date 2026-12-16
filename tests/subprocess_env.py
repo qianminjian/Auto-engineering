@@ -29,14 +29,11 @@ def build_test_subprocess_env(
         if key in os.environ
     }
     environment.update(overrides or {})
-    return environment
-
-
-def offline_runtime_env(overrides: Mapping[str, str]) -> dict[str, str]:
-    """用已准备的解释器和 uv 缓存测试独立运行时，不在启动时下载。"""
-    return build_test_subprocess_env({
-        **overrides,
+    # 依赖由测试前的 uv sync 准备。临时项目没有版本约束，uv venv
+    # 自行选解释器可能切换 Python 小版本，导致已缓存的轮子无法复用。
+    environment.update({
         "UV_OFFLINE": "1",
         "UV_PYTHON": sys.executable,
         "UV_PYTHON_DOWNLOADS": "never",
     })
+    return environment

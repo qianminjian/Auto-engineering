@@ -26,7 +26,7 @@ import pytest
 from click.testing import CliRunner
 
 from auto_engineering.cli import main
-from tests.subprocess_env import offline_runtime_env
+from tests.subprocess_env import build_test_subprocess_env
 
 pytestmark = pytest.mark.usefixtures("codex_host_context")
 
@@ -4106,7 +4106,7 @@ class TestStatusMode:
 
         source_root = str(Path(__file__).parents[1])
         # 使用测试准备阶段已缓存的锁定依赖，仍由真实入口创建独立运行时。
-        environment = offline_runtime_env({
+        environment = build_test_subprocess_env({
             "PYTHONPATH": source_root,
         })
 

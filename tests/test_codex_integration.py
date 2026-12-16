@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from scripts.build_release import build_archive
-from tests.subprocess_env import offline_runtime_env
+from tests.subprocess_env import build_test_subprocess_env
 
 ROOT = Path(__file__).parents[1]
 
@@ -31,7 +31,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         assert (install_root / manifest[key]).exists()
 
     # 沿用测试准备阶段的 uv 缓存，禁止首次 Hook 另行下载解释器或依赖。
-    environment = offline_runtime_env({
+    environment = build_test_subprocess_env({
         "CODEX_THREAD_ID": "integration-thread",
         "CODEX_SESSION_ID": "integration-session",
         "PLUGIN_ROOT": str(install_root),
