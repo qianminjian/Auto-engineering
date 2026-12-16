@@ -721,13 +721,13 @@ class ActionBuilder(ActionBuilderEffectsMixin):
             "gate_summary": project_gate_results(self._state.gate_results),
             "feedback": feedback,
             "requirement": self._state.requirement,
-            "feature_status": feature_status_for_action(
-                self._runtime_config.environ,
-            ),
+            "feature_status": feature_status_for_action(self._runtime_config.environ),
             "progress_summary": (
                 self._progress_tree.summary() if self._progress_tree else None
             ),
         }
+        if self._state.design_doc_path:
+            base["design_doc_path"] = self._state.design_doc_path
         summary = self._gap_scan_summary()
         if summary is not None:
             base["gap_scan_summary"] = summary

@@ -14,6 +14,7 @@
     "message_id": {"type": "string", "minLength": 1},
     "thread_id": {"type": "string", "minLength": 1},
     "project_root": {"type": "string", "minLength": 1},
+    "design_doc_path": {"type": "string", "minLength": 1},
     "active_action_message_id": {"type": "string", "minLength": 1},
     "setup_failure_streak": {"type": "integer", "minimum": 0},
     "last_setup_failure_code": {

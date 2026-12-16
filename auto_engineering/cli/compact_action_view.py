@@ -25,6 +25,7 @@ def compact_host_action(action: Mapping[str, Any], root: Path) -> dict[str, Any]
         "action",
         "active_action_message_id",
         "project_root",
+        "design_doc_path",
         "extensions",
         "host_execution",
         "spawn",
