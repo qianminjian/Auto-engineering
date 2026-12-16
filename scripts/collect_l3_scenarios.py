@@ -13,12 +13,13 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from auto_engineering.host.run_chain_validation import validate_two_run_chain  # noqa: E402
 from auto_engineering.loop.event_store import SQLiteEventStore  # noqa: E402
 from scripts.event_store_paths import project_event_store_path  # noqa: E402
 from scripts.evidence_outputs import write_json_output  # noqa: E402
 from scripts.installation_registry import probe_installed_plugin  # noqa: E402
+from scripts.l3_core_scenarios import read_runtime_evidence  # noqa: E402
 from scripts.l3_product_scenarios import validate_l3_product_sources  # noqa: E402
+from scripts.l3_scenario_binding import event_stream_sha256  # noqa: E402
 from scripts.product_acceptance import _read_candidate_build_info  # noqa: E402
 
 
@@ -74,18 +75,22 @@ def collect_l3_scenarios(
             design_digest = hashlib.sha256(design.read_bytes()).hexdigest()
             with SQLiteEventStore(project_event_store_path(root), read_only=True) as store:
                 threads = store.thread_ids()
-            if len(threads) != 1:
-                raise L3ScenarioCollectionError("L3_SCENARIO_THREAD_MISMATCH")
+                if len(threads) != 1:
+                    raise L3ScenarioCollectionError("L3_SCENARIO_THREAD_MISMATCH")
+                stream_digest = event_stream_sha256(store.load_stream(threads[0]))
+            runtime = read_runtime_evidence(root, candidate)
             if name == "controlled_recovery":
-                chain = validate_two_run_chain(
-                    root, expected_build_id=candidate["build_id"],
-                )
+                chain = runtime.get("run_chain")
+                if not isinstance(chain, dict):
+                    raise L3ScenarioCollectionError("L3_RECOVERY_RUN_CHAIN_MISSING")
                 paths = [root / relative for relative in chain["host_outputs"]]
             else:
                 paths = [normal_output if name == "normal" else structure_output]
             scenarios[name] = {
                 "root": str(root),
                 "thread_id": threads[0],
+                "event_stream_sha256": stream_digest,
+                "runtime_evidence": runtime,
                 "design_path": "design.md",
                 "design_sha256": design_digest,
                 "host_outputs": [

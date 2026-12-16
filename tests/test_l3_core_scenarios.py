@@ -23,13 +23,18 @@ from auto_engineering.host.run_chain import (
 from auto_engineering.host.stop_report import HostStopReport, HostStopReportStore
 from auto_engineering.loop.event_store import SQLiteEventStore
 from auto_engineering.loop.events import LoopEvent, LoopEventType
-from scripts.l3_core_scenarios import L3CoreScenarioError, validate_l3_core_scenarios
+from scripts.l3_core_scenarios import (
+    L3CoreScenarioError,
+    read_runtime_evidence,
+    validate_l3_core_scenarios,
+)
 from scripts.l3_host_output import (
     L3HostOutputError,
     _claude_agent_handles,
     _codex_jsonl,
     validate_l3_host_outputs,
 )
+from scripts.l3_scenario_binding import event_stream_sha256
 from scripts.product_acceptance import _read_candidate_build_info
 from tests.test_product_evidence_collector import _create_loop_candidate, _create_project
 
@@ -117,6 +122,7 @@ def _bundle(
 ) -> tuple[dict, Path]:
     archive_name, build_id = _create_loop_candidate(tmp_path)
     archive = Path(archive_name)
+    candidate = _read_candidate_build_info(archive)
     normal_design = _design(archive, "l3_canary_design.md")
     negative_design = _design(archive, "l3_structure_rejection_design.md")
     scenarios: dict[str, dict[str, str]] = {}
@@ -130,7 +136,6 @@ def _bundle(
             (root / "design.md").write_text(design_text, encoding="utf-8")
             proof_dir = root / ".ae-state/product-evidence"
             proof_dir.mkdir(parents=True)
-            candidate = _read_candidate_build_info(archive)
             (proof_dir / "build-identity.json").write_text(json.dumps({
                 "version": candidate["version"], "build_id": build_id,
                 "source_kind": "packaged",
@@ -194,8 +199,13 @@ def _bundle(
                 finish_resume(root, nonce="b" * 32, exit_code=0)
         scenarios[name] = {
             "root": str(root), "thread_id": thread_id,
+            "runtime_evidence": read_runtime_evidence(root, candidate),
             "design_path": "design.md", "design_sha256": design_digest,
         }
+        with SQLiteEventStore(root / ".ae-state/events.db", read_only=True) as store:
+            scenarios[name]["event_stream_sha256"] = event_stream_sha256(
+                store.load_stream(thread_id),
+            )
         paths = (["first.jsonl", "second.jsonl"] if name == "controlled_recovery"
                  else ["host-output.jsonl"])
         if name != "controlled_recovery":

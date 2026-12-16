@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import subprocess
@@ -12,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from auto_engineering.loop.event_store import SQLiteEventStore
+from auto_engineering.loop.events import LoopEvent
 from scripts.event_store_paths import EventStorePathError, project_event_store_path
 
 
@@ -21,6 +23,18 @@ class L3ScenarioBindingError(ValueError):
 
 _SCENARIOS = frozenset({"normal", "structure_rejection", "controlled_recovery"})
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def event_stream_sha256(events: Iterable[LoopEvent]) -> str:
+    """按已提交顺序绑定完整事件，不受 SQLite 文件布局和 WAL 合并影响。"""
+    digest = hashlib.sha256()
+    for event in events:
+        raw = json.dumps(
+            event.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        digest.update(raw + b"\n")
+    return digest.hexdigest()
 
 
 def has_nested_project_roots(roots: Iterable[Path]) -> bool:

@@ -9,10 +9,13 @@ from pathlib import Path
 
 import pytest
 
+from auto_engineering.loop.event_store import SQLiteEventStore
+from auto_engineering.loop.events import LoopEvent, LoopEventType
 from scripts.collect_l3_scenarios import (
     L3ScenarioCollectionError,
     collect_l3_scenarios,
 )
+from scripts.l3_product_scenarios import L3ProductSourceError, verify_l3_manifest
 from scripts.product_acceptance import _read_candidate_build_info
 from tests.test_l3_core_scenarios import _bundle
 from tests.test_product_evidence_collector import _fixture_installation_registry
@@ -63,6 +66,47 @@ def test_collects_reverified_three_scenario_artifact(
     }
     with pytest.raises(L3ScenarioCollectionError):
         _collect(baseline, archive, output)
+
+
+@pytest.mark.parametrize(("scenario", "filename"), [
+    ("normal", "adapter-run.json"),
+    ("structure_rejection", "project-start.json"),
+    ("controlled_recovery", None),
+])
+def test_saved_manifest_binds_runtime_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str, filename: str | None,
+) -> None:
+    baseline, archive = _setup(tmp_path, monkeypatch)
+    output = tmp_path / "manifest.json"
+    item = _collect(baseline, archive, output)["scenarios"][scenario]
+    if filename is None:
+        proof = item.get("runtime_evidence", {}).get("run_chain", {})
+        assert "first_stop_report" in proof
+        receipt = Path(item["root"]) / proof["resume_finish"]["path"]
+    else:
+        receipt = Path(item["root"]) / ".ae-state/product-evidence" / filename
+    receipt.write_bytes(receipt.read_bytes() + b"\n")
+    with pytest.raises(L3ProductSourceError, match="L3_RUNTIME_EVIDENCE_MISMATCH"):
+        verify_l3_manifest(output, archive=archive)
+
+
+def test_saved_manifest_rejects_usage_appended_after_collection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    baseline, archive = _setup(tmp_path, monkeypatch)
+    output = tmp_path / "manifest.json"
+    item = _collect(baseline, archive, output)["scenarios"]["normal"]
+    thread = item["thread_id"]
+    with SQLiteEventStore(Path(item["root"]) / ".ae-state/events.db") as store:
+        events = store.load_stream(thread)
+        usage = next(e for e in events if e.event_type == LoopEventType.USAGE_RECORDED)
+        store.append([LoopEvent.create(
+            thread_id=thread, sequence=events[-1].sequence + 1,
+            event_type=LoopEventType.USAGE_RECORDED,
+            payload=usage.to_dict()["payload"], correlation_id=thread,
+        )])
+    with pytest.raises(L3ProductSourceError, match="L3_EVENT_STREAM_MISMATCH"):
+        verify_l3_manifest(output, archive=archive)
 
 
 def test_missing_raw_host_output_does_not_write_artifact(

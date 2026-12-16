@@ -7,10 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from auto_engineering.host.run_chain_validation import (
-    validate_two_run_chain,
-    validate_two_run_event_binding,
-)
+from auto_engineering.host.run_chain_validation import validate_two_run_event_binding
 from auto_engineering.loop.event_store import SQLiteEventStore
 from scripts.collect_product_evidence import (
     EvidenceCollectionError,
@@ -19,6 +16,7 @@ from scripts.collect_product_evidence import (
     _read_runtime_preflight,
     _unexpected_stop_report_count,
 )
+from scripts.event_store_paths import project_event_store_path
 from scripts.l3_host_output import (
     L3HostOutputError,
     validate_l3_host_outputs,
@@ -26,6 +24,7 @@ from scripts.l3_host_output import (
 )
 from scripts.l3_scenario_binding import (
     L3ScenarioBindingError,
+    event_stream_sha256,
     fixed_l3_design_digests,
     validate_l3_bindings,
 )
@@ -76,6 +75,16 @@ def _verify_terminal_canary(
     return canary
 
 
+def read_runtime_evidence(root: Path, candidate: dict[str, str]) -> dict[str, Any]:
+    """绑定本次启动前的制品身份和适配器实际出具的运行回执。"""
+    preflight = _read_runtime_preflight(
+        root / ".ae-state/product-evidence/build-identity.json",
+        project_root=root, candidate=candidate,
+    )
+    start = _read_project_start_evidence(root, runtime_preflight=preflight)
+    return {"build_identity": preflight["source"], **start}
+
+
 def validate_l3_core_scenarios(
     manifest: dict[str, Any], *, archive: Path,
 ) -> dict[str, str]:
@@ -94,15 +103,11 @@ def validate_l3_core_scenarios(
             expected_archive_sha256=archive_sha256,
             expected_design_sha256=fixed_l3_design_digests(archive),
         )
+        runtime: dict[str, dict[str, Any]] = {}
         for name in ("normal", "structure_rejection", "controlled_recovery"):
             root = roots[name]
-            preflight = _read_runtime_preflight(
-                root / ".ae-state/product-evidence/build-identity.json",
-                project_root=root, candidate=candidate,
-            )
-            start = _read_project_start_evidence(
-                root, runtime_preflight=preflight,
-            )
+            start = read_runtime_evidence(root, candidate)
+            runtime[name] = start
             if name == "controlled_recovery" and not isinstance(
                 start.get("run_chain"), dict
             ):
@@ -128,9 +133,7 @@ def validate_l3_core_scenarios(
             host=host, normal=True,
         )
         recovery_root = roots["controlled_recovery"]
-        chain = validate_two_run_chain(
-            recovery_root, expected_build_id=candidate["build_id"],
-        )
+        chain = runtime["controlled_recovery"]["run_chain"]
         if chain["thread_id"] != scenarios["controlled_recovery"]["thread_id"]:
             raise L3CoreScenarioError("L3_RECOVERY_THREAD_MISMATCH")
         validate_two_run_event_binding(recovery_root, chain)
@@ -167,6 +170,14 @@ def validate_l3_core_scenarios(
             recovery_canary=recovery_canary,
             recovery_action_id=chain["action_message_id"],
         )
+        for name, root in roots.items():
+            item = scenarios[name]
+            with SQLiteEventStore(project_event_store_path(root), read_only=True) as store:
+                actual = event_stream_sha256(store.load_stream(item["thread_id"]))
+            if item.get("event_stream_sha256") != actual:
+                raise L3CoreScenarioError("L3_EVENT_STREAM_MISMATCH")
+            if item.get("runtime_evidence") != runtime[name]:
+                raise L3CoreScenarioError("L3_RUNTIME_EVIDENCE_MISMATCH")
     except L3CoreScenarioError:
         raise
     except (
