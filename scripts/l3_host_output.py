@@ -288,6 +288,14 @@ def validate_worker_launch_provenance(
             known_handles = known_handles.union(observed)
 
 
+def claude_attempt_digest(source: Path) -> str:
+    """仅从已核验输出的同目录读取普通文件。"""
+    attempt = attempt_manifest_path(source)
+    if attempt.is_symlink() or not attempt.is_file():
+        raise L3HostOutputError("L3_HOST_ATTEMPT_MANIFEST_INVALID")
+    return hashlib.sha256(attempt.read_bytes()).hexdigest()
+
+
 def validate_l3_host_outputs(
     manifest: dict[str, Any], *, roots: dict[str, Path], expected_build_id: str,
 ) -> dict[str, list[dict[str, Any]]]:
@@ -307,6 +315,9 @@ def validate_l3_host_outputs(
         )
     except (OSError, ValueError, KeyError) as exc:
         raise L3HostOutputError("L3_HOST_OUTPUT_RUN_CHAIN_INVALID") from exc
+    fields = {"path", "sha256", "bytes", "source"}
+    if host == "claude-code":
+        fields.add("attempt_sha256")
     result: dict[str, list[dict[str, Any]]] = {}
     for name in ("normal", "structure_rejection", "controlled_recovery"):
         root = roots[name].resolve()
@@ -319,9 +330,7 @@ def validate_l3_host_outputs(
         codex_sessions: list[str] = []
         verified: list[dict[str, Any]] = []
         for index, entry in enumerate(entries):
-            if not isinstance(entry, dict) or set(entry) != {
-                "path", "sha256", "bytes", "source",
-            }:
+            if not isinstance(entry, dict) or set(entry) != fields:
                 raise L3HostOutputError("L3_HOST_OUTPUT_CLAIM_INVALID")
             relative = entry["path"]
             if not isinstance(relative, str):
@@ -345,8 +354,8 @@ def validate_l3_host_outputs(
                 ))
             else:
                 attempt = attempt_manifest_path(source)
-                if attempt.is_symlink() or not attempt.resolve().is_relative_to(root):
-                    raise L3HostOutputError("L3_HOST_ATTEMPT_MANIFEST_INVALID")
+                if entry["attempt_sha256"] != claude_attempt_digest(source):
+                    raise L3HostOutputError("L3_HOST_ATTEMPT_DIGEST_MISMATCH")
                 try:
                     read_attempt_segments(source, attempt)
                 except AttemptManifestError as exc:

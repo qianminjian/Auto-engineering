@@ -492,6 +492,8 @@ def test_host_output_recheck_rejects_missing_or_changed_sources(
 def test_claude_host_output_requires_raw_attempt_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_source: str,
 ) -> None:
+    from scripts.collect_l3_scenarios import _output_claim
+
     roots = {name: tmp_path / name for name in (
         "normal", "structure_rejection", "controlled_recovery",
     )}
@@ -525,10 +527,7 @@ def test_claude_host_output_requires_raw_attempt_usage(
                     "exit_code": 130 if name == "controlled_recovery" and index == 0 else 0,
                 }],
             }), encoding="utf-8")
-            entries.append({
-                "path": file, "sha256": hashlib.sha256(raw).hexdigest(),
-                "bytes": len(raw), "source": "claude-cli-stream",
-            })
+            entries.append(_output_claim(root, root / file, host="claude-code"))
         scenarios[name] = {"host_outputs": entries}
     manifest = {"host": "claude-code", "scenarios": scenarios}
     assert len(validate_l3_host_outputs(
@@ -538,18 +537,23 @@ def test_claude_host_output_requires_raw_attempt_usage(
         name, file, entry_index = "normal", "output.jsonl", 0
     else:
         name, file, entry_index = "controlled_recovery", "first.jsonl", 0
+    attempt = roots[name] / f"{file}.attempts.json"
+    changed = json.loads(attempt.read_bytes())
+    changed["attempts"][0]["exit_code"] = 42
+    attempt.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(L3HostOutputError, match="L3_HOST_ATTEMPT_DIGEST_MISMATCH"):
+        validate_l3_host_outputs(manifest, roots=roots, expected_build_id="build")
     (roots[name] / file).write_text("{}\n", encoding="utf-8")
     raw = (roots[name] / file).read_bytes()
-    scenarios[name]["host_outputs"][entry_index].update({
-        "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
-    })
-    attempt = roots[name] / f"{file}.attempts.json"
     payload = json.loads(attempt.read_text(encoding="utf-8"))
     payload["output_bytes"] = len(raw)
     payload["output_sha256"] = hashlib.sha256(raw).hexdigest()
     payload["attempts"][0]["end"] = len(raw)
     payload["attempts"][0]["sha256"] = hashlib.sha256(raw).hexdigest()
     attempt.write_text(json.dumps(payload), encoding="utf-8")
+    scenarios[name]["host_outputs"][entry_index] = _output_claim(
+        roots[name], roots[name] / file, host="claude-code",
+    )
     with pytest.raises(L3HostOutputError, match="CLAUDE_ATTEMPT_RESULT_MISSING"):
         validate_l3_host_outputs(
             manifest, roots=roots, expected_build_id="build",

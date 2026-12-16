@@ -18,6 +18,7 @@ from scripts.event_store_paths import project_event_store_path  # noqa: E402
 from scripts.evidence_outputs import write_json_output  # noqa: E402
 from scripts.installation_registry import probe_installed_plugin  # noqa: E402
 from scripts.l3_core_scenarios import read_runtime_evidence  # noqa: E402
+from scripts.l3_host_output import claude_attempt_digest  # noqa: E402
 from scripts.l3_product_scenarios import validate_l3_product_sources  # noqa: E402
 from scripts.l3_scenario_binding import event_stream_sha256  # noqa: E402
 from scripts.product_acceptance import _read_candidate_build_info  # noqa: E402
@@ -37,12 +38,15 @@ def _output_claim(root: Path, path: Path, *, host: str) -> dict[str, Any]:
         raise L3ScenarioCollectionError("L3_HOST_OUTPUT_PATH_INVALID") from exc
     if not raw:
         raise L3ScenarioCollectionError("L3_HOST_OUTPUT_MISSING")
-    return {
+    claim: dict[str, Any] = {
         "path": relative,
         "sha256": hashlib.sha256(raw).hexdigest(),
         "bytes": len(raw),
         "source": "codex-cli-jsonl" if host == "codex" else "claude-cli-stream",
     }
+    if host == "claude-code":
+        claim["attempt_sha256"] = claude_attempt_digest(root / relative)
+    return claim
 
 
 def collect_l3_scenarios(
