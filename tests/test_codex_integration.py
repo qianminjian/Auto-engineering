@@ -30,7 +30,11 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
     for key in ("hooks", "skills"):
         assert (install_root / manifest[key]).exists()
 
+    # 沿用测试准备阶段的 uv 缓存，禁止首次 Hook 另行下载解释器或依赖。
     environment = build_test_subprocess_env({
+        "UV_OFFLINE": "1",
+        "UV_PYTHON": sys.executable,
+        "UV_PYTHON_DOWNLOADS": "never",
         "CODEX_THREAD_ID": "integration-thread",
         "CODEX_SESSION_ID": "integration-session",
         "PLUGIN_ROOT": str(install_root),
@@ -79,9 +83,10 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         check=False,
-        timeout=120,
+        timeout=30,
     )
     assert hook.returncode == 0, hook.stderr
+    assert (project / ".ae-state" / ".ae-runtime" / "bin" / "python").is_file()
     assert "安全跳过" in json.loads(hook.stdout)["systemMessage"]
 
     blocked_hook = subprocess.run(
