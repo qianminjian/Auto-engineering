@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import stat
 import subprocess
@@ -413,8 +412,15 @@ def test_installed_codex_hook_wire_contract_blocks_before_mutation(
     verify_codex_hook_wire_contract(
         plugin_root=ROOT,
         project_root=project,
-        environment={"PATH": os.environ["PATH"]},
+        environment=build_test_subprocess_env(),
     )
+    runtime = project / ".ae-state" / ".ae-runtime"
+    python = runtime / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    version = subprocess.run(
+        [str(python), "-I", "-c", "import sys; print(*sys.version_info[:2])"],
+        env=build_test_subprocess_env(), capture_output=True, text=True, check=True, timeout=5,
+    )
+    assert version.stdout.strip() == f"{sys.version_info.major} {sys.version_info.minor}"
 
 
 def test_codex_install_rejects_loaded_plugin_with_different_build_identity(
