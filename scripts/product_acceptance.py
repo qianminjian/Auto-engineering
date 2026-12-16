@@ -808,6 +808,17 @@ def _validate_canary_event_store(
         )
 
 
+def _observation_file(root: Path, relative: str) -> Path:
+    """统一拒绝循环链接、缺失文件与越界路径，兼容不同 Python 的解析异常。"""
+    try:
+        path = (root / relative).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_MISSING") from exc
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_MISSING")
+    return path
+
+
 def _validate_canary_worker_observations(
     evidence: dict[str, Any],
     *,
@@ -1015,9 +1026,7 @@ def _validate_canary_worker_observations(
     observed_wait = host != "codex"
     for key, (generation, fence, relative) in expected.items():
         item = declared[key]
-        path = (root / relative).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            raise ProductAcceptanceError("CANARY_WORKER_OBSERVATION_MISSING")
+        path = _observation_file(root, relative)
         try:
             raw = path.read_bytes()
             record = WorkerObservationRecord.from_dict(

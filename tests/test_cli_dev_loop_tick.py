@@ -15,7 +15,11 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import os
+import signal
 import subprocess
+import sys
+from contextlib import suppress
 from pathlib import Path
 
 import click
@@ -4102,19 +4106,32 @@ class TestStatusMode:
         """新的 CLI 调用必须从 EventStore 恢复同一个 active Action。"""
 
         source_root = str(Path(__file__).parents[1])
-        environment = build_test_subprocess_env({"PYTHONPATH": source_root})
+        # 使用测试准备阶段已缓存的锁定依赖，仍由真实入口创建独立运行时。
+        environment = build_test_subprocess_env({
+            "PYTHONPATH": source_root,
+            "UV_OFFLINE": "1",
+            "UV_PYTHON": sys.executable,
+            "UV_PYTHON_DOWNLOADS": "never",
+        })
 
         def run_cli(*arguments: str) -> dict:
-            completed = subprocess.run(
+            with subprocess.Popen(
                 [str(Path(source_root) / "scripts" / "ae-run"), *arguments],
                 cwd=tmp_path,
                 env=environment,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
-            )
-            assert completed.returncode == 0, completed.stderr or completed.stdout
-            return _last_json_line(completed.stdout)
+                start_new_session=True,
+            ) as process:
+                try:
+                    stdout, _ = process.communicate(timeout=25)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    pytest.fail(f"{arguments[1]} 子进程超过 25 秒", pytrace=False)
+                assert process.returncode == 0, f"{arguments[1]} 退出码 {process.returncode}"
+                return _last_json_line(stdout)
 
         initial_action = run_cli(
             "dev-loop", "--init", "实现跨进程恢复", "--project-root", str(tmp_path),

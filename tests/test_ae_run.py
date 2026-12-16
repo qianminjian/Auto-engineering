@@ -563,7 +563,7 @@ def test_windows_shell_bootstraps_and_reuses_native_scripts_runtime(
         "  exit 0\n"
         "fi\n"
         "mkdir -p \"$UV_PROJECT_ENVIRONMENT/Scripts\"\n"
-        "  printf '#!/bin/sh\\nprintf \\\"runtime-ae:%%s\\\" \\\"$*\\\"\\n' > "
+        "printf '%s\\n' '#!/bin/sh' 'printf \"runtime-ae:%s\" \"$*\"' > "
         "\"$UV_PROJECT_ENVIRONMENT/Scripts/ae.exe\"\n"
         "chmod +x \"$UV_PROJECT_ENVIRONMENT/Scripts/ae.exe\"\n"
         "printf 'uv-run:%s' \"$*\"\n"
@@ -594,7 +594,7 @@ def test_windows_shell_bootstraps_and_reuses_native_scripts_runtime(
         env_overrides={"FAKE_UV_FAIL": "1"},
     )
     assert second.returncode == 0
-    assert second.stdout.startswith("runtime-ae:--project-root ")
+    assert second.stdout == f"runtime-ae:--project-root {project} status"
     assert second.stdout.endswith(" status")
 
 

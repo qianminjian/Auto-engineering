@@ -2127,7 +2127,13 @@ def test_l3_collector_rejects_cyclic_worker_observation_link_stably(
         )
 
 
-def test_l3_acceptance_rechecks_worker_observation_content(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("cyclic", "error"), [
+    (False, "CANARY_WORKER_OBSERVATION_MISMATCH"),
+    (True, "CANARY_WORKER_OBSERVATION_MISSING"),
+])
+def test_l3_acceptance_rechecks_worker_observation_content(
+    tmp_path: Path, cyclic: bool, error: str,
+) -> None:
     archive, build_id = _create_candidate(tmp_path)
     canary = tmp_path / "loop-canary"
     canary.mkdir()
@@ -2151,14 +2157,15 @@ def test_l3_acceptance_rechecks_worker_observation_content(tmp_path: Path) -> No
     observation = canary / observation_relative_path(
         "architect-action", "architect-0", 1,
     )
-    value = json.loads(observation.read_text(encoding="utf-8"))
-    value["wait_attempt"] = 1
-    observation.write_text(json.dumps(value), encoding="utf-8")
+    if cyclic:
+        observation.unlink()
+        observation.symlink_to(observation.name)
+    else:
+        value = json.loads(observation.read_text(encoding="utf-8"))
+        value["wait_attempt"] = 1
+        observation.write_text(json.dumps(value), encoding="utf-8")
 
-    with pytest.raises(
-        ProductAcceptanceError,
-        match="CANARY_WORKER_OBSERVATION_MISMATCH",
-    ):
+    with pytest.raises(ProductAcceptanceError, match=error):
         evaluate_host_evidence(
             evidence,
             evidence_root=tmp_path,

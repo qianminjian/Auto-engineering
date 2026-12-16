@@ -76,6 +76,7 @@ from scripts.product_acceptance import (
     DEFAULT_CLAUDE_COST_LIMIT_USD,
     ProductAcceptanceError,
     _event_stream_digest,
+    _observation_file,
     _read_candidate_build_info,
     _read_design_decision_evidence,
     _validate_cost_limit,
@@ -750,9 +751,10 @@ def _read_canary_evidence(
                 raise EvidenceCollectionError(
                     "CANARY_WORKER_OBSERVATION_BINDING_INVALID"
                 ) from exc
-            observation_file = (root / expected_path).resolve()
-            if not observation_file.is_relative_to(root) or not observation_file.is_file():
-                raise EvidenceCollectionError("CANARY_WORKER_OBSERVATION_MISSING")
+            try:
+                observation_file = _observation_file(root, expected_path)
+            except ProductAcceptanceError as exc:
+                raise EvidenceCollectionError(str(exc)) from exc
             try:
                 raw_observation = observation_file.read_bytes()
                 parsed = json.loads(raw_observation.decode("utf-8"))
