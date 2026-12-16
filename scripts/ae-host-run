@@ -962,10 +962,8 @@ while :; do
     HOST_LAUNCH_STARTED=1
     run_host_command "$HOST_IDENTITY_PATH" "$HOST_CONTROL_SOCKET" "$@" </dev/null > "$ATTEMPT_OUTPUT" 2> "$ATTEMPT_STDERR" &
     HOST_PID=$!
-    trap interrupt_handler HUP INT TERM
-    if [ "$INTERRUPT_PENDING" -eq 1 ]; then
-        interrupt_handler
-    fi
+    # 退出证明依赖锁目录里的宿主 PID。登记完成前只记录信号，
+    # 避免中断处理读到空 PID 或上一轮的身份。
     if ! load_host_identity; then
         wait "$HOST_PID" 2>/dev/null || true
         printf '%s\n' 'HOST_PROCESS_IDENTITY_UNAVAILABLE: 无法绑定宿主进程创建身份，拒绝启动 watchdog' >&2
@@ -981,6 +979,10 @@ while :; do
         wait "$HOST_PID" 2>/dev/null || true
         printf '%s\n' 'HOST_ADAPTER_OWNER_UNCERTAIN' '无法持久化宿主进程身份，已终止宿主' >&2
         exit 75
+    fi
+    trap interrupt_handler HUP INT TERM
+    if [ "$INTERRUPT_PENDING" -eq 1 ]; then
+        interrupt_handler
     fi
     HOST_CONTROLLER_IDENTITY=$(sed -n '2p' "$HOST_IDENTITY_PATH.controller")
     if [ -z "$HOST_CONTROLLER_IDENTITY" ] ||

@@ -18,12 +18,29 @@ from tests.test_ae_host_run_preflight import _prepare_adapter
 
 
 @pytest.mark.skipif(os.name == "nt", reason="ae-host-run 是 POSIX 脚本")
+@pytest.mark.parametrize("early_interrupt", [False, True])
 def test_adapter_records_interrupted_first_run_and_distinct_resume(
-    tmp_path: Path,
+    tmp_path: Path, early_interrupt: bool,
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
     adapter, _, _ = _prepare_adapter(project)
+    # 在测试副本中让首次中断确定发生于进程身份登记前。
+    if early_interrupt:
+        script = adapter.read_text(encoding="utf-8")
+        register = '    if ! load_host_identity; then'
+        assert script.count(register) == 1
+        adapter.write_text(script.replace(register, """
+    if [ "$RESUME_EXISTING" -eq 0 ]; then
+        n=0
+        while [ ! -f "$PROJECT_ROOT/host-ready" ]; do
+            n=$((n + 1))
+            [ "$n" -lt 300 ] || exit 75
+            sleep 0.05
+        done
+        kill -TERM "$$"
+    fi
+""" + register), encoding="utf-8")
     build_id = current_build_identity()
     host_driver = tmp_path / "lease_host.py"
     host_driver.write_text(
@@ -74,7 +91,8 @@ def test_adapter_records_interrupted_first_run_and_distinct_resume(
             assert process.poll() is None
             time.sleep(0.05)
         assert (project / "host-ready").exists()
-        process.send_signal(signal.SIGTERM)
+        if not early_interrupt:
+            process.send_signal(signal.SIGTERM)
         process.wait(timeout=35)
         assert process.returncode == 130, process.stderr.read()
     finally:
