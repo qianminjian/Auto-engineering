@@ -23,6 +23,23 @@ claude plugin marketplace add qianminjian/Auto-engineering --scope user
 claude plugin install auto-engineering@auto-engineering --scope user
 ```
 
+### GitHub 安装验收（macOS）
+
+发布前在开发目录外准备空目录，用系统 Python 运行验收脚本。将下方提交号替换为
+GitHub 当前 main 的完整 40 位提交号，脚本路径指向该提交的验收工具。
+
+```bash
+cd /path/to/empty-test-directory
+python3 -I /path/to/scripts/github_install_probe.py --parent . --commit <完整提交号>
+```
+
+每个宿主分别从 GitHub 下载并安装，使用独立的用户目录、插件缓存、uv 缓存和空项目。
+脚本检查市场提交、安装文件、首次启动、循环入口、Python 环境及包加载路径。
+每步限时 180 秒。各目录的 `probe.jsonl` 保存耗时、退出码及核验后的相对路径。
+只有最后的 `doctor` 使用模拟宿主信号。该检查不验证真实模型会话或正式发布包。
+真实任务须在独立项目启动，使用 GitHub 安装的插件，按实际版本标识分别采集证据。
+禁止将本地开发目录、自建包或其他版本的结果计入该次 GitHub 验收。
+
 开发者需要运行本地门禁时，再执行源码安装后的最小验证：
 
 ```bash
