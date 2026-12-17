@@ -60,8 +60,12 @@ def guard_system_message(code: str) -> str:
             "返回和固定 record-worker-outcome 回写边界，不能手工伪造 Worker 事实。"
         ),
         "NATIVE_WORKER_OUTCOME_PATH_MISMATCH": (
-            "已阻止 Worker 写入不属于当前 Action 的 outcome 路径；只能写入当前"
-            " invocation 绑定的私有业务产物。"
+            "无法确认写入范围仅限当前子任务的私有结果文件，已阻止写入。"
+            "请核对指定路径，用文件工具单独写入。建目录和读回校验应分开调用。"
+        ),
+        "NATIVE_ACTIVE_ACTION_UNAVAILABLE": (
+            "无法确认当前项目的执行任务，已停止写入。请核对宿主会话与命令的项目根目录"
+            "是否一致，并检查原会话状态。不要手工补写结果或重复启动子任务。"
         ),
         "NATIVE_RECORD_ARGUMENTS_MISSING": (
             "已阻止 Worker 回写命令：请原样使用当前 Action 的 record-worker-outcome "

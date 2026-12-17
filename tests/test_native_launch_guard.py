@@ -473,11 +473,48 @@ def test_native_prompt_requires_worker_to_read_bound_prompt_artifact() -> None:
     assert "private ok=>reply=completed;plain;no JSON" in prompt
     assert "private fail=>reply=full outcome JSON;exact" in prompt
     lines = prompt.splitlines()
-    assert "outcome_path:{worker_id,status,payload,summary} private;no_native_result" in lines
+    outcome = "outcome_path:{worker_id,status,payload,summary} private;no_native_result"
+    assert outcome in lines
     assert "private_schema=object;payload_nested;no bare payload" in lines
+    assert lines[lines.index(outcome) + 1] == "via Write/apply_patch"
     assert "private ok=>reply=completed;plain;no JSON" in lines
     assert "private fail=>reply=full outcome JSON;exact" in lines
     assert lines[-1].startswith("{")
+
+
+@pytest.mark.parametrize("extra", ["mkdir", "readback"])
+def test_worker_gets_single_write_guidance_for_ambiguous_shell(extra: str) -> None:
+    from auto_engineering.host.native_launch_guard import (
+        NativeLaunchGuardError,
+        guard_system_message,
+        validate_native_tool_call,
+    )
+
+    worker = _worker_template()
+    target = Path(str(worker["outcome_path"]))
+    write = f"cat > {target} <<'EOF'\n{{}}\nEOF\n"
+    command = (
+        f"mkdir -p {target.parent} && {write}" if extra == "mkdir"
+        else write + f"""python3 -c "import json; json.load(open('{target}'))" """
+    )
+    with pytest.raises(NativeLaunchGuardError, match="NATIVE_WORKER_OUTCOME_PATH_MISMATCH") as exc:
+        validate_native_tool_call(
+            platform="claude-code", tool_name="Bash", tool_input={"command": command},
+            workers=[worker], project_root=Path("/tmp/project"), worker_context=True,
+        )
+    guidance = guard_system_message(exc.value.code)
+    assert "单独写入" in guidance and "分开调用" in guidance
+    validate_native_tool_call(
+        platform="claude-code", tool_name="Write", tool_input={"file_path": str(target)},
+        workers=[worker], project_root=Path("/tmp/project"), worker_context=True,
+    )
+
+
+def test_unavailable_action_does_not_suggest_retrying_a_write() -> None:
+    from auto_engineering.host.native_launch_guard import guard_system_message
+
+    message = guard_system_message("NATIVE_ACTIVE_ACTION_UNAVAILABLE")
+    assert "项目根目录" in message and "停止写入" in message
 
 
 def test_coordinator_must_not_read_worker_prompt_artifact() -> None:

@@ -66,6 +66,7 @@ def native_worker_launch_prompt(
         "AUTO_ENGINEERING_NATIVE_WORKER_LAUNCH_V1\n"
         "VERBATIM=1;NO_EXTRA\n"
         "outcome_path:{worker_id,status,payload,summary} private;no_native_result\n"
+        "via Write/apply_patch\n"
         "private_schema=object;payload_nested;no bare payload\n"
         "stage_fields_only;no_expected_fields\n"
         "status=completed|failed|cancelled|timed_out;aliases host\n"
