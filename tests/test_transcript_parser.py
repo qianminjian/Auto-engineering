@@ -14,6 +14,18 @@ from auto_engineering.metrics.transcript_parser import (
 )
 
 
+def test_claude_usage_follows_config_directory(tmp_path, monkeypatch):
+    config = tmp_path / "app"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
+    transcript = config / "projects" / _encode_cwd(str(tmp_path.resolve())) / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({
+        "type": "assistant",
+        "message": {"id": "response", "usage": {"input_tokens": 31, "output_tokens": 4}},
+    }) + "\n")
+    assert SessionTranscriptParser(tmp_path).collect()["input_tokens"] == 31
+
+
 class TestEncodeCwd:
     def test_encode_simple_path(self):
         result = _encode_cwd("/Users/test/project")

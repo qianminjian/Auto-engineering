@@ -49,7 +49,9 @@ class SessionTranscriptParser:
     def __init__(self, project_root: str | Path) -> None:
         self._project_root = Path(project_root).resolve()
         self._encoded_cwd = _encode_cwd(str(self._project_root))
-        self._session_dir = _CC_PROJECTS_DIR / self._encoded_cwd
+        config = os.environ.get("CLAUDE_CONFIG_DIR")
+        projects = Path(config).expanduser().resolve() / "projects" if config else _CC_PROJECTS_DIR
+        self._session_dir = projects / self._encoded_cwd
         self._offset: int = 0  # byte offset in the main session file
         self._message_usage: dict[tuple[str, str], tuple[int, int, int, int]] = {}
         self._current_session_file: Path | None = None

@@ -83,6 +83,17 @@ def test_codex_parser_aggregates_parent_and_children_and_ignores_unrelated(
     )
 
 
+def test_codex_usage_follows_app_home_unless_explicit(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "app"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    path = home / "sessions" / "rollout-parent.jsonl"
+    _append(path, _meta(thread_id="parent", cwd=tmp_path.resolve()))
+    _append(path, _usage(100, 20, 10))
+    assert CodexSessionTranscriptParser(tmp_path, thread_id="parent").collect()["input_tokens"] == 80
+    explicit = CodexSessionTranscriptParser(tmp_path, thread_id="parent", sessions_root=tmp_path / "other")
+    assert explicit.collect()["input_tokens"] == 0
+
+
 def test_codex_parser_is_defined_in_its_host_specific_module() -> None:
     assert CodexSessionTranscriptParser.__module__ == (
         "auto_engineering.metrics.codex_transcript_parser"

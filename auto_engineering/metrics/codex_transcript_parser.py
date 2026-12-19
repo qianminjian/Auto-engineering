@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,10 +20,13 @@ class CodexSessionTranscriptParser:
         project_root: str | Path,
         *,
         thread_id: str,
-        sessions_root: Path = _CODEX_SESSIONS_DIR,
+        sessions_root: Path | None = None,
     ) -> None:
         self._project_root = Path(project_root).resolve()
         self._thread_id = thread_id
+        if sessions_root is None:
+            home = os.environ.get("CODEX_HOME")
+            sessions_root = Path(home) / "sessions" if home else _CODEX_SESSIONS_DIR
         self._sessions_root = sessions_root.expanduser().resolve()
         self._main_file: Path | None = None
         self._file_totals: dict[str, tuple[int, int, int, int]] = {}
