@@ -180,8 +180,16 @@ def test_bounded_resume_reuses_the_same_codex_session_and_original_prompt() -> N
 
     assert resume_codex_command(command, "codex-session-2") == [
         "/usr/bin/codex", "--config", "sandbox_workspace_write.network_access=true",
-        "exec", "resume", "codex-session-2", "--json", "--sandbox",
-        "workspace-write", "-C", "/tmp/project", "continue the active loop action",
+        "exec", "--sandbox", "workspace-write", "-C", "/tmp/project",
+        "resume", "codex-session-2", "--json", "continue the active loop action",
+    ]
+
+
+def test_resume_keeps_exec_only_options_before_subcommand() -> None:
+    options = ["--sandbox=workspace-write", "--add-dir", "/tmp/cache one", "--add-dir=/tmp/cache2"]
+    command = ["codex", "exec", "--json", *options, "--", "--sandbox"]
+    assert resume_codex_command(command, "session") == [
+        "codex", "exec", *options, "resume", "session", "--json", "--", "--sandbox",
     ]
 
 

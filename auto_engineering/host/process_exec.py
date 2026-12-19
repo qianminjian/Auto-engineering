@@ -32,7 +32,27 @@ def resume_codex_command(command: list[str], session_id: str) -> list[str]:
     position = exec_positions[0]
     if position + 1 < len(command) and command[position + 1] == "resume":
         raise ValueError("HOST_RESUME_COMMAND_INVALID")
-    return [*command[:position + 1], "resume", session_id, *command[position + 1:]]
+    # Codex 只在 exec 层解析沙箱和目录选项，放在 resume 后会在读取会话前退出。
+    parent = command[:position + 1]
+    child = []
+    index = position + 1
+    while index < len(command):
+        value = command[index]
+        if value == "--":
+            child.extend(command[index:])
+            break
+        option, equals, _ = value.partition("=")
+        if option in {"--sandbox", "-s", "--cd", "-C", "--add-dir", "--color"}:
+            parent.append(value)
+            if not equals:
+                index += 1
+                if index >= len(command):
+                    raise ValueError("HOST_RESUME_COMMAND_INVALID")
+                parent.append(command[index])
+        else:
+            child.append(value)
+        index += 1
+    return [*parent, "resume", session_id, *child]
 
 
 def _write_identity(path: Path, child: subprocess.Popen[bytes]) -> str | None:
