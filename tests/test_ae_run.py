@@ -710,8 +710,14 @@ def test_required_build_id_rejects_source_runner_before_creating_state(
     assert not (tmp_path / ".ae-state").exists()
 
 
+@pytest.mark.parametrize(("detail", "reason"), [
+    ("Permission denied", "访问受限"),
+    ("Operation not permitted", "访问受限"),
+    ("No space left on device", "磁盘空间不足"),
+    ("unexpected", "原因未识别"),
+])
 def test_required_build_id_reports_uv_preflight_failure_as_runtime_failure(
-    tmp_path: Path,
+    tmp_path: Path, detail: str, reason: str,
 ) -> None:
     launcher = _copy_launcher(tmp_path)
     plugin = tmp_path / "plugin"
@@ -731,6 +737,7 @@ def test_required_build_id_reports_uv_preflight_failure_as_runtime_failure(
         '  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"\n'
         '  exit 0\n'
         "fi\n"
+        f"echo 'private-marker {detail}' >&2\n"
         "exit 17\n",
         encoding="utf-8",
     )
@@ -747,6 +754,8 @@ def test_required_build_id_reports_uv_preflight_failure_as_runtime_failure(
 
     assert result.returncode == 75
     assert "AE_RUNTIME_BOOTSTRAP_FAILED" in result.stderr
+    assert reason in result.stderr and "17" in result.stderr
+    assert "private-marker" not in result.stderr + result.stdout
     assert "AE_BUILD_IDENTITY_MISMATCH" not in result.stderr
 
 

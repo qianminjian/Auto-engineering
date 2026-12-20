@@ -260,12 +260,28 @@ if command -v uv >/dev/null 2>&1; then
     if [ -n "${AE_REQUIRED_BUILD_ID:-}" ]; then
         # 先确认运行时能启动，再比较它报告的身份。uv 构建/缓存故障不能
         # 伪装为 Build 错配，否则真实宿主会在错误方向上反复重装插件。
-        observed_build_info=$(uv run --frozen --no-dev --project "$PLUGIN_ROOT" \
-            ae build-info --format json 2>/dev/null)
+        # 仅将标准输出交给身份解析。错误原文可能含私有路径，只输出固定分类。
+        classify_probe_error() {
+            case "$1" in
+                *"Permission denied"*|*"Operation not permitted"*) reason="访问受限" ;;
+                *"No space left on device"*) reason="磁盘空间不足" ;;
+                *) reason="原因未识别" ;;
+            esac
+        }
+        observed_build_info=$(
+            exec 3>&1
+            probe_error=$(uv run --frozen --no-dev --project "$PLUGIN_ROOT" \
+                ae build-info --format json 2>&1 1>&3)
+            probe_status=$?
+            if [ "$probe_status" -ne 0 ]; then
+                classify_probe_error "$probe_error"
+                printf 'AE_RUNTIME_BOOTSTRAP_FAILED: 无法启动插件运行时完成版本预检（%s，退出码 %s）\n' \
+                    "$reason" "$probe_status" >&2
+            fi
+            exit "$probe_status"
+        )
         identity_probe_status=$?
         if [ "$identity_probe_status" -ne 0 ]; then
-            printf '%s\n' \
-                "AE_RUNTIME_BOOTSTRAP_FAILED: 无法启动插件运行时完成版本预检" >&2
             exit 75
         fi
         observed_build_id=$(printf '%s\n' "$observed_build_info" | \
