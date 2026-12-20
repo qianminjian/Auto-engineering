@@ -7,7 +7,7 @@ import os
 import socket
 import subprocess
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 import pytest
 
@@ -62,6 +62,8 @@ def test_control_request_accepts_one_json_object() -> None:
 
 
 class _Child:
+    stdin: BinaryIO | None = None
+
     def __init__(
         self,
         returncode: int | None = None,
@@ -100,6 +102,32 @@ class _Child:
         if self.kill_error is not None:
             raise self.kill_error
         self.returncode = -9
+
+
+def test_claude_recovery_stream_preserves_prompt_and_only_changes_first_attempt() -> None:
+    command = ["claude", "--session-id", "new", "-p", "--output-format", "stream-json",
+               "/auto-engineering:dev-loop 测试\n第二行"]
+    argv, data = process_exec._claude_stream_command(command)
+    assert argv == [*command[:-1], "--input-format", "stream-json"]
+    assert json.loads(data)["message"]["content"] == command[-1]
+    assert data.count(b"\n") == 1
+    for other in (["codex", "exec"], ["claude", "--resume", *command[2:]], command[:-1]):
+        assert process_exec._claude_stream_command(other) == (other, b"")
+
+
+@pytest.mark.parametrize("case", ["success", "closed", "timeout"])
+def test_claude_interrupt_waits_for_receipt_or_falls_back(case: str) -> None:
+    child = _Child(wait_failures=(subprocess.TimeoutExpired("claude", 1),) if case == "timeout" else ())
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        child.stdin = writer
+        if case == "closed":
+            reader.close()
+        assert process_exec._stop_child(cast(subprocess.Popen[bytes], child))
+        if case != "closed":
+            writer.close()
+            assert json.loads(reader.read())["request"] == {"subtype": "interrupt"}
+        assert len(child.signals) == (0 if case == "success" else 1)
 
 
 def test_stop_child_returns_when_child_is_already_exited() -> None:

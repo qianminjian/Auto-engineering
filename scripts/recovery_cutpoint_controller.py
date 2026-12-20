@@ -235,8 +235,11 @@ def _main() -> int:
     with stdout_path.open("x", encoding="utf-8") as stdout_file, stderr_path.open(
         "x", encoding="utf-8"
     ) as stderr_file:
+        adapter_env = os.environ.copy()
+        if args.host == "claude-code":
+            adapter_env["AE_CLAUDE_RECOVERY_STREAM"] = "1"
         process = subprocess.Popen(
-            adapter_command, cwd=root, env=os.environ.copy(),
+            adapter_command, cwd=root, env=adapter_env,
             stdin=subprocess.DEVNULL, stdout=stdout_file, stderr=stderr_file,
             text=True,
         )

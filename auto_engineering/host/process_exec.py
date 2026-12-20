@@ -11,6 +11,7 @@ import socket
 import stat
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 
 from auto_engineering.host.control_channel import bind_control, open_control_socket
@@ -69,11 +70,43 @@ def _write_identity(path: Path, child: subprocess.Popen[bytes]) -> str | None:
     return identity
 
 
+def _claude_stream_command(command: list[str]) -> tuple[list[str], bytes]:
+    """仅转换受控恢复的首次 Claude 命令，原样传递末尾的插件提示。"""
+    if (
+        len(command) < 7 or Path(command[0]).name not in {"claude", "claude-code"}
+        or command[1] != "--session-id" or "-p" not in command
+        or "--input-format" in command or "--resume" in command
+        or not command[-1].startswith("/auto-engineering:dev-loop ")
+        or not any(command[i:i+2] == ["--output-format", "stream-json"] for i in range(len(command)))
+    ):
+        return command, b""
+    message = {"type": "user", "message": {"role": "user", "content": command[-1]}}
+    return [*command[:-1], "--input-format", "stream-json"], (
+        json.dumps(message, ensure_ascii=False) + "\n"
+    ).encode()
+
+
 def _stop_child(child: subprocess.Popen[bytes]) -> bool:
     """由真实父进程用 Popen 句柄终止并回收宿主子进程。"""
 
     if child.poll() is not None:
         return True
+    # 只有受控 Claude 尝试持有输入管道。给宿主一次写出原生费用回执的机会。
+    stream = getattr(child, "stdin", None)
+    if stream is not None and not stream.closed:
+        request = {"type": "control_request", "request_id": str(uuid.uuid4()),
+                   "request": {"subtype": "interrupt"}}
+        try:
+            data = (json.dumps(request) + "\n").encode()
+            if os.write(stream.fileno(), data) != len(data):
+                raise OSError("partial control request")
+            stream.close()
+            child.wait(timeout=1.5)
+            return True
+        except (OSError, subprocess.TimeoutExpired):
+            print("宿主未确认原生中断，改用进程终止", file=sys.stderr)
+        finally:
+            stream.close()
     try:
         child.send_signal(signal.SIGTERM)
     except ProcessLookupError:
@@ -272,7 +305,26 @@ def main(argv: list[str] | None = None) -> int:
         for name in _signal_names(sys.platform):
             signal.signal(getattr(signal, name), signal.SIG_IGN)
         try:
-            if _uses_posix_child_signal_reset(sys.platform):
+            if os.environ.pop("AE_CLAUDE_RECOVERY_STREAM", "") == "1" and sys.platform != "win32":
+                command, message = _claude_stream_command(args.command)
+            else:
+                command, message = args.command, b""
+            if message:
+                child = subprocess.Popen(
+                    command, stdin=subprocess.PIPE, bufsize=0,
+                    preexec_fn=_restore_child_signal_handlers,
+                )
+                assert child.stdin is not None
+                try:
+                    os.set_blocking(child.stdin.fileno(), False)
+                    if os.write(child.stdin.fileno(), message) != len(message):
+                        raise OSError("incomplete prompt")
+                except OSError:
+                    child.stdin.close()
+                    _stop_child(child)
+                    print("宿主启动提示未完整送达", file=sys.stderr)
+                    return 75
+            elif _uses_posix_child_signal_reset(sys.platform):
                 child = subprocess.Popen(
                     args.command,
                     preexec_fn=_restore_child_signal_handlers,
@@ -320,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if child is not None and child.poll() is None:
             _stop_child(child)
+        if child is not None and getattr(child, "stdin", None) is not None and child.stdin:
+            child.stdin.close()
         listener.close()
         args.control_socket.unlink(missing_ok=True)
 
