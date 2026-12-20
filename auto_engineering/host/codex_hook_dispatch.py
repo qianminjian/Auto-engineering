@@ -5,9 +5,39 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 from typing import TextIO
 
 from auto_engineering.host import HostPlatform
+from auto_engineering.host.host_run_lease import HostRunLease
+
+
+def _unattested_desktop_outcome(root: Path, lease: HostRunLease) -> bool:
+    """二次停止时只认同一租约、同代际的私有产物，绝不据此补造完成证据。"""
+    from auto_engineering.host.host_run_lease import HostRunLeaseError, HostRunLeaseStore
+    from auto_engineering.host.native_launch_messages import NativeLaunchGuardError
+    from auto_engineering.host.native_launch_runtime import active_native_workers
+    from auto_engineering.host.path_contract import worker_outcome_path
+
+    try:
+        workers = active_native_workers(project_root=root, platform=HostPlatform.CODEX)
+        if not workers or len(workers) != 1:
+            return False
+        worker = workers[0]
+        worker_id = worker.get("worker_id")
+        if not isinstance(worker_id, str) or not worker_id or worker.get("native_worker_handle") is not None:
+            return False
+        ref = worker_outcome_path(lease.action_message_id, worker_id, lease.execution_generation)
+        path = root.resolve() / ref
+        return (
+            worker.get("outcome_path") == ref
+            and path.resolve() == path
+            and path.is_file()
+            and HostRunLeaseStore(root).load() == lease
+        )
+    except (NativeLaunchGuardError, HostRunLeaseError, OSError, RuntimeError):
+        # 不能确认产物归属时保留原有停止保护。
+        return False
 
 
 def main(
@@ -194,6 +224,16 @@ def main(
                         stdout,
                         ensure_ascii=False,
                     )
+                    stdout.write("\n")
+                    return 0
+                if (
+                    payload.get("stop_hook_active") is True
+                    and os.environ.get("AE_HOST_ADAPTER_ACTIVE") != "1"
+                    and _unattested_desktop_outcome(event.project_root, lease)
+                ):
+                    json.dump({
+                        "systemMessage": "子任务产物已存在，但缺少宿主完成记录。已停止重复续跑，保留未完成任务。",
+                    }, stdout, ensure_ascii=False)
                     stdout.write("\n")
                     return 0
                 json.dump(

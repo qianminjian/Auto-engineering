@@ -1719,6 +1719,45 @@ def test_codex_hook_runs_from_windows_scripts_runtime_under_msys(
     )
 
 
+@pytest.mark.parametrize("case", ["missing", "first", "observed", "stale", "symlink", "adapter"])
+def test_repeated_desktop_stop_preserves_unattested_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from auto_engineering.host import native_launch_runtime
+    from auto_engineering.host.codex_hooks import main
+    from auto_engineering.host.path_contract import worker_outcome_path
+    from auto_engineering.host.runtime_driver import HostRunLease, HostRunLeaseStore
+
+    monkeypatch.delenv("AE_HOST_ADAPTER_ACTIVE", raising=False)
+    if case == "adapter":
+        monkeypatch.setenv("AE_HOST_ADAPTER_ACTIVE", "1")
+    store = HostRunLeaseStore(tmp_path)
+    store.save(HostRunLease("1.0", "thread", "action", "codex", "session", "build", "CONTINUE", True, False))
+    lease = store.load()
+    path = worker_outcome_path("action", "architect-0", 2 if case == "stale" else 1)
+    outcome = tmp_path / path
+    outcome.parent.mkdir(parents=True)
+    if case == "symlink":
+        outcome.symlink_to(store.path)
+    else:
+        outcome.write_text("{}")
+    worker = {"worker_id": "architect-0", "outcome_path": path,
+              "native_worker_handle": "existing" if case == "observed" else None}
+    monkeypatch.setattr(native_launch_runtime, "active_native_workers", lambda **kwargs: [worker])
+    output = StringIO()
+    assert main(StringIO(json.dumps({
+        "hook_event_name": "Stop", "cwd": str(tmp_path), "session_id": "session",
+        "stop_hook_active": case != "first",
+    })), output) == 0
+    response = json.loads(output.getvalue())
+    if case == "missing":
+        assert "decision" not in response
+        assert "未完成" in response["systemMessage"]
+    else:
+        assert response["decision"] == "block"
+    assert store.load() == lease
+
+
 def test_stop_hook_blocks_same_session_with_continue_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
