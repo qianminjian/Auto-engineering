@@ -331,3 +331,5 @@ T1630 新独立 Git 根 `loop-t1630-codex-recovery` 固定设计 SHA `931333cbfd
 2026-12-20 T1699 Claude 受控恢复首次进程支持原生中断，1.5 秒内未确认回退原有终止流程。两个真实小样本均返回费用字段，带生成用量样本已核实。相关 62 项通过、5 项跳过，check-gate 34 项及 Ruff/mypy 通过。3fa9b298 两宿主结构预检均通过；新版本仍须独立真跑。
 2026-12-20 T1700 进行中。旧 Codex 三个真实 Worker 最终仅回 completed，发现启动指令与 Action 正文矛盾。仅对 Codex 要求精确原始 JSON，保留 Claude 路径和目标身份校验。1ca62bbb Claude 恢复终态和中断原生费用已验证。
 2026-12-20 T1701 Codex 原生启动要求返回完整 JSON；当 SubagentStop 提供最后正文时，仅在唯一句柄和当前租约、代际、Worker 一致时保存原文及不可变回执。缺失或错配不视为原始证据。红绿测试，相关 296 项通过、1 跳过，Ruff、mypy 和 check-gate 34 项通过。待 GitHub 新包复核。
+2026-12-20 T1702 进行中。18672df4 CI 7/7，Claude 三项 product_sources_verified；Codex 真实子会话已返回 JSON，wait 仍仅有状态。仅在已验证的 completed observation 后，从同项目、父会话、唯一子路径、当前代际工具记录、私有结果完全一致的 task_complete 捕获原文；不创建观察、不改旧现场。
+2026-12-20 T1703 status-only 采集修复。先验证完成观察，再核对当前租约、唯一子会话、项目、代际路径和结果一致性；只保留原始 task_complete 文本。13 项新测试、相关 312 项、check-gate 34 项及 Ruff/mypy 通过。只读定位两个真实子会话，不修改已完成记录。18672df4 的 Codex 经同安装路径已从中断任务推进到下一阶段，整组未通过。

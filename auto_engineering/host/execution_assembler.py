@@ -397,6 +397,9 @@ class HostExecutionAssembler(ResultFinalizationMixin):
                 raise HostEvidenceValidationError((
                     f"WORKER_OBSERVATION_MISMATCH:{worker_id}",
                 ))
+            from auto_engineering.host.codex_rollout_result import capture_completed_rollout
+
+            capture_completed_rollout(self.project_root, record)
 
         if native_status_only:
             require_completed_observation()
