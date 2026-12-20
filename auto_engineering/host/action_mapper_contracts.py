@@ -48,6 +48,7 @@ def native_worker_launch_prompt(
     required_isolation_evidence: str,
     execution_generation: int,
     fencing_token: str,
+    require_native_json: bool = False,
 ) -> str:
     """生成不含 Worker 正文的有界原生启动合同。"""
 
@@ -62,6 +63,9 @@ def native_worker_launch_prompt(
         "may_spawn_workers": False,
         "required_isolation_evidence": required_isolation_evidence,
     }
+    success_reply = (
+        "full outcome JSON;exact" if require_native_json else "completed;plain;no JSON"
+    )
     return (
         "AUTO_ENGINEERING_NATIVE_WORKER_LAUNCH_V1\n"
         "VERBATIM=1;NO_EXTRA\n"
@@ -71,7 +75,7 @@ def native_worker_launch_prompt(
         "stage_fields_only;no_expected_fields\n"
         "status=completed|failed|cancelled|timed_out;aliases host\n"
         "no host fields/outcomes;read prompt_ref exactly\n"
-        "private ok=>reply=completed;plain;no JSON\n"
+        f"private ok=>reply={success_reply}\n"
         "private fail=>reply=full outcome JSON;exact\n"
         "host meta read-only;no generation/fence in outcome_path\n"
         + json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

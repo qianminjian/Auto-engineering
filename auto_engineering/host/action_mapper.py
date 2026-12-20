@@ -232,7 +232,7 @@ def map_host_action(
                     message_id, invocation.worker_id, execution_generation
                 ),
                 "native_launch_prompt": native_worker_launch_prompt(
-                    project_root=project_root,
+                    project_root=project_root, require_native_json=platform is HostPlatform.CODEX,
                     worker_id=invocation.worker_id,
                     prompt_ref=invocation.prompt_ref,
                     prompt_sha256=invocation.prompt_sha256,

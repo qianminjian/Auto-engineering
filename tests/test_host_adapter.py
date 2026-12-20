@@ -428,8 +428,12 @@ def test_adapter_materializes_strict_worker_evidence_templates(
         assert "no generation/fence in outcome_path" in launcher
         assert '必须 object {"outcomes":[...]}' not in launcher
         if platform_name == "CODEX":
+            assert "private ok=>reply=full outcome JSON;exact" in launcher
+            assert "reply=completed" not in launcher
             launch_contract = json.loads(launcher.splitlines()[-1])
             assert launch_contract["required_isolation_evidence"] == isolation
+        else:
+            assert "private ok=>reply=completed;plain;no JSON" in launcher
         launch_contract = json.loads(launcher.splitlines()[-1])
         assert launch_contract["may_drive_loop"] is False
         assert launch_contract["may_spawn_workers"] is False

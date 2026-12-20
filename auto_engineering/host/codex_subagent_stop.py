@@ -20,7 +20,9 @@ def capture_codex_subagent_stop(payload: Mapping[str, object]) -> str:
     ):
         return "Auto-Engineering Worker 终态观察未记录：Hook 身份字段缺失"
     from auto_engineering.host import HostPlatform
-    from auto_engineering.host.codex_hooks import _worker_for_target
+    from auto_engineering.host.codex_hooks import _worker_for_target, _write_native_bytes
+    from auto_engineering.host.codex_native_result import json_mapping
+    from auto_engineering.host.lease_lock import exclusive_file_lock
     from auto_engineering.host.native_launch_guard import (
         NativeLaunchGuardError,
         active_native_workers,
@@ -77,4 +79,23 @@ def capture_codex_subagent_stop(payload: Mapping[str, object]) -> str:
         native_worker_handle=agent_id,
     ):
         return "Auto-Engineering Worker 终态观察未记录：身份校验或持久化失败"
+    # wait 可能只回传状态。仅保存仍归当前租约、可唯一绑定的原始终态正文。
+    message = payload.get("last_assistant_message")
+    if lease is not None and isinstance(message, str) and message.strip():
+        try:
+            raw = message.encode("utf-8")
+            body = json_mapping(raw)
+            if (
+                body is not None
+                and body.get("worker_id") == worker.get("worker_id")
+                and body.get("status") == "completed"
+                and isinstance(body.get("payload"), Mapping)
+                and isinstance(body.get("summary"), str)
+            ):
+                store = HostRunLeaseStore(root)
+                with exclusive_file_lock(store.path):
+                    if store.load() != lease or not _write_native_bytes(root, worker, raw):
+                        return "子任务终态已记录，原始结果未能绑定，保留当前任务"
+        except (OSError, ValueError):
+            return "子任务终态已记录，原始结果保存失败，保留当前任务"
     return "Auto-Engineering Worker 终态观察已固化"

@@ -355,6 +355,39 @@ def test_codex_subagent_stop_persists_unique_terminal_observation(
     assert "终态观察已固化" in json.loads(output.getvalue())["systemMessage"]
 
 
+@pytest.mark.parametrize("case", ["valid", "wrong_worker", "wrong_session", "plain", "stale"])
+def test_subagent_stop_captures_only_bound_original_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from auto_engineering.host.action_mapper_contracts import worker_fencing_token
+    from auto_engineering.host.codex_subagent_stop import capture_codex_subagent_stop
+    from auto_engineering.host.runtime_driver import HostRunLease, HostRunLeaseStore
+
+    ref = _native_result_ref("action", "developer-0")
+    worker = {
+        "worker_id": "developer-0", "execution_generation": 1, "native_worker_handle": "agent",
+        "fencing_token": worker_fencing_token("action", "developer-0", 1), "native_result_path": ref,
+    }
+    HostRunLeaseStore(tmp_path).save(HostRunLease(
+        "1.0", "thread", "action", "codex", "session", "build", "CONTINUE", True, False,
+        execution_generation=2 if case == "stale" else 1,
+    ))
+    monkeypatch.setattr("auto_engineering.host.native_launch_guard.active_native_workers",
+                        lambda **_: [worker])
+    raw = '  {"worker_id":"developer-0", "status":"completed", "payload":{}, "summary":"成功"}\n'
+    capture_codex_subagent_stop({
+        "cwd": str(tmp_path), "agent_id": "agent",
+        "session_id": "other" if case == "wrong_session" else "session",
+        "last_assistant_message": "completed" if case == "plain" else
+        raw.replace("developer-0", "other") if case == "wrong_worker" else raw,
+    })
+    if case == "valid":
+        assert (tmp_path / ref).read_bytes() == raw.encode()
+        assert (tmp_path / (ref + ".capture.json")).is_file()
+    else:
+        assert not (tmp_path / ref).exists()
+
+
 def test_codex_subagent_stop_fails_closed_for_ambiguous_worker_or_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
