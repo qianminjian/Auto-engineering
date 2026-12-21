@@ -106,7 +106,9 @@ def _codex_hook_bindings(root: Path, expected_sessions: list[str]) -> None:
         raise L3HostOutputError("L3_CODEX_SESSION_BINDING_MISMATCH")
 
 
-def _codex_spawn_handles(raw: bytes) -> tuple[str, ...]:
+def _codex_spawn_handles(
+    raw: bytes, *, root: Path | None = None, wanted: set[str] | None = None,
+) -> tuple[str, ...]:
     """从原生 JSONL 逐个配对 spawn_agent 开始/完成事件。"""
 
     try:
@@ -115,10 +117,13 @@ def _codex_spawn_handles(raw: bytes) -> tuple[str, ...]:
         raise L3HostOutputError("L3_CODEX_SPAWN_INVALID") from exc
     pending: set[str] = set()
     handles: list[str] = []
+    parent: object = None
+    spawns: list[tuple[object, object, str]] = []
     for event in events:
         if not isinstance(event, dict):
             raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
         if event.get("type") == "thread.started":
+            parent = event.get("thread_id")
             if pending:
                 raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
             pending.clear()
@@ -146,8 +151,13 @@ def _codex_spawn_handles(raw: bytes) -> tuple[str, ...]:
                 raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
             pending.remove(item_id)
             handles.append(receivers[0])
+            spawns.append((parent, item.get("sender_thread_id"), receivers[0]))
     if pending or len(handles) != len(set(handles)):
         raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
+    if root is not None and wanted and set(handles) != wanted:
+        from scripts.codex_spawn_identity import resolve_handles
+
+        return resolve_handles(root, spawns, wanted)
     return tuple(handles)
 
 
@@ -276,7 +286,7 @@ def validate_worker_launch_provenance(
         for entry, wanted in zip(entries, groups, strict=True):
             source = _relative_output(roots[name], entry["path"])
             observed = (
-                _codex_spawn_handles(source.read_bytes())
+                _codex_spawn_handles(source.read_bytes(), root=roots[name], wanted=wanted)
                 if host == "codex" else _claude_agent_handles(
                     source.read_bytes(), known_handles=known_handles,
                 )

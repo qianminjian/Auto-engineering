@@ -78,6 +78,7 @@ def test_release_archive_freezes_l3_scenario_contract_and_fixed_designs(
     required = (
         "scripts/l3_core_scenarios.py",
         "scripts/l3_host_output.py",
+        "scripts/codex_spawn_identity.py",
         "scripts/l3_product_scenarios.py",
         "scripts/collect_l3_scenarios.py",
         "scripts/l3_scenario_binding.py",

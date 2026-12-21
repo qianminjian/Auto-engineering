@@ -41,6 +41,7 @@ REQUIRED_PATHS = (
     Path("scripts/l3_structure_rejection.py"),
     Path("scripts/l3_core_scenarios.py"),
     Path("scripts/l3_host_output.py"),
+    Path("scripts/codex_spawn_identity.py"),
     Path("scripts/l3_product_scenarios.py"),
     Path("scripts/collect_l3_scenarios.py"),
     Path("tests/fixtures/golden/l3_canary_design.md"),

@@ -333,3 +333,5 @@ T1630 新独立 Git 根 `loop-t1630-codex-recovery` 固定设计 SHA `931333cbfd
 2026-12-20 T1701 Codex 原生启动要求返回完整 JSON；当 SubagentStop 提供最后正文时，仅在唯一句柄和当前租约、代际、Worker 一致时保存原文及不可变回执。缺失或错配不视为原始证据。红绿测试，相关 296 项通过、1 跳过，Ruff、mypy 和 check-gate 34 项通过。待 GitHub 新包复核。
 2026-12-20 T1702 进行中。18672df4 CI 7/7，Claude 三项 product_sources_verified；Codex 真实子会话已返回 JSON，wait 仍仅有状态。仅在已验证的 completed observation 后，从同项目、父会话、唯一子路径、当前代际工具记录、私有结果完全一致的 task_complete 捕获原文；不创建观察、不改旧现场。
 2026-12-20 T1703 status-only 采集修复。先验证完成观察，再核对当前租约、唯一子会话、项目、代际路径和结果一致性；只保留原始 task_complete 文本。13 项新测试、相关 312 项、check-gate 34 项及 Ruff/mypy 通过。只读定位两个真实子会话，不修改已完成记录。18672df4 的 Codex 经同安装路径已从中断任务推进到下一阶段，整组未通过。
+2026-12-21 T1704 进行中。1e0ea359 CI 7/7，两宿主各场景运行完成。Codex 采集器比较 receiver_thread_ids 与 agent_path 时报错，需用唯一原生记录同时校验父子会话、项目、路径，不修改历史证据。
+2026-12-21 T1705 1e0ea359 独立 GitHub 归档 21d099cd5c68521d 六项运行使用修正后的采集器获得 dual_host_sources_verified，证据摘要 1da6acb4fa512d1396abff9478ddc1a652c4b16faa7c8e9eaa63c2556cdc56d4。44 项身份及场景、21 项打包、34 项 gate 通过。仅复核场景与安装来源，正式桌面验收、L4 另核。新采集器纳入打包，旧现场不得冒充新包。
