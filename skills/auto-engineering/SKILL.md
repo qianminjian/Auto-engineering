@@ -1,5 +1,6 @@
 ---
 name: auto-engineering
+disable-model-invocation: true
 description: >
   宿主无关的 Tick-Based Loop Engineering 调度协议
   （architect → developer → critic → verification）。

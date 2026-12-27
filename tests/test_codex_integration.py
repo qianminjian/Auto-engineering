@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from auto_engineering.host.host_run_lease import HostRunLease, HostRunLeaseStore
 from scripts.build_release import build_archive
 from tests.subprocess_env import build_test_subprocess_env
 
@@ -83,8 +84,15 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         timeout=30,
     )
     assert hook.returncode == 0, hook.stderr
-    assert (project / ".ae-state" / ".ae-runtime" / "bin" / "python").is_file()
-    assert "安全跳过" in json.loads(hook.stdout)["systemMessage"]
+    assert hook.stdout == hook.stderr == ""
+    assert not (project / ".ae-state").exists()
+    store = HostRunLeaseStore(project)
+    store.save(HostRunLease(
+        schema_version="1.0", thread_id="integration-thread",
+        action_message_id="integration-action", platform="codex",
+        host_session_id="integration-session", build_id="integration",
+        disposition="CONTINUE", continuation_required=True, yield_allowed=False,
+    ))
 
     blocked_hook = subprocess.run(
         [str(install_root / "hooks" / "codex-hook.sh"), "PreToolUse"],
@@ -103,6 +111,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         timeout=30,
     )
     assert blocked_hook.returncode == 0, blocked_hook.stderr
+    assert (project / ".ae-state" / ".ae-runtime" / "bin" / "python").is_file()
     blocked_payload = json.loads(blocked_hook.stdout)
     assert set(blocked_payload) == {"systemMessage", "hookSpecificOutput"}
     assert blocked_payload["hookSpecificOutput"] == {
@@ -115,7 +124,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
         [str(install_root / "hooks" / "codex-hook.sh"), "PreToolUse"],
         cwd=project,
         env=environment,
-        input="{not-json",
+        input=hook_payload,
         capture_output=True,
         text=True,
         check=False,
@@ -124,6 +133,7 @@ def test_codex_release_minimal_tick_chain(tmp_path: Path) -> None:
     assert malformed_hook.returncode == 2
     assert malformed_hook.stdout == ""
     assert "拒绝执行" in malformed_hook.stderr
+    store.clear()
 
     tick = subprocess.run(
         [

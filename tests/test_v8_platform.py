@@ -137,7 +137,7 @@ class TestV8_2_HookRegistrationSplitting:
         })
 
         result = subprocess.run(
-            [str(handler)],
+            [str(handler), "--check-tool"],
             input=payload,
             env=environ,
             capture_output=True,
@@ -160,7 +160,7 @@ class TestV8_2_HookRegistrationSplitting:
         })
 
         result = subprocess.run(
-            [str(handler)],
+            [str(handler), "--check-tool"],
             input="",
             env=environ,
             capture_output=True,
@@ -189,7 +189,7 @@ class TestV8_2_HookRegistrationSplitting:
         })
 
         result = subprocess.run(
-            [str(root / "hooks" / "pre-tool.sh")],
+            [str(root / "hooks" / "pre-tool.sh"), "--check-tool"],
             input=payload,
             env=environ,
             capture_output=True,
@@ -219,7 +219,7 @@ class TestV8_2_HookRegistrationSplitting:
         })
 
         result = subprocess.run(
-            [str(handler)],
+            [str(handler), "--check-tool"],
             input=payload,
             env=environ,
             capture_output=True,
@@ -272,7 +272,7 @@ class TestV8_2_HookRegistrationSplitting:
         })
 
         result = subprocess.run(
-            [str(root / "hooks" / "pre-tool.sh")],
+            [str(root / "hooks" / "pre-tool.sh"), "--check-tool"],
             input=payload,
             env=environ,
             capture_output=True,

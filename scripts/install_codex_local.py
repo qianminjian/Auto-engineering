@@ -450,6 +450,28 @@ def verify_codex_hook_wire_contract(
     }
     hook_environment = dict(environment)
     hook_environment["PLUGIN_ROOT"] = str(plugin_root)
+    from auto_engineering.host import HostPlatform
+    from auto_engineering.host.runtime_driver import (
+        HostRunLease,
+        HostRunLeaseStore,
+        host_session_id_from_environ,
+    )
+
+    hook_environment["CODEX_THREAD_ID"] = "local-install-hook-verification"
+    hook_environment["CODEX_SESSION_ID"] = "local-install-hook-verification"
+    HostRunLeaseStore(project_root).save(HostRunLease(
+        schema_version="1.0",
+        thread_id="local-install-hook-verification",
+        action_message_id="local-install-active-action",
+        platform=HostPlatform.CODEX.value,
+        host_session_id=host_session_id_from_environ(
+            HostPlatform.CODEX, hook_environment,
+        ) or "",
+        build_id="local-install-hook-verification",
+        disposition="CONTINUE",
+        continuation_required=True,
+        yield_allowed=False,
+    ))
     try:
         result = subprocess.run(
             _host_command([str(handler), "PreToolUse"]),
@@ -487,28 +509,6 @@ def verify_codex_hook_wire_contract(
     ) != "deny":
         raise RuntimeError("Codex Hook 未返回有效的 PreToolUse deny Wire 响应")
 
-    from auto_engineering.host import HostPlatform
-    from auto_engineering.host.runtime_driver import (
-        HostRunLease,
-        HostRunLeaseStore,
-        host_session_id_from_environ,
-    )
-
-    hook_environment["CODEX_THREAD_ID"] = "local-install-hook-verification"
-    hook_environment["CODEX_SESSION_ID"] = "local-install-hook-verification"
-    HostRunLeaseStore(project_root).save(HostRunLease(
-        schema_version="1.0",
-        thread_id="local-install-hook-verification",
-        action_message_id="local-install-active-action",
-        platform=HostPlatform.CODEX.value,
-        host_session_id=host_session_id_from_environ(
-            HostPlatform.CODEX, hook_environment,
-        ) or "",
-        build_id="local-install-hook-verification",
-        disposition="CONTINUE",
-        continuation_required=True,
-        yield_allowed=False,
-    ))
     stop_payload = {
         "hook_event_name": "Stop",
         "cwd": str(project_root),

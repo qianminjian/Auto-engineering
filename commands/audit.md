@@ -1,5 +1,6 @@
 ---
 name: audit
+disable-model-invocation: true
 description: 深度审计 — 架构/代码质量/工程化/协作/虚化度 5 维度扫描，含本项目参考项目对比
 ---
 

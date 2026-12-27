@@ -1,5 +1,6 @@
 ---
 name: dev-loop
+disable-model-invocation: true
 description: Auto-Engineering v5.8 宿主无关确定性会话 Tick-Based 开发循环
 ---
 

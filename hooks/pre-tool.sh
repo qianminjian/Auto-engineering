@@ -8,6 +8,13 @@
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "${0%/*}" && pwd -P)
+if [ "${1:-}" = --check-tool ]; then
+    # 独立检查命令只返回检查结果，不执行传入的工具。
+    shift
+else
+    scope_host=claude-code
+    . "$SCRIPT_DIR/scope.sh"
+fi
 PLUGIN_DIR=${PLUGIN_ROOT:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)}
 
 # Read tool input (Claude Code passes as $1 or stdin)
@@ -121,7 +128,8 @@ print(json.dumps(payload, ensure_ascii=False))
       echo '{"decision":"block","reason_code":"NATIVE_GUARD_INVALID","reason":"Auto-Engineering 原生安全校验输入无效，已阻止宿主调用"}'
       exit 0
     fi
-    if ! GUARD_OUTPUT=$(printf '%s' "$GUARD_INPUT" | "$RUNTIME_PYTHON" -m auto_engineering.host.native_launch_guard 2>/dev/null); then
+    # 项目 Python 只提供依赖，校验代码始终来自当前插件。
+    if ! GUARD_OUTPUT=$(printf '%s' "$GUARD_INPUT" | PYTHONSAFEPATH=1 PYTHONPATH="$PLUGIN_DIR" "$RUNTIME_PYTHON" -m auto_engineering.host.native_launch_guard 2>/dev/null); then
       echo '{"decision":"block","reason_code":"NATIVE_GUARD_INVALID","reason":"Auto-Engineering 原生安全校验执行失败，已阻止宿主调用"}'
       exit 0
     fi

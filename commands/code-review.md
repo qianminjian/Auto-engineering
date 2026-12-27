@@ -1,5 +1,6 @@
 ---
 name: code-review
+disable-model-invocation: true
 description: Create a GitHub PR with gate results, critic findings, and diff summary
 ---
 

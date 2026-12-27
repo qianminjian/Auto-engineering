@@ -1,5 +1,6 @@
 ---
 name: status
+disable-model-invocation: true
 description: 查看当前 dev-loop 进度与状态
 ---
 

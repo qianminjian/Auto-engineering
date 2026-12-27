@@ -296,6 +296,8 @@ def test_host_package_rejects_retired_runtime_surface(tmp_path: Path) -> None:
         "AGENTS.md",
         "skills/auto-engineering/SKILL.md",
         "hooks-codex.json",
+        "hooks/scope.sh",
+        "hooks/scope.py",
         "bin/ae-run",
         "scripts/ae-run",
     ):
@@ -332,6 +334,8 @@ def test_claude_release_rejects_missing_agent_result_hook(tmp_path: Path) -> Non
         ("CLAUDE.md", "rules"),
         ("commands/dev-loop.md", "ae-run"),
         ("hooks/pre-tool.sh", "#!/bin/sh\n"),
+        ("hooks/scope.sh", "#!/bin/sh\n"),
+        ("hooks/scope.py", ""),
         ("hooks/stop.sh", "#!/bin/sh\n"),
         ("hooks/post-tool.sh", "#!/bin/sh\n"),
         ("bin/ae-run", "#!/bin/sh\n"),
@@ -370,6 +374,8 @@ def test_host_package_rejects_retired_nested_plugin_surface(tmp_path: Path) -> N
         "AGENTS.md",
         "skills/auto-engineering/SKILL.md",
         "hooks-codex.json",
+        "hooks/scope.sh",
+        "hooks/scope.py",
         "bin/ae-run",
         "scripts/ae-run",
     ):
@@ -399,6 +405,8 @@ def test_host_package_rejects_retired_runtime_content_marker(tmp_path: Path) -> 
         "AGENTS.md",
         "skills/auto-engineering/SKILL.md",
         "hooks-codex.json",
+        "hooks/scope.sh",
+        "hooks/scope.py",
         "bin/ae-run",
         "scripts/ae-run",
     ):
@@ -428,6 +436,8 @@ def test_host_package_rejects_retired_nested_backend_import(tmp_path: Path) -> N
         "AGENTS.md",
         "skills/auto-engineering/SKILL.md",
         "hooks-codex.json",
+        "hooks/scope.sh",
+        "hooks/scope.py",
         "bin/ae-run",
         "scripts/ae-run",
     ):
@@ -457,6 +467,8 @@ def test_host_package_does_not_exclude_nested_same_named_checker(tmp_path: Path)
         "AGENTS.md",
         "skills/auto-engineering/SKILL.md",
         "hooks-codex.json",
+        "hooks/scope.sh",
+        "hooks/scope.py",
         "bin/ae-run",
         "scripts/ae-run",
     ):

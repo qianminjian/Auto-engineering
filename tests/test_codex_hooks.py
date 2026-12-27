@@ -1676,7 +1676,8 @@ def test_codex_hook_handler_reads_valid_json_from_stdin(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     assert result.stderr == ""
-    assert "安全跳过" in json.loads(result.stdout)["systemMessage"]
+    assert result.stdout == ""
+    assert not (tmp_path / ".ae-state").exists()
 
 
 def test_codex_hook_handler_safely_skips_invalid_json() -> None:
@@ -1693,9 +1694,7 @@ def test_codex_hook_handler_safely_skips_invalid_json() -> None:
     )
 
     assert result.returncode == 0
-    response = json.loads(result.stdout)
-    assert "systemMessage" in response
-    assert "安全跳过" in response["systemMessage"]
+    assert result.stdout == result.stderr == ""
 
 
 def test_codex_hook_runs_from_windows_scripts_runtime_under_msys(

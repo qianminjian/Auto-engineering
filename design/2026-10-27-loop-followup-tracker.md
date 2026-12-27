@@ -1,5 +1,7 @@
 # 2026-10-27 Loop 实施跟踪明细
 
+T1708 已实现，待真实宿主验收。见 [主动调用与项目隔离](T1708-hook-isolation.md)。隔离归档和相关回归 334 通过，1 项 doctor 环境检查跳过。Ruff、变更脚本 mypy、差异检查通过。尚未从 GitHub 更新本机插件，未验证真实桌面会话。
+
 此页从 `IMPLEMENTATION-TRACKER.md` 分出，以保持主入口不超过 180 行。Loop 是产品目标；Voice Clone 仅为测试场地。状态均为当时证据，不代表 L3/L4 已通过。
 
 | 优先级 | ID | 工作 | EARS 验收 | 状态 |
@@ -335,3 +337,5 @@ T1630 新独立 Git 根 `loop-t1630-codex-recovery` 固定设计 SHA `931333cbfd
 2026-12-20 T1703 status-only 采集修复。先验证完成观察，再核对当前租约、唯一子会话、项目、代际路径和结果一致性；只保留原始 task_complete 文本。13 项新测试、相关 312 项、check-gate 34 项及 Ruff/mypy 通过。只读定位两个真实子会话，不修改已完成记录。18672df4 的 Codex 经同安装路径已从中断任务推进到下一阶段，整组未通过。
 2026-12-21 T1704 进行中。1e0ea359 CI 7/7，两宿主各场景运行完成。Codex 采集器比较 receiver_thread_ids 与 agent_path 时报错，需用唯一原生记录同时校验父子会话、项目、路径，不修改历史证据。
 2026-12-21 T1705 1e0ea359 独立 GitHub 归档 21d099cd5c68521d 六项运行使用修正后的采集器获得 dual_host_sources_verified，证据摘要 1da6acb4fa512d1396abff9478ddc1a652c4b16faa7c8e9eaa63c2556cdc56d4。44 项身份及场景、21 项打包、34 项 gate 通过。仅复核场景与安装来源，正式桌面验收、L4 另核。新采集器纳入打包，旧现场不得冒充新包。
+2026-12-23 T1706 进行中。Claude 用户级插件在普通项目复用旧可编辑安装，旧 Release 被移走后 Read 被 NATIVE_GUARD_INVALID 拦截。三个无活动租约的缓存经官方启动器重建后 Read、pwd 放行，危险命令模拟仍阻断。固定 Claude Hook 模块加载来源，保留安全策略。
+2026-12-23 T1707 Claude PreToolUse、PostToolUse、Stop 的项目 Python 分支固定当前插件导入路径。两个反例先红后绿，相关 89 项通过、1 项跳过，Ruff、Shell 语法、check-gate 34 项通过。当前安装仍为 189518ed，未覆盖运行中插件。该版本远端 CI 7/7，Codex 恢复现场超时，未计正式验收。

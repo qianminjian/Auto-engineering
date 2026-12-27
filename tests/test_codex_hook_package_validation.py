@@ -20,6 +20,8 @@ def _minimal_codex_package(root: Path, hook_reference: str) -> None:
     )
     for relative in (
         "AGENTS.md",
+        "hooks/scope.sh",
+        "hooks/scope.py",
         "bin/ae-run",
         "scripts/ae-run",
     ):
