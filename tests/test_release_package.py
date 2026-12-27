@@ -246,6 +246,7 @@ def test_release_includes_install_acceptance_runner() -> None:
     assert Path("scripts/windows_host_cli_signature.ps1") in REQUIRED_PATHS
     assert Path("scripts/installation_registry.py") in REQUIRED_PATHS
     assert Path("scripts/collect_product_evidence.py") in REQUIRED_PATHS
+    assert Path("scripts/check_release_candidate.py") in REQUIRED_PATHS
     assert Path("scripts/generate_business_evidence.py") in REQUIRED_PATHS
     assert Path("scripts/business_gate_contract.py") in REQUIRED_PATHS
     assert Path("scripts/event_store_paths.py") in REQUIRED_PATHS

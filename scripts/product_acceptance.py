@@ -2536,16 +2536,59 @@ def _parse_project_roots(values: list[str]) -> dict[str, Path]:
     return roots
 
 
+def verify_candidate_sources(
+    archive: Path, manifests: list[Path], *, version: str, build_id: str, archive_sha256: str,
+) -> dict[str, Any]:
+    """分别核对冻结归档与双宿主现场，不签发 L3/L4 放行结论。"""
+    from scripts.check_release_candidate import (
+        ReleaseCandidateError,
+        _archive_sha256,
+        verify_release_candidate,
+    )
+    from scripts.l3_product_scenarios import (
+        L3ProductSourceError,
+        _read_l3_manifest,
+        validate_dual_host_l3_sources,
+    )
+
+    try:
+        candidate = verify_release_candidate(
+            archive, version=version, expected_build_id=build_id,
+            expected_archive_sha256=archive_sha256,
+        )
+        records = [_read_l3_manifest(path) for path in manifests]
+        for record in records:
+            if record.get("schema_version") != "1.4":
+                raise ProductAcceptanceError("L3_MANIFEST_VERSION_INVALID")
+            if (
+                record.get("build_id") != candidate["build_id"]
+                or record.get("archive_sha256") != candidate["archive_sha256"]
+            ):
+                raise ProductAcceptanceError("L3_CANDIDATE_MISMATCH")
+        result = validate_dual_host_l3_sources(records, archive=archive)
+        if _archive_sha256(archive) != candidate["archive_sha256"]:
+            raise ProductAcceptanceError("RELEASE_CANDIDATE_CHANGED_DURING_CHECK")
+    except (ReleaseCandidateError, L3ProductSourceError) as exc:
+        raise ProductAcceptanceError(str(exc)) from exc
+    return {**result, "version": candidate["version"]}
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evidence", type=Path, required=True, action="append")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--evidence", type=Path, action="append")
+    inputs.add_argument("--l3-manifest", type=Path, action="append",
+                        help="双宿主 1.4 来源复核，每个宿主一份，不签发发布结论")
+    parser.add_argument("--version")
+    parser.add_argument("--expected-build-id")
+    parser.add_argument("--expected-archive-sha256")
     parser.add_argument(
         "--archive", type=Path, required=True,
         help="本次验收使用的候选 Release archive",
     )
-    parser.add_argument("--evidence-root", type=Path, default=Path.cwd())
+    parser.add_argument("--evidence-root", type=Path)
     parser.add_argument(
-        "--project-root", action="append", required=True, metavar="HOST=PATH",
+        "--project-root", action="append", metavar="HOST=PATH",
         help="真实宿主项目根映射，例如 codex=/tmp/project；双宿主各传一次",
     )
     parser.add_argument(
@@ -2555,10 +2598,28 @@ def main() -> int:
     parser.add_argument(
         "--max-claude-cost-usd",
         type=float,
-        default=DEFAULT_CLAUDE_COST_LIMIT_USD,
         help="本次验收声明的 Claude 成本上限；默认保持 2.0 美元兼容策略",
     )
     args = parser.parse_args()
+    identity = (args.version, args.expected_build_id, args.expected_archive_sha256)
+    if args.l3_manifest:
+        if len(args.l3_manifest) != 2 or not all(identity):
+            parser.error("双宿主复核需要两份清单、版本、构建编号和归档摘要")
+        if (args.project_root or args.canary_root or args.evidence_root
+                or args.max_claude_cost_usd is not None):
+            parser.error("双宿主来源复核不能混用旧版验收参数")
+        sources = verify_candidate_sources(
+            args.archive, args.l3_manifest, version=args.version,
+            build_id=args.expected_build_id, archive_sha256=args.expected_archive_sha256,
+        )
+        print(json.dumps(sources, ensure_ascii=False, sort_keys=True))
+        return 0
+    if not args.project_root or any(value is not None for value in identity):
+        parser.error("旧版验收需要项目根目录，不能混用新版候选参数")
+    if args.max_claude_cost_usd is None:
+        args.max_claude_cost_usd = DEFAULT_CLAUDE_COST_LIMIT_USD
+    if args.evidence_root is None:
+        args.evidence_root = Path.cwd()
     payloads = []
     for path in args.evidence:
         try:

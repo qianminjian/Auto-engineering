@@ -32,6 +32,7 @@ REQUIRED_PATHS = (
     Path("scripts/windows_host_cli_signature.ps1"),
     Path("scripts/installation_registry.py"),
     Path("scripts/product_acceptance.py"),
+    Path("scripts/check_release_candidate.py"),
     Path("scripts/collect_product_evidence.py"),
     Path("scripts/generate_business_evidence.py"),
     Path("scripts/business_gate_contract.py"),
