@@ -49,6 +49,24 @@ def _observed(item: dict, *, archive: Path) -> dict:
             "build_id": item["build_id"], "archive_sha256": item["archive_sha256"]}
 
 
+def test_extracted_candidate_checker_without_editable_install(
+    archive: Path, tmp_path: Path,
+) -> None:
+    install = tmp_path / "installed"
+    with tarfile.open(archive) as package:
+        package.extractall(install, filter="data")
+    info = json.loads((install / "build-info.json").read_text())
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(install / "scripts/check_release_candidate.py"),
+         "--archive", str(archive), "--version", info["version"]],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["build_id"] == info["build_id"]
+    assert report["archive_sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+
+
 def test_extracted_cli_rechecks_raw_scenarios_without_checkout(
     args: list[str], tmp_path: Path,
 ) -> None:

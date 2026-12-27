@@ -6,7 +6,12 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
+
+if not __package__:
+    # 独立解包后直接运行时，从该脚本所在归档加载同版本的验收模块。
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.product_acceptance import ProductAcceptanceError, _read_candidate_build_info
 
