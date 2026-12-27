@@ -8,6 +8,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from auto_engineering.build_identity import current_build_identity
+
 _RUN_ID = re.compile(r"[0-9a-f]{32}\Z")
 
 
@@ -38,8 +40,10 @@ class CodexAdapterSessionBindingStore:
         self._validate_path(parent)
         parent.mkdir(parents=True, exist_ok=True)
         self._validate_path(parent)
+        build_id = current_build_identity()
         payload = {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
+            "build_id": build_id,
             "project_root": str(self.project_root),
             "adapter_run_id": self.adapter_run_id,
             "session_id": session_id,
@@ -57,7 +61,7 @@ class CodexAdapterSessionBindingStore:
             try:
                 os.link(temporary, self.path)
             except FileExistsError:
-                if self.load() != session_id:
+                if self.load(expected_build_id=build_id) != session_id:
                     raise CodexSessionBindingError(
                         "SESSION_BINDING_CONFLICT: 本次运行已绑定其他会话"
                     ) from None
@@ -68,7 +72,8 @@ class CodexAdapterSessionBindingStore:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def load(self) -> str:
+    def load(self, *, expected_build_id: str | None = None) -> str:
+        """历史查询兼容 1.0；候选验收和重复绑定必须匹配启动时的构建。"""
         self._validate_path(self.path.parent)
         try:
             payload = json.loads(self.path.read_text(encoding="utf-8"))
@@ -82,7 +87,7 @@ class CodexAdapterSessionBindingStore:
             ) from exc
         if (
             not isinstance(payload, dict)
-            or payload.get("schema_version") != "1.0"
+            or payload.get("schema_version") not in ("1.0", "1.1")
             or payload.get("project_root") != str(self.project_root)
             or payload.get("adapter_run_id") != self.adapter_run_id
             or not isinstance(payload.get("session_id"), str)
@@ -93,6 +98,15 @@ class CodexAdapterSessionBindingStore:
             raise CodexSessionBindingError(
                 "SESSION_BINDING_INVALID: 绑定身份与当前项目或运行不匹配"
             )
+        build = payload.get("build_id")
+        if payload["schema_version"] == "1.1" and (
+            not isinstance(build, str) or not build.strip()
+        ):
+            raise CodexSessionBindingError("SESSION_BINDING_INVALID: 缺少启动构建编号")
+        if expected_build_id is not None and (
+            payload["schema_version"] != "1.1" or build != expected_build_id
+        ):
+            raise CodexSessionBindingError("SESSION_BINDING_BUILD_MISMATCH: 启动构建不匹配")
         return payload["session_id"]
 
     def _validate_path(self, parent: Path) -> None:

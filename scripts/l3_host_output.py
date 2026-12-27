@@ -44,6 +44,18 @@ def _relative_output(root: Path, relative: str) -> Path:
     return source
 
 
+def _verified_output_bytes(source: Path, entry: dict[str, Any]) -> bytes:
+    """每次解析都校验本次读取的原文，避免两轮复核使用不同内容。"""
+    raw = source.read_bytes()
+    if (
+        not raw or isinstance(entry["bytes"], bool)
+        or entry["bytes"] != len(raw)
+        or entry["sha256"] != hashlib.sha256(raw).hexdigest()
+    ):
+        raise L3HostOutputError("L3_HOST_OUTPUT_DIGEST_MISMATCH")
+    return raw
+
+
 def _codex_jsonl(raw: bytes, *, completed: bool) -> tuple[str, ...]:
     try:
         lines = [json.loads(line) for line in raw.splitlines()]
@@ -51,21 +63,37 @@ def _codex_jsonl(raw: bytes, *, completed: bool) -> tuple[str, ...]:
         raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID") from exc
     if not lines or any(not isinstance(item, dict) for item in lines):
         raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-    segments: list[list[dict[str, Any]]] = []
     session_ids: list[str] = []
+    in_turn = False
+    last_type = None
     for event in lines:
-        if event.get("type") == "thread.started":
+        kind = event.get("type")
+        if not isinstance(kind, str) or not kind:
+            raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
+        if kind == "thread.started":
+            if session_ids and last_type != "turn.completed":
+                raise L3HostOutputError("L3_CODEX_OUTPUT_NOT_TERMINAL")
             session_id = event.get("thread_id")
-            if not isinstance(session_id, str) or not session_id or session_id in session_ids:
+            if not isinstance(session_id, str) or not session_id.strip() or session_id in session_ids:
                 raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
             session_ids.append(session_id)
-            segments.append([event])
+            last_type = kind
             continue
-        if not segments:
+        if not session_ids:
             raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-        segments[-1].append(event)
-        if event.get("type") != "turn.completed":
+        last_type = kind
+        if kind == "turn.started":
+            if in_turn:
+                raise L3HostOutputError("L3_CODEX_TURN_SEQUENCE_INVALID")
+            in_turn = True
             continue
+        if kind == "turn.failed":
+            raise L3HostOutputError("L3_CODEX_TURN_FAILED")
+        if kind != "turn.completed":
+            continue
+        if not in_turn:
+            raise L3HostOutputError("L3_CODEX_TURN_SEQUENCE_INVALID")
+        in_turn = False
         usage = event.get("usage")
         if not isinstance(usage, dict) or any(
             isinstance(usage.get(key), bool)
@@ -74,26 +102,24 @@ def _codex_jsonl(raw: bytes, *, completed: bool) -> tuple[str, ...]:
             for key in ("input_tokens", "output_tokens")
         ):
             raise L3HostOutputError("L3_CODEX_USAGE_MISSING")
-    if any(
-        sum(event.get("type") == "turn.started" for event in segment) < 1
-        for segment in segments
-    ):
-        raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-    if any(segment[-1].get("type") != "turn.completed" for segment in segments[:-1]):
-        raise L3HostOutputError("L3_CODEX_OUTPUT_NOT_TERMINAL")
-    if completed and segments[-1][-1].get("type") != "turn.completed":
+    # 仅受控恢复的第一次运行允许在末轮执行中断开。
+    if last_type != "turn.completed" and (completed or not in_turn):
         raise L3HostOutputError("L3_CODEX_OUTPUT_NOT_TERMINAL")
     return tuple(session_ids)
 
 
-def _codex_hook_bindings(root: Path, expected_sessions: list[str]) -> None:
+def _codex_hook_bindings(
+    root: Path, expected_sessions: list[str], expected_build_id: str,
+) -> None:
     parent = root / ".ae-state/host-runtime/codex-session-bindings"
     if parent.is_symlink() or not parent.is_dir():
         raise L3HostOutputError("L3_CODEX_SESSION_BINDING_MISSING")
     try:
         files = list(parent.glob("*.json"))
         observed = [
-            CodexAdapterSessionBindingStore(root, path.stem).load()
+            CodexAdapterSessionBindingStore(root, path.stem).load(
+                expected_build_id=expected_build_id,
+            )
             for path in files
         ]
     except (OSError, CodexSessionBindingError) as exc:
@@ -116,6 +142,7 @@ def _codex_spawn_handles(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise L3HostOutputError("L3_CODEX_SPAWN_INVALID") from exc
     pending: set[str] = set()
+    in_turn = False
     handles: list[str] = []
     parent: object = None
     spawns: list[tuple[object, object, str]] = []
@@ -124,9 +151,14 @@ def _codex_spawn_handles(
             raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
         if event.get("type") == "thread.started":
             parent = event.get("thread_id")
+            if pending or not isinstance(parent, str) or not parent.strip():
+                raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
+            in_turn = False
+            continue
+        if event.get("type") in ("turn.started", "turn.completed", "turn.failed"):
             if pending:
                 raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
-            pending.clear()
+            in_turn = event["type"] == "turn.started"
             continue
         item = event.get("item")
         if not isinstance(item, dict) or (
@@ -135,7 +167,11 @@ def _codex_spawn_handles(
         ):
             continue
         item_id = item.get("id")
-        if not isinstance(item_id, str) or not item_id:
+        if (
+            not in_turn or parent is None
+            or not isinstance(item_id, str) or not item_id
+            or ("sender_thread_id" in item and item["sender_thread_id"] != parent)
+        ):
             raise L3HostOutputError("L3_CODEX_SPAWN_INVALID")
         if event.get("type") == "item.started":
             if item_id in pending:
@@ -285,10 +321,11 @@ def validate_worker_launch_provenance(
         known_handles: frozenset[str] = frozenset()
         for entry, wanted in zip(entries, groups, strict=True):
             source = _relative_output(roots[name], entry["path"])
+            raw = _verified_output_bytes(source, entry)
             observed = (
-                _codex_spawn_handles(source.read_bytes(), root=roots[name], wanted=wanted)
+                _codex_spawn_handles(raw, root=roots[name], wanted=wanted)
                 if host == "codex" else _claude_agent_handles(
-                    source.read_bytes(), known_handles=known_handles,
+                    raw, known_handles=known_handles,
                 )
             )
             if len(observed) != len(wanted) or set(observed) != wanted:
@@ -329,6 +366,7 @@ def validate_l3_host_outputs(
     if host == "claude-code":
         fields.add("attempt_sha256")
     result: dict[str, list[dict[str, Any]]] = {}
+    verified_sessions: set[str] = set()
     for name in ("normal", "structure_rejection", "controlled_recovery"):
         root = roots[name].resolve()
         item = scenarios.get(name)
@@ -346,13 +384,7 @@ def validate_l3_host_outputs(
             if not isinstance(relative, str):
                 raise L3HostOutputError("L3_HOST_OUTPUT_CLAIM_INVALID")
             source = _relative_output(root, relative)
-            raw = source.read_bytes()
-            if (
-                not raw or isinstance(entry["bytes"], bool)
-                or entry["bytes"] != len(raw)
-                or entry["sha256"] != hashlib.sha256(raw).hexdigest()
-            ):
-                raise L3HostOutputError("L3_HOST_OUTPUT_DIGEST_MISMATCH")
+            raw = _verified_output_bytes(source, entry)
             expected_source = (
                 "codex-cli-jsonl" if host == "codex" else "claude-cli-stream"
             )
@@ -383,6 +415,9 @@ def validate_l3_host_outputs(
         if name == "controlled_recovery" and paths != chain["host_outputs"]:
             raise L3HostOutputError("L3_HOST_OUTPUT_RUN_CHAIN_MISMATCH")
         if host == "codex":
-            _codex_hook_bindings(root, codex_sessions)
+            _codex_hook_bindings(root, codex_sessions, expected_build_id)
+            if not verified_sessions.isdisjoint(codex_sessions):
+                raise L3HostOutputError("L3_CODEX_SESSION_REUSED")
+            verified_sessions.update(codex_sessions)
         result[name] = verified
     return result

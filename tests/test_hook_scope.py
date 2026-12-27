@@ -81,6 +81,76 @@ def test_only_owner_guarded_until_completion_and_after_resume(tmp_path: Path, pl
         assert read_event(session) == ""
 
 
+@pytest.mark.parametrize("origin", ["cwd", "pythonpath", "plugin_root"])
+@pytest.mark.parametrize("platform", ["codex", "claude-code"])
+def test_active_hook_loads_installed_code_only(
+    tmp_path: Path, plugin: Path, origin: str, platform: str,
+) -> None:
+    from auto_engineering.host.host_run_lease import HostRunLease, HostRunLeaseStore
+
+    project = tmp_path / "project"
+    runtime = project / ".ae-state/.ae-runtime/bin/python"
+    runtime.parent.mkdir(parents=True)
+    runtime.symlink_to(sys.executable)
+    stale = project if origin == "cwd" else tmp_path / "old-install"
+    package = stale / "auto_engineering"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("raise ImportError('stale package')")
+    env = {"PATH": "/usr/bin:/bin"}
+    if origin != "cwd":
+        env[origin.upper()] = str(stale)
+    HostRunLeaseStore(project).save(HostRunLease(
+        schema_version="1.0", thread_id="thread", action_message_id="action",
+        platform=platform, host_session_id="owner", build_id="build",
+        disposition="CONTINUE", continuation_required=True, yield_allowed=False,
+    ))
+    command = (
+        [str(plugin / "hooks/codex-hook.sh"), "PreToolUse"]
+        if platform == "codex" else [str(plugin / "hooks/pre-tool.sh")]
+    )
+    for session in ("ordinary", "owner"):
+        result = subprocess.run(
+            command,
+            cwd=project, env=env, text=True, capture_output=True, timeout=10,
+            input=json.dumps({
+                "hook_event_name": "PreToolUse", "cwd": str(project),
+                "session_id": session, "tool_name": "Bash",
+                "tool_input": {"command": "printf blocked > .ae-state/events.db"},
+            }),
+        )
+        assert result.returncode == 0, result.stderr
+        if session == "ordinary":
+            assert result.stdout == result.stderr == ""
+        elif platform == "claude-code":
+            response = json.loads(result.stdout)
+            assert response["decision"] == "block"
+            assert response.get("reason_code") != "NATIVE_GUARD_INVALID"
+        else:
+            assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert not (package / "__pycache__").exists()
+
+
+def test_codex_session_start_records_loaded_archive_build(tmp_path: Path, plugin: Path) -> None:
+    from auto_engineering.host.codex_session_binding import CodexAdapterSessionBindingStore
+
+    runtime = tmp_path / ".ae-state/.ae-runtime/bin/python"
+    runtime.parent.mkdir(parents=True)
+    runtime.symlink_to(sys.executable)
+    run = "a" * 32
+    result = subprocess.run(
+        [str(plugin / "hooks/codex-hook.sh"), "SessionStart"], cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "AE_HOST_ADAPTER_ACTIVE": "1",
+             "AE_HOST_ADAPTER_SESSION_RUN_ID": run},
+        input=json.dumps({"cwd": str(tmp_path), "session_id": "owner",
+                          "hook_event_name": "SessionStart", "build_id": "untrusted"}),
+        text=True, capture_output=True, check=True, timeout=10,
+    )
+    assert "已绑定" in result.stdout
+    record = CodexAdapterSessionBindingStore(tmp_path, run)
+    expected = json.loads((plugin / "build-info.json").read_text())["build_id"]
+    assert json.loads(record.path.read_text())["build_id"] == expected
+
+
 def test_late_worker_requires_matching_owner_report(tmp_path: Path) -> None:
     from auto_engineering.host.host_run_lease import HostRunLease
     from auto_engineering.host.stop_report import HostStopReport, HostStopReportStore

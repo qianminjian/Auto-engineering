@@ -17,7 +17,6 @@ esac
 SCRIPT_DIR=$(CDPATH= cd -- "${0%/*}" && pwd -P)
 scope_host=codex
 . "$SCRIPT_DIR/scope.sh"
-PLUGIN_DIR=${PLUGIN_ROOT:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)}
 RUNTIME_PYTHON=$("$PLUGIN_DIR/scripts/ae-run" --print-runtime-python 2>/dev/null) || RUNTIME_PYTHON=
 if [ -z "$RUNTIME_PYTHON" ]; then
     printf '%s\n' '{"systemMessage":"Auto-Engineering 项目运行时路径不可用，已安全跳过"}'

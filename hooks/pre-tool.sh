@@ -11,11 +11,11 @@ SCRIPT_DIR=$(CDPATH= cd -- "${0%/*}" && pwd -P)
 if [ "${1:-}" = --check-tool ]; then
     # 独立检查命令只返回检查结果，不执行传入的工具。
     shift
+    PLUGIN_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P) || exit 1
 else
     scope_host=claude-code
     . "$SCRIPT_DIR/scope.sh"
 fi
-PLUGIN_DIR=${PLUGIN_ROOT:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)}
 
 # Read tool input (Claude Code passes as $1 or stdin)
 TOOL_INPUT="${1:-${CLAUDE_TOOL_INPUT:-}}"

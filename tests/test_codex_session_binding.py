@@ -26,6 +26,33 @@ def test_session_binding_returns_the_actual_codex_session_for_this_run(
     assert store.load() == "codex-session-1"
 
 
+def test_repeated_start_cannot_replace_original_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = CodexAdapterSessionBindingStore(tmp_path, "3" * 32)
+    identity = "auto_engineering.host.codex_session_binding.current_build_identity"
+    monkeypatch.setattr(identity, lambda: "build-first")
+    store.bind("same-session")
+    original = store.path.read_bytes()
+    store.bind("same-session")
+    monkeypatch.setattr(identity, lambda: "build-second")
+    with pytest.raises(CodexSessionBindingError, match="SESSION_BINDING_BUILD_MISMATCH"):
+        store.bind("same-session")
+    assert store.path.read_bytes() == original
+    assert store.load(expected_build_id="build-first") == "same-session"
+
+
+def test_legacy_record_cannot_claim_a_build_by_adding_a_field(tmp_path: Path) -> None:
+    store = CodexAdapterSessionBindingStore(tmp_path, "4" * 32)
+    store.bind("session")
+    record = json.loads(store.path.read_text())
+    record["schema_version"] = "1.0"
+    store.path.write_text(json.dumps(record))
+    assert store.load() == "session"
+    with pytest.raises(CodexSessionBindingError, match="SESSION_BINDING_BUILD_MISMATCH"):
+        store.load(expected_build_id=record["build_id"])
+
+
 def test_session_binding_rejects_invalid_adapter_run_id(tmp_path: Path) -> None:
     with pytest.raises(CodexSessionBindingError, match="SESSION_BINDING_INVALID"):
         CodexAdapterSessionBindingStore(tmp_path, "not-a-random-run-id")

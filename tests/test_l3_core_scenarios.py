@@ -9,6 +9,7 @@ import tarfile
 import time
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -32,6 +33,7 @@ from scripts.l3_host_output import (
     L3HostOutputError,
     _claude_agent_handles,
     _codex_jsonl,
+    _codex_spawn_handles,
     validate_l3_host_outputs,
 )
 from scripts.l3_scenario_binding import event_stream_sha256
@@ -44,6 +46,35 @@ def _design(archive: Path, name: str) -> str:
         source = package.extractfile(f"tests/fixtures/golden/{name}")
         assert source is not None
         return source.read().decode("utf-8")
+
+
+@pytest.mark.parametrize("turns", [
+    ["started", "started", "completed"],
+    ["started", "completed", "completed"],
+    ["completed", "started", "completed"],
+    ["started", "failed", "started", "completed"],
+    ["started", "failed", "completed"],
+])
+def test_codex_rejects_broken_turn_sequence_even_with_final_usage(turns: list[str]) -> None:
+    events = [{"type": "thread.started", "thread_id": "session"}]
+    for name in turns:
+        event = {"type": f"turn.{name}"}
+        events.append(event)
+    raw = b"\n".join(json.dumps({
+        **item, "usage": {"input_tokens": 1, "output_tokens": 1},
+    }).encode() for item in events)
+    with pytest.raises(L3HostOutputError, match="L3_CODEX_"):
+        _codex_jsonl(raw, completed=True)
+
+
+def test_codex_accepts_multiple_turns_and_only_final_recovery_interruption() -> None:
+    first = _codex_output(completed=True)
+    second = first.split("\n", 1)[1]
+    assert _codex_jsonl((first + second).encode(), completed=True) == ("native-thread",)
+    interrupted = (first + '{"type":"turn.started"}\n').encode()
+    assert _codex_jsonl(interrupted, completed=False) == ("native-thread",)
+    with pytest.raises(L3HostOutputError, match="L3_CODEX_OUTPUT_NOT_TERMINAL"):
+        _codex_jsonl(interrupted, completed=True)
 
 
 def _codex_output(
@@ -119,6 +150,7 @@ def _recovery_interrupt(
 
 def _bundle(
     tmp_path: Path, *, omit_usage: tuple[str, str] | None = None,
+    rejection_session: str = "native-rejection",
 ) -> tuple[dict, Path]:
     archive_name, build_id = _create_loop_candidate(tmp_path)
     archive = Path(archive_name)
@@ -208,6 +240,9 @@ def _bundle(
             )
         paths = (["first.jsonl", "second.jsonl"] if name == "controlled_recovery"
                  else ["host-output.jsonl"])
+        sessions = (["native-first", "native-second"] if name == "controlled_recovery"
+                    else [rejection_session] if name == "structure_rejection"
+                    else ["native-thread"])
         if name != "controlled_recovery":
             handles = (
                 ("native-architect-action-architect-0",
@@ -216,13 +251,13 @@ def _bundle(
                 if name == "normal" else ()
             )
             (root / paths[0]).write_text(
-                _codex_output(completed=True, spawn_handles=handles),
+                _codex_output(completed=True, session_id=sessions[0], spawn_handles=handles),
                 encoding="utf-8",
             )
-        sessions = (["native-first", "native-second"]
-                    if name == "controlled_recovery" else ["native-thread"])
-        for index, session_id in enumerate(sessions):
-            CodexAdapterSessionBindingStore(root, f"{index + 1:032x}").bind(session_id)
+        with patch("auto_engineering.host.codex_session_binding.current_build_identity",
+                   return_value=build_id):
+            for index, session_id in enumerate(sessions):
+                CodexAdapterSessionBindingStore(root, f"{index + 1:032x}").bind(session_id)
         scenarios[name]["host_outputs"] = [{
             "path": path,
             "sha256": hashlib.sha256((root / path).read_bytes()).hexdigest(),
@@ -281,6 +316,59 @@ def test_core_bundle_rejects_action_after_terminal(tmp_path: Path) -> None:
             correlation_id=thread_id,
         )])
     with pytest.raises(L3CoreScenarioError, match="CANARY_EVENTS_AFTER_TERMINAL"):
+        validate_l3_core_scenarios(manifest, archive=archive)
+
+
+def test_spawn_sender_tracks_current_session_after_resume() -> None:
+    events = []
+    for session in ("first", "resumed"):
+        raw = _codex_output(
+            completed=True, session_id=session, spawn_handles=(f"{session}-child",),
+        )
+        for line in raw.splitlines():
+            event = json.loads(line)
+            if "item" in event:
+                event["item"]["sender_thread_id"] = session
+            events.append(json.dumps(event))
+    assert _codex_spawn_handles("\n".join(events).encode()) == ("first-child", "resumed-child")
+
+
+@pytest.mark.parametrize("position", [2, 3])
+def test_direct_worker_handle_cannot_override_wrong_sender(position: int) -> None:
+    events = [json.loads(line) for line in _codex_output(
+        completed=True, spawn_handles=("child",),
+    ).splitlines()]
+    events[position]["item"]["sender_thread_id"] = "unrelated-session"
+    raw = b"\n".join(json.dumps(event).encode() for event in events)
+    with pytest.raises(L3HostOutputError, match="L3_CODEX_SPAWN_INVALID"):
+        _codex_spawn_handles(raw, wanted={"child"})
+
+
+def test_codex_spawn_cannot_start_and_finish_in_different_turns() -> None:
+    events = _codex_output(completed=True, spawn_handles=("child",)).splitlines()
+    events[3:3] = [events[-1], events[1]]
+    raw = "\n".join(events).encode()
+    assert _codex_jsonl(raw, completed=True) == ("native-thread",)
+    with pytest.raises(L3HostOutputError, match="L3_CODEX_SPAWN_INVALID"):
+        _codex_spawn_handles(raw)
+
+
+def test_worker_verification_rejects_output_changed_after_usage_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts import l3_core_scenarios
+
+    manifest, archive = _bundle(tmp_path)
+    output = Path(manifest["scenarios"]["normal"]["root"]) / "host-output.jsonl"
+    original = l3_core_scenarios.validate_l3_host_outputs
+
+    def replace_after_check(*args, **kwargs):
+        result = original(*args, **kwargs)
+        output.write_bytes(output.read_bytes().replace(b'"input_tokens": 1', b'"input_tokens": 2'))
+        return result
+
+    monkeypatch.setattr(l3_core_scenarios, "validate_l3_host_outputs", replace_after_check)
+    with pytest.raises(L3CoreScenarioError, match="L3_HOST_OUTPUT_DIGEST_MISMATCH"):
         validate_l3_core_scenarios(manifest, archive=archive)
 
 
@@ -429,10 +517,45 @@ def test_core_bundle_accepts_bound_normal_auto_resume_sessions(tmp_path: Path) -
     item["host_outputs"][0].update({
         "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
     })
-    CodexAdapterSessionBindingStore(root, f"{3:032x}").bind("native-resume")
+    with patch("auto_engineering.host.codex_session_binding.current_build_identity",
+               return_value=manifest["build_id"]):
+        CodexAdapterSessionBindingStore(root, f"{3:032x}").bind("native-resume")
     assert validate_l3_core_scenarios(manifest, archive=archive)["status"] == (
         "core_scenarios_verified"
     )
+
+
+@pytest.mark.parametrize("session", ["native-thread", "native-first", "native-second"])
+def test_codex_rejects_reused_session_across_independently_bound_projects(
+    tmp_path: Path, session: str,
+) -> None:
+    manifest, _archive = _bundle(tmp_path, rejection_session=session)
+    roots = {name: Path(item["root"]) for name, item in manifest["scenarios"].items()}
+    with pytest.raises(L3HostOutputError, match="L3_CODEX_SESSION_REUSED"):
+        validate_l3_host_outputs(
+            manifest, roots=roots, expected_build_id=manifest["build_id"],
+        )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_codex_rejects_session_without_matching_hook_build(
+    tmp_path: Path, legacy: bool,
+) -> None:
+    manifest, _archive = _bundle(tmp_path)
+    roots = {name: Path(item["root"]) for name, item in manifest["scenarios"].items()}
+    store = CodexAdapterSessionBindingStore(roots["controlled_recovery"], f"{2:032x}")
+    payload = json.loads(store.path.read_text())
+    if legacy:
+        payload["schema_version"] = "1.0"
+        payload.pop("build_id", None)
+    else:
+        payload["build_id"] = "older-build"
+    store.path.write_text(json.dumps(payload))
+    assert store.load() == "native-second"
+    with pytest.raises(L3HostOutputError, match="L3_CODEX_SESSION_BINDING_INVALID"):
+        validate_l3_host_outputs(
+            manifest, roots=roots, expected_build_id=manifest["build_id"],
+        )
 
 
 def test_codex_host_output_rejects_mismatched_hook_session_binding(
