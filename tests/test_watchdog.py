@@ -332,6 +332,42 @@ def _write_lease(root: Path, *, platform: str = "claude-code") -> dict[str, obje
     return lease
 
 
+def test_codex_wait_requires_current_bound_pending_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_lease(tmp_path, platform="codex")
+    monkeypatch.setenv("AE_HOST_PLATFORM", "codex")
+    monkeypatch.setattr(watchdog.time, "time", lambda: 1000.0)
+    path = tmp_path / "host-runtime" / "worker-observations" / "pending.json"
+    path.parent.mkdir()
+    record = {
+        "observed_at": "1970-01-01T00:16:39+00:00",
+        "action_message_id": "action-watchdog", "worker_id": "developer-0",
+        "execution_generation": 2, "host_fencing_token": "a" * 64,
+        "fencing_token": worker_fencing_token("action-watchdog", "developer-0", 2),
+        "native_status": "wait_pending", "owner_known": True,
+        "native_worker_handle": "worker-1", "wait_attempt": 1,
+    }
+
+    def active() -> bool:
+        return watchdog._native_sync_wait_active(
+            state_root=tmp_path, attempt_started_epoch=500.0, max_idle=240.0,
+        )
+
+    assert not active()
+    for change in (
+        {"native_status": "running"}, {"owner_known": False}, {"wait_attempt": 0},
+        {"native_worker_handle": ""}, {"host_fencing_token": "b" * 64},
+        {"execution_generation": 1}, {"observed_at": "1970-01-01T00:10:00+00:00"},
+    ):
+        path.write_text(json.dumps({**record, **change}), encoding="utf-8")
+        assert not active()
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert active()
+    monkeypatch.setenv("AE_HOST_PLATFORM", "claude-code")
+    assert not active()
+
+
 def test_native_sync_wait_active_accepts_startup_grace_and_bound_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

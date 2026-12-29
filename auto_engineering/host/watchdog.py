@@ -200,7 +200,7 @@ def _native_sync_wait_active(
     attempt_started_epoch: float,
     max_idle: float,
 ) -> bool:
-    """只接受当前 lease 绑定且处于有效窗口的 native running 观察。"""
+    """只接受当前租约和有效时间窗口内的宿主等待记录。"""
 
     lease_path = state_root / "host-runtime" / "active-lease.json"
     try:
@@ -209,9 +209,12 @@ def _native_sync_wait_active(
         return False
     if (
         not isinstance(lease, dict)
-        or lease.get("platform") != "claude-code"
+        or lease.get("platform") not in ("claude-code", "codex")
         or lease.get("disposition") != "CONTINUE"
     ):
+        return False
+    codex = lease["platform"] == "codex"
+    if codex and os.environ.get("AE_HOST_PLATFORM") != "codex":
         return False
     action_message_id = lease.get("action_message_id")
     generation = lease.get("execution_generation", 1)
@@ -264,13 +267,24 @@ def _native_sync_wait_active(
                     observation["worker_id"],
                     generation,
                 )
-                and observation.get("native_status") == "running"
+                and observation.get("native_status") == ("wait_pending" if codex else "running")
+                and (not codex or _codex_wait_owned(observation))
                 and observed_epoch + 2.0 >= attempt_started_epoch
                 and observed_epoch <= now_epoch + 2.0
                 and now_epoch - observed_epoch <= max_observation_age
             ):
                 return True
     return False
+
+
+def _codex_wait_owned(observation: dict[str, object]) -> bool:
+    handle = observation.get("native_worker_handle")
+    attempt = observation.get("wait_attempt")
+    return (
+        observation.get("owner_known") is True
+        and isinstance(handle, str) and bool(handle.strip())
+        and type(attempt) is int and attempt > 0
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
