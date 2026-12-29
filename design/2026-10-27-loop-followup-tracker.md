@@ -1,5 +1,7 @@
 # 2026-10-27 Loop 实施跟踪明细
 
+T1719 本地通过。5858beaf 在 macOS 的 audit-line-count 报 watchdog.py 414 行。本机原命令复现，拆分原生等待判定后主文件 312 行、watchdog_wait.py 113 行，保留 400 行门禁和超时规则。80 个相关测试、Ruff、mypy、make check-gate 通过。586166bc852641e6 的 Claude Code 命令行三场景已联合校验，Codex 0.177.4 独立确认插件信任后观察到 wait_pending 与 native_wait_active=true。新构建须重新验收。
+
 T1716 本地回归通过。Codex 桌面仅在 spawn_agent 请求和返回的根任务路径完全匹配且无其他身份时登记启动，不能据此登记完成。
 T1717 本地回归通过。Claude 恢复提示移入标准输入时移除尾部 -- 分隔符，防止流式输入选项被当作提示。
 T1718 本地回归通过。Codex 正常开发首轮 600 秒总时限终止，次轮 632 秒时触发 240 秒空闲限制，当时宿主正在 wait 且已有 wait_pending。修复仅认可当前租约、代际、宿主、子任务和有效期匹配的等待记录，保留总时限。五个测试文件 194 通过，Ruff、mypy 和候选包 586166bc852641e6 校验通过。待从 GitHub 安装修复版重新验收。
