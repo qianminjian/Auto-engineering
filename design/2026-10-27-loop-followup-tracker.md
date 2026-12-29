@@ -1,5 +1,7 @@
 # 2026-10-27 Loop 实施跟踪明细
 
+T1720 本地通过。e5e11d7ea30d6ed7 的 Codex 正常场景终态通过，但 sdist 夹带 21 个运行时文件。补全固定设计排除规则，正常和恢复均检查真实源码包。两项回归先复现误放行，修复后联合测试 87+19 通过，make check-gate 通过。真实归档重查拒绝受污染包，Claude 两个干净包通过。独立构建验证嵌套运行时测试文件被排除。4e4cd1b0 的 macOS 三任务因托管机器容量不足被取消，新版另行核验。
+
 T1719 本地通过。5858beaf 在 macOS 的 audit-line-count 报 watchdog.py 414 行。本机原命令复现，拆分原生等待判定后主文件 312 行、watchdog_wait.py 113 行，保留 400 行门禁和超时规则。80 个相关测试、Ruff、mypy、make check-gate 通过。586166bc852641e6 的 Claude Code 命令行三场景已联合校验，Codex 0.177.4 独立确认插件信任后观察到 wait_pending 与 native_wait_active=true。新构建须重新验收。
 
 T1716 本地回归通过。Codex 桌面仅在 spawn_agent 请求和返回的根任务路径完全匹配且无其他身份时登记启动，不能据此登记完成。

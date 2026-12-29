@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import subprocess
 import tarfile
@@ -163,6 +164,8 @@ def _bundle(
         root.mkdir()
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         design_text = negative_design if name == "structure_rejection" else normal_design
+        if name != "structure_rejection":
+            _write_sdist(root)
         design_digest = hashlib.sha256(design_text.encode()).hexdigest()
         if name == "structure_rejection":
             (root / "design.md").write_text(design_text, encoding="utf-8")
@@ -269,6 +272,24 @@ def _bundle(
         "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "scenarios": scenarios,
     }, archive
+
+
+def _write_sdist(root: Path, extra: str | None = None) -> None:
+    (root / "dist").mkdir(exist_ok=True)
+    with tarfile.open(root / "dist/canary.tar.gz", "w:gz") as archive:
+        names = ["pyproject.toml", "src/canary_math/counter.py"]
+        for name in names + ([extra] if extra else []):
+            info = tarfile.TarInfo("canary-1/" + name)
+            info.size = 1
+            archive.addfile(info, io.BytesIO(b"x"))
+
+
+@pytest.mark.parametrize("scenario", ["normal", "controlled_recovery"])
+def test_rejects_runtime_tests_in_final_distribution(tmp_path: Path, scenario: str) -> None:
+    manifest, archive = _bundle(tmp_path)
+    _write_sdist(tmp_path / scenario, ".ae-state/.ae-runtime/lib/tests/test_vendor.py")
+    with pytest.raises(L3CoreScenarioError, match="L3_SDIST"):
+        validate_l3_core_scenarios(manifest, archive=archive)
 
 
 def test_three_core_scenarios_are_rederived_without_product_pass(

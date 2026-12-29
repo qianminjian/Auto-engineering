@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import tarfile
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,34 @@ def _archive_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _verify_sdist(root: Path) -> None:
+    """直接检查归档成员，避免嵌套 tests 目录被 Hatchling 的 include 误收。"""
+    dist = root / "dist"
+    forbidden = {".ae-state", ".ae-runtime", "_scratch", ".venv", "dist", "build", "__pycache__"}
+    if dist.is_symlink() or not dist.is_dir():
+        raise L3CoreScenarioError("L3_SDIST_MISSING")
+    try:
+        archives = list(dist.glob("*.tar.gz"))
+        if len(archives) != 1 or archives[0].is_symlink() or not archives[0].is_file():
+            raise L3CoreScenarioError("L3_SDIST_INVALID")
+        required = {"pyproject.toml", "src/canary_math/counter.py"}
+        with tarfile.open(archives[0], "r:gz") as package:
+            for member in package:
+                path = Path(member.name)
+                if (
+                    path.is_absolute() or ".." in path.parts or "\\" in member.name
+                    or forbidden.intersection(path.parts)
+                    or not (member.isfile() or member.isdir())
+                ):
+                    raise L3CoreScenarioError("L3_SDIST_UNSAFE_MEMBER")
+                if member.isfile() and member.size > 0 and len(path.parts) > 1:
+                    required.discard("/".join(path.parts[1:]))
+        if required:
+            raise L3CoreScenarioError("L3_SDIST_SOURCE_MISSING")
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise L3CoreScenarioError("L3_SDIST_UNREADABLE") from exc
+
+
 def _verify_terminal_canary(
     root: Path, *, build_id: str, host: str, normal: bool,
 ) -> dict[str, Any]:
@@ -72,6 +101,7 @@ def _verify_terminal_canary(
     _validate_canary_worker_observations(
         evidence, canary_root=root, profile="normal",
     )
+    _verify_sdist(root)
     return canary
 
 

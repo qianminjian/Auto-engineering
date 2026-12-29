@@ -21,7 +21,11 @@
 
   [tool.hatch.build.targets.sdist]
   include = ["src/", "tests/", "pyproject.toml"]
+  exclude = [".ae-state", ".ae-runtime", "_scratch", ".venv", "dist", "build", "__pycache__"]
   ```
+
+- After building, inspect the final source archive in `dist/` without extracting it.
+  Reject any forbidden directory above, including nested runtime test files.
 
 - Use a standard regular-package src layout: create an empty `src/canary_math/__init__.py`.
 - The only public import path required by this design is
