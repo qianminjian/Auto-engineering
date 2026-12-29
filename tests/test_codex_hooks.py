@@ -657,8 +657,16 @@ def test_codex_spawn_agent_keeps_handle_out_of_native_result_path(
     assert record["native_worker_handle"] == "agent-1"
 
 
+@pytest.mark.parametrize("reply, expected", [
+    ({"receiver_thread_ids": ["agent-1"]}, "agent-1"),
+    ({"task_name": "/root/architect_0"}, "/root/architect_0"),
+    ({"task_name": "/root/other"}, None),
+    ({"task_name": "/root/other/architect_0"}, None),
+    ({"task_name": "/root/architect_0", "agent_id": "other"}, None),
+])
 def test_codex_post_tool_recognizes_native_spawn_agent_tool_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    reply: dict[str, object], expected: str | None,
 ) -> None:
     """当前 Codex Hook 的 spawn_agent 名称也必须固化 Worker 句柄。"""
 
@@ -681,19 +689,28 @@ def test_codex_post_tool_recognizes_native_spawn_agent_tool_name(
         "auto_engineering.host.runtime_driver.HostRunLeaseStore.load",
         lambda _store: _active_lease(),
     )
-    raw = {"receiver_thread_ids": ["agent-1"]}
     output = StringIO()
 
     assert codex_hooks.main(StringIO(json.dumps({
         "hook_event_name": "PostToolUse", "cwd": str(tmp_path),
         "tool_name": "spawn_agent",
-        "tool_input": {"prompt": "native-prompt"}, "tool_response": raw,
+        "tool_input": (
+            {"message": "native-prompt", "task_name": "architect_0"}
+            if "task_name" in reply else {"prompt": "native-prompt"}
+        ),
+        "tool_response": reply,
     })), output) == 0
 
     path = tmp_path / str(worker["native_result_path"])
     assert not path.exists()
     observation = tmp_path / observation_relative_path("action-1", "architect-0", 1)
-    assert json.loads(observation.read_text(encoding="utf-8"))["native_worker_handle"] == "agent-1"
+    if expected is None:
+        assert not observation.exists()
+        assert "无法绑定" in json.loads(output.getvalue())["systemMessage"]
+    else:
+        record = json.loads(observation.read_text(encoding="utf-8"))
+        assert record["native_worker_handle"] == expected
+        assert record["native_status"] == "running"
 
 
 def test_codex_post_tool_persists_only_target_completed_body_byte_for_byte(

@@ -200,7 +200,8 @@ def _capture_codex_post_tool(payload: Mapping[str, object]) -> str | None:
     raw = _raw_tool_response(payload)
     if raw is None:
         return "Auto-Engineering 原生 Worker 证据未能固化：宿主未提供原始返回"
-    if _json_mapping(raw) is None:
+    response = _json_mapping(raw)
+    if response is None:
         return "Auto-Engineering 原生 Worker 回包无效，未写入结果或观察；保留当前 Action"
     from auto_engineering.host import HostPlatform
     from auto_engineering.host.native_launch_guard import (
@@ -221,6 +222,20 @@ def _capture_codex_post_tool(payload: Mapping[str, object]) -> str | None:
     if tool_name in _CODEX_SPAWN_TOOLS:
         worker = _worker_for_prompt(workers, tool_input)
         native_ids = _native_ids(raw)
+        # 桌面端仅返回根任务路径。不得用显示名覆盖其他身份或推断完成。
+        if "task_name" in response:
+            name = tool_input.get("task_name")
+            if (
+                set(response) == {"task_name"}
+                and isinstance(name, str) and name.strip() == name
+                and name not in ("", ".", "..")
+                and not any(c in name for c in ("/", "\\", "\x00"))
+                and name.isprintable()
+                and response["task_name"] == f"/root/{name}"
+            ):
+                native_ids = {f"/root/{name}"}
+            else:
+                native_ids = set()
         if (
             len(native_ids) != 1
             or not _record_codex_spawn_observation(
