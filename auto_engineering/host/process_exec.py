@@ -81,7 +81,9 @@ def _claude_stream_command(command: list[str]) -> tuple[list[str], bytes]:
     ):
         return command, b""
     message = {"type": "user", "message": {"role": "user", "content": command[-1]}}
-    return [*command[:-1], "--input-format", "stream-json"], (
+    # 提示已移入标准输入，保留分隔符会让新增选项被当作提示文本。
+    options = command[:-2] if command[-2] == "--" else command[:-1]
+    return [*options, "--input-format", "stream-json"], (
         json.dumps(message, ensure_ascii=False) + "\n"
     ).encode()
 

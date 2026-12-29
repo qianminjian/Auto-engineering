@@ -111,6 +111,8 @@ def test_claude_recovery_stream_preserves_prompt_and_only_changes_first_attempt(
     assert argv == [*command[:-1], "--input-format", "stream-json"]
     assert json.loads(data)["message"]["content"] == command[-1]
     assert data.count(b"\n") == 1
+    separated = [*command[:-1], "--", command[-1]]
+    assert process_exec._claude_stream_command(separated) == (argv, data)
     for other in (["codex", "exec"], ["claude", "--resume", *command[2:]], command[:-1]):
         assert process_exec._claude_stream_command(other) == (other, b"")
 
