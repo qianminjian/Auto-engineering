@@ -530,6 +530,9 @@ validate、tick、status、resume）都必须显式附加
    repair/Stop Report；不得继续执行 validate、submit、tick，不得把命令失败误报为 Core `ERROR`
    或启动新的 Worker。
 8. 随后依次原样执行 `operations.validate.argv` 与 `operations.submit.argv`；
+   提交前核对 `--tick --result` 后的参数必须是本次 finalize 输出的 `result.json`。
+   `outcomes.json` 和 `coordinator-result.json` 只供组装使用。若误用，重新读取当前
+   Action 的提交参数，禁止重复执行被拒绝的命令。
    禁止复制 stdout 或继续把 coordinator payload 当成完整 Result。已提交 outcome journal
    必须通过 `host_execution.recovery` 幂等复用，不得重新 spawn。
 9. `--tick` 返回下一 Action 后，立即丢弃上一 Action 的对象、工作路径、Worker handle 与

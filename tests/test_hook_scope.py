@@ -130,6 +130,44 @@ def test_active_hook_loads_installed_code_only(
     assert not (package / "__pycache__").exists()
 
 
+@pytest.mark.parametrize(("tool", "arguments", "reason"), [
+    ("apply_patch", {"input": "*** Begin Patch\n*** Add File: ../tests/x\n+x\n*** End Patch"},
+     "项目目录外"),
+    ("Bash", {"command": "ae-run dev-loop --tick --result=.ae-state/host-runtime/work/a/outcomes.json"},
+     "中间文件"),
+])
+def test_installed_codex_guard_only_blocks_the_active_session(
+    tmp_path: Path, plugin: Path, tool: str, arguments: dict[str, str], reason: str,
+) -> None:
+    from auto_engineering.host.host_run_lease import HostRunLease, HostRunLeaseStore
+
+    root = tmp_path / "project"
+    runtime = root / ".ae-state/.ae-runtime/bin/python"
+    runtime.parent.mkdir(parents=True)
+    runtime.symlink_to(sys.executable)
+    HostRunLeaseStore(root).save(HostRunLease(
+        schema_version="1.0", thread_id="thread", action_message_id="action",
+        platform="codex", host_session_id="owner", build_id="build",
+        disposition="CONTINUE", continuation_required=True, yield_allowed=False,
+    ))
+    for session in ("ordinary", "owner"):
+        result = subprocess.run(
+            [str(plugin / "hooks/codex-hook.sh"), "PreToolUse"],
+            cwd=root, env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True,
+            check=True, timeout=10, input=json.dumps({
+                "hook_event_name": "PreToolUse", "cwd": str(root),
+                "session_id": session, "tool_name": tool, "tool_input": arguments,
+            }),
+        )
+        assert result.stderr == ""
+        if session == "owner":
+            decision = json.loads(result.stdout)["hookSpecificOutput"]
+            assert decision["permissionDecision"] == "deny"
+            assert reason in decision["permissionDecisionReason"]
+        else:
+            assert result.stdout == ""
+
+
 def test_codex_session_start_records_loaded_archive_build(tmp_path: Path, plugin: Path) -> None:
     from auto_engineering.host.codex_session_binding import CodexAdapterSessionBindingStore
 

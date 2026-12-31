@@ -245,9 +245,9 @@ def reject_irreparable_action_drive(
 ) -> None:
     """OutcomeJournal 不可修后，拒绝继续驱动同一 Action。"""
 
-    if tool_name not in {"Bash", "shell", "command_execution"}:
+    if tool_name not in {"Bash", "shell", "command_execution", "exec_command"}:
         return
-    command = tool_input.get("command")
+    command = tool_input.get("command", tool_input.get("cmd"))
     if not isinstance(command, str):
         return
     try:
@@ -278,7 +278,22 @@ def reject_irreparable_action_drive(
             or lease.disposition != "CONTINUE"
         ):
             return
+        if "--tick" in tokens:
+            for index, token in enumerate(tokens):
+                if token == "--result" and index + 1 < len(tokens):
+                    value = tokens[index + 1]
+                elif token.startswith("--result="):
+                    value = token.partition("=")[2]
+                else:
+                    continue
+                path = Path(value)
+                if path.name in {"outcomes.json", "coordinator-result.json"} and (
+                    ".ae-state" in path.parts or len(path.parts) == 1
+                ):
+                    raise NativeLaunchGuardError("NATIVE_SUBMIT_INTERMEDIATE")
         record = OutcomeJournal(project_root).load(lease.action_message_id)
+    except NativeLaunchGuardError:
+        raise
     except (HostRunLeaseError, OSError, TypeError, ValueError) as exc:
         raise NativeLaunchGuardError("NATIVE_RESULT_REPAIR_STATE_INVALID") from exc
     if (

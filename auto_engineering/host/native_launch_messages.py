@@ -15,6 +15,14 @@ def guard_system_message(code: str) -> str:
     """返回宿主能直接执行的拒绝反馈，避免模型沿错误路径继续探查。"""
 
     messages = {
+        "NATIVE_WRITE_OUTSIDE_PROJECT": (
+            "已阻止写入项目目录外的文件。请根据当前项目根重新生成相对路径，"
+            "检查多余空格、上级目录和符号链接，移动时同时核对源和目标。"
+        ),
+        "NATIVE_SUBMIT_INTERMEDIATE": (
+            "已阻止提交中间文件。请按当前任务的 operations.finalize.argv 生成 result.json，"
+            "依次原样执行 operations.validate.argv 和 operations.submit.argv。"
+        ),
         "NATIVE_WORKER_PROMPT_READ_FORBIDDEN": (
             "已阻止读取 Worker prompt 正文；Coordinator 必须直接消费当前 Action 的 "
             "action.host_execution.workers[].native_launch_prompt，Worker 才能在 fresh context "

@@ -248,6 +248,10 @@ def guard_active_native_tool_call(
 
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
+    if tool_name == "apply_patch" and isinstance(tool_input, str):
+        tool_input = {"patch": tool_input}
+    if tool_name == "apply_patch" and not isinstance(tool_input, Mapping):
+        raise NativeLaunchGuardError("NATIVE_PATCH_TARGET_UNPARSEABLE")
     if not isinstance(tool_name, str) or not isinstance(tool_input, Mapping):
         return
     reject_irreparable_action_drive(

@@ -14,6 +14,8 @@ def _apply_patch_target_paths(tool_input: Mapping[str, object]) -> list[str]:
 
     patch = tool_input.get("patch")
     if not isinstance(patch, str):
+        patch = tool_input.get("input")
+    if not isinstance(patch, str):
         patch = tool_input.get("command")
     if not isinstance(patch, str):
         raise NativeLaunchGuardError("NATIVE_PATCH_TARGET_UNPARSEABLE")
@@ -46,7 +48,11 @@ def mutation_target_paths(
     if tool_name == "apply_patch":
         return _apply_patch_target_paths(tool_input)
     path = tool_path(tool_input)
-    return [path] if path else []
+    if path is None or any(
+        tool_input[key] != path for key in ("file_path", "filepath", "path") if key in tool_input
+    ):
+        raise NativeLaunchGuardError("AE_STATE_MUTATION_UNPARSEABLE")
+    return [path]
 
 
 def resolved_mutation_targets(values: Sequence[str], project_root: Path) -> list[str]:
@@ -60,9 +66,14 @@ def resolved_mutation_targets(values: Sequence[str], project_root: Path) -> list
     for value in values:
         try:
             target = Path(value)
-            resolved = (target if target.is_absolute() else root / target).resolve()
+            candidate = target if target.is_absolute() else root / target
+            resolved = candidate.resolve()
+            # 删除、移动和替换符号链接时，实际修改的是父目录中的目录项。
+            parent = candidate.parent.resolve()
         except (OSError, RuntimeError, ValueError) as exc:
             raise NativeLaunchGuardError("AE_STATE_MUTATION_UNPARSEABLE") from exc
+        if not parent.is_relative_to(root) or root not in resolved.parents:
+            raise NativeLaunchGuardError("NATIVE_WRITE_OUTSIDE_PROJECT")
         expanded.extend((value, str(resolved)))
     return expanded
 

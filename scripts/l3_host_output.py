@@ -25,10 +25,8 @@ from auto_engineering.host.worker_observation import (
     WorkerObservationContractError,
     WorkerObservationRecord,
 )
-
-
-class L3HostOutputError(ValueError):
-    """原始宿主流缺失、改写或与场景身份冲突。"""
+from scripts.l3_codex_output import L3HostOutputError as L3HostOutputError
+from scripts.l3_codex_output import codex_jsonl as _codex_jsonl
 
 
 def _relative_output(root: Path, relative: str) -> Path:
@@ -54,58 +52,6 @@ def _verified_output_bytes(source: Path, entry: dict[str, Any]) -> bytes:
     ):
         raise L3HostOutputError("L3_HOST_OUTPUT_DIGEST_MISMATCH")
     return raw
-
-
-def _codex_jsonl(raw: bytes, *, completed: bool) -> tuple[str, ...]:
-    try:
-        lines = [json.loads(line) for line in raw.splitlines()]
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID") from exc
-    if not lines or any(not isinstance(item, dict) for item in lines):
-        raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-    session_ids: list[str] = []
-    in_turn = False
-    last_type = None
-    for event in lines:
-        kind = event.get("type")
-        if not isinstance(kind, str) or not kind:
-            raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-        if kind == "thread.started":
-            if session_ids and last_type != "turn.completed":
-                raise L3HostOutputError("L3_CODEX_OUTPUT_NOT_TERMINAL")
-            session_id = event.get("thread_id")
-            if not isinstance(session_id, str) or not session_id.strip() or session_id in session_ids:
-                raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-            session_ids.append(session_id)
-            last_type = kind
-            continue
-        if not session_ids:
-            raise L3HostOutputError("L3_CODEX_OUTPUT_INVALID")
-        last_type = kind
-        if kind == "turn.started":
-            if in_turn:
-                raise L3HostOutputError("L3_CODEX_TURN_SEQUENCE_INVALID")
-            in_turn = True
-            continue
-        if kind == "turn.failed":
-            raise L3HostOutputError("L3_CODEX_TURN_FAILED")
-        if kind != "turn.completed":
-            continue
-        if not in_turn:
-            raise L3HostOutputError("L3_CODEX_TURN_SEQUENCE_INVALID")
-        in_turn = False
-        usage = event.get("usage")
-        if not isinstance(usage, dict) or any(
-            isinstance(usage.get(key), bool)
-            or not isinstance(usage.get(key), int)
-            or usage[key] < 0
-            for key in ("input_tokens", "output_tokens")
-        ):
-            raise L3HostOutputError("L3_CODEX_USAGE_MISSING")
-    # 仅受控恢复的第一次运行允许在末轮执行中断开。
-    if last_type != "turn.completed" and (completed or not in_turn):
-        raise L3HostOutputError("L3_CODEX_OUTPUT_NOT_TERMINAL")
-    return tuple(session_ids)
 
 
 def _codex_hook_bindings(
@@ -392,7 +338,7 @@ def validate_l3_host_outputs(
                 raise L3HostOutputError("L3_HOST_OUTPUT_SOURCE_INVALID")
             if host == "codex":
                 codex_sessions.extend(_codex_jsonl(
-                    raw, completed=name != "controlled_recovery" or index == 1,
+                    raw, completed=name != "controlled_recovery" or index == 1, root=root,
                 ))
             else:
                 attempt = attempt_manifest_path(source)
