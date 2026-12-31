@@ -1,5 +1,9 @@
 # 2026-10-27 Loop 实施跟踪明细
 
+T1722 本地通过，桌面待验。桌面 wait_agent 只传 timeout_ms 时，限当前任务唯一且有启动记录的桌面子任务。等待完成消息不充当业务终态。 旧版 16ebc9ca73cac847 的 Codex 结构拒绝已独立校验。正常开发缺 Worker 观测，独立 SessionStart 探针成功，对话 Hook 失败原因未定，额度中断排查。Claude 桌面无法打开。双宿主和业务验收未完成。
+
+T1721 本地通过，实机待验。活动 Loop 会话的文件工具逐个核对源、目标及符号链接，拒绝越过项目根。首次提交拦截把中间工作文件传给 --tick 的错误，保持未启动项目无干扰。 补充拒绝缺失或冲突路径及检查 Codex 文件变更。未覆盖任意 Shell 写入或未触发 Hook 的情况。两项相关测试 256 通过，另有场景 74 通过（补充缺失与冲突路径前），check-gate 34 通过，Ruff、定向 mypy 和本地候选包 79bed6061adac3bc 校验通过，尚未安装。
+
 T1720 本地通过。e5e11d7ea30d6ed7 的 Codex 正常场景终态通过，但 sdist 夹带 21 个运行时文件。补全固定设计排除规则，正常和恢复均检查真实源码包。两项回归先复现误放行，修复后联合测试 87+19 通过，make check-gate 通过。真实归档重查拒绝受污染包，Claude 两个干净包通过。独立构建验证嵌套运行时测试文件被排除。4e4cd1b0 的 macOS 三任务因托管机器容量不足被取消，新版另行核验。
 
 T1719 本地通过。5858beaf 在 macOS 的 audit-line-count 报 watchdog.py 414 行。本机原命令复现，拆分原生等待判定后主文件 312 行、watchdog_wait.py 113 行，保留 400 行门禁和超时规则。80 个相关测试、Ruff、mypy、make check-gate 通过。586166bc852641e6 的 Claude Code 命令行三场景已联合校验，Codex 0.177.4 独立确认插件信任后观察到 wait_pending 与 native_wait_active=true。新构建须重新验收。

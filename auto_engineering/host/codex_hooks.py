@@ -25,6 +25,9 @@ from auto_engineering.host.codex_native_result import (
     raw_tool_response as _raw_tool_response,
 )
 from auto_engineering.host.codex_wait_observation import (
+    desktop_wait_targets,
+)
+from auto_engineering.host.codex_wait_observation import (
     record_codex_spawn_observation as _record_codex_spawn_observation,
 )
 from auto_engineering.host.codex_wait_observation import (
@@ -246,14 +249,20 @@ def _capture_codex_post_tool(payload: Mapping[str, object]) -> str | None:
             return "Auto-Engineering 原生 Worker 证据未能固化：spawn 无法绑定 Worker"
         return "Auto-Engineering 原生 Worker 启动事实已固化"
 
-    targets = _target_ids(tool_input)
+    desktop_wait = tool_name == "collaboration.wait_agent" and set(tool_input) == {"timeout_ms"}
+    targets = (
+        desktop_wait_targets(project_root, workers, pending=True)
+        if desktop_wait else _target_ids(tool_input)
+    )
     if not targets or len(set(targets)) != len(targets):
         return "Auto-Engineering 原生 Worker 证据未能固化：wait target 缺失或重复；禁止继续 wait"
     messages: list[str] = []
     for target_id in targets:
         worker = _worker_for_target(workers, project_root, target_id)
-        completed = _completed_body(raw, target_id)
-        observed_native_status = _native_wait_status(raw, target_id, completed)
+        completed = None if desktop_wait else _completed_body(raw, target_id)
+        observed_native_status = (
+            "running" if desktop_wait else _native_wait_status(raw, target_id, completed)
+        )
         native_saved = completed is None
         if completed is not None and worker is not None:
             native_saved = _write_native_bytes(
@@ -297,9 +306,6 @@ def _reserve_codex_pre_wait(payload: Mapping[str, object], project_root: Path) -
     tool_input = payload.get("tool_input")
     if tool_name not in _CODEX_WAIT_TOOLS or not isinstance(tool_input, Mapping):
         return True, ""
-    targets = _target_ids(tool_input)
-    if not targets or len(set(targets)) != len(targets):
-        return False, "wait target 缺失或重复"
     from auto_engineering.host import HostPlatform
     from auto_engineering.host.native_launch_guard import active_native_workers
     from auto_engineering.host.runtime_driver import HostRunLeaseStore
@@ -308,6 +314,11 @@ def _reserve_codex_pre_wait(payload: Mapping[str, object], project_root: Path) -
         workers = active_native_workers(project_root=project_root, platform=HostPlatform.CODEX)
         if lease is None or not workers:
             return False, "当前 Action/Worker 不可用"
+        targets = _target_ids(tool_input)
+        if tool_name == "collaboration.wait_agent" and set(tool_input) == {"timeout_ms"}:
+            targets = desktop_wait_targets(project_root, workers, pending=False)
+        if not targets or len(set(targets)) != len(targets):
+            return False, "wait target 缺失或重复"
         return _reserve_codex_wait_intents(
             project_root, workers, targets=targets, action_id=lease.action_message_id,
         )

@@ -48,6 +48,32 @@ def _observation_record(project_root: Path, action_id: str, worker: Mapping[str,
     return previous
 
 
+def desktop_wait_targets(
+    root: Path, workers: list[Mapping[str, object]], *, pending: bool,
+) -> list[str]:
+    """桌面无目标等待只绑定单个已确认的当前子任务。"""
+    from auto_engineering.host.runtime_driver import HostRunLeaseStore
+
+    if len(workers) != 1:
+        return []
+    try:
+        lease = HostRunLeaseStore(root).load()
+        if lease is None:
+            return []
+        record = _observation_record(root, lease.action_message_id, workers[0])
+    except (OSError, TypeError, ValueError):
+        return []
+    if record is None or not record.owner_known:
+        return []
+    handle = record.native_worker_handle
+    if (
+        record.native_status != ("wait_pending" if pending else "running")
+        or not handle or not handle.startswith("/root/") or handle.count("/") != 2
+    ):
+        return []
+    return [handle]
+
+
 def reserve_codex_wait_intents(
     project_root: Path,
     workers: list[Mapping[str, object]],

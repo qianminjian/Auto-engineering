@@ -711,6 +711,24 @@ def test_codex_post_tool_recognizes_native_spawn_agent_tool_name(
         record = json.loads(observation.read_text(encoding="utf-8"))
         assert record["native_worker_handle"] == expected
         assert record["native_status"] == "running"
+        if expected == "/root/architect_0":
+            worker["worker_observation"] = {"max_waits": 3, "wait_timeout_ms": 300_000}
+            wait = {
+                "tool_name": "collaboration.wait_agent", "cwd": str(tmp_path),
+                "tool_input": {"timeout_ms": 300_000},
+            }
+            reserve = codex_hooks._reserve_codex_pre_wait
+            assert not reserve({**wait, "tool_input": {"targets": []}}, tmp_path)[0]
+            assert reserve(wait, tmp_path)[0]
+            assert not reserve(wait, tmp_path)[0]
+            assert codex_hooks.main(StringIO(json.dumps({
+                **wait, "hook_event_name": "PostToolUse",
+                "tool_response": {"message": "Wait completed.", "timed_out": False},
+            })), StringIO()) == 0
+            after = json.loads(observation.read_text(encoding="utf-8"))
+            assert after["native_status"] == "running"
+            assert after["wait_attempt"] == 1
+            assert not path.exists()
 
 
 def test_codex_post_tool_persists_only_target_completed_body_byte_for_byte(
