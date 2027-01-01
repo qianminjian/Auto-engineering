@@ -392,6 +392,28 @@ def test_explicit_resume_preserves_first_run_evidence(
     assert json.loads(resume_finish.read_text(encoding="utf-8"))["exit_code"] == 0
 
 
+def test_claude_resume_does_not_reopen_interrupt_input(tmp_path: Path) -> None:
+    wrapper, host, project = _prepare_adapter(tmp_path)
+    claude = project / "claude"
+    shutil.copyfile(host, claude)
+    claude.chmod(0o755)
+    env = build_test_subprocess_env({"FAKE_BUILD_ID": "candidate-build"})
+    for resume in (False, True):
+        if resume:
+            env["AE_CLAUDE_RECOVERY_STREAM"] = "1"
+            with claude.open("a", encoding="utf-8") as script:
+                script.write('case " $* " in *" --input-format stream-json "*) exit 42;; esac\n')
+        result = subprocess.run(
+            [str(wrapper), "--project-root", str(project),
+             "--output", str(project / f"run-{resume}.jsonl"),
+             "--expect-build-id", "candidate-build", *(["--resume-existing"] if resume else []),
+             "--", str(claude), "-p", "--output-format", "stream-json",
+             "--", "/auto-engineering:dev-loop 继续"],
+            cwd=project, env=env, capture_output=True, text=True, timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+
+
 def test_explicit_resume_rejects_mismatched_or_missing_evidence(tmp_path: Path) -> None:
     wrapper, host, project = _prepare_adapter(tmp_path)
     env = build_test_subprocess_env({"FAKE_BUILD_ID": "candidate-build"})

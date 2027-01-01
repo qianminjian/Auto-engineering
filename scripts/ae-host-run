@@ -217,6 +217,10 @@ run_host_command() {
     if [ "$AE_COMMAND_PLATFORM" = "claude-code" ]; then
         host_executable=$1
         shift
+        # 只有首次受控中断需要保留输入管道。接续会话结束后应直接退出。
+        if [ "$RESUME_EXISTING" -eq 1 ]; then
+            unset AE_CLAUDE_RECOVERY_STREAM
+        fi
         if [ "$ATTEMPT" -eq 0 ]; then
             exec "$AE_RUNTIME_PYTHON" -m auto_engineering.host.process_exec \
                 --controller-identity "$identity_path.controller" \
