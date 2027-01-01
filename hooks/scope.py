@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -37,6 +38,65 @@ def late_worker(runtime: Path, session: str) -> bool:
     return False
 
 
+def diagnose(root: Path, payload: dict) -> None:
+    """仅追加到操作者预建的私有文件，分类值全部来自固定集合。"""
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        return
+    path = root / ".ae-codex-diagnostic.jsonl"
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return
+        import fcntl
+
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size >= 65536):
+                return
+            event = payload.get("hook_event_name")
+            tool = payload.get("tool_name")
+            names = ("spawn_agent", "wait_agent", "wait", "Agent", "Bash", "exec_command",
+                     "collaboration.spawn_agent", "collaboration.wait_agent",
+                     "collaborationspawn_agent", "collaborationwait_agent",
+                     "collaboration__spawn_agent", "collaboration__wait_agent",
+                     "multi_agent_v1__spawn_agent", "multi_agent_v1__wait_agent",
+                     "multi_agent_v1wait_agent", "multi_agent_v1.wait_agent")
+            fields = {"task_name", "message", "prompt", "agent_id", "timeout_ms", "targets",
+                      "timed_out", "status", "result", "last_assistant_message", "tool_response",
+                      "tool_input", "tool_output", "tool_result", "agent_type", "instructions",
+                      "agent_path", "nickname", "id", "name", "agent_name", "agent_ids", "items"}
+            lease = read_record(root / ".ae-state/host-runtime/active-lease.json")
+            binding = "no_lease" if not lease else (
+                "owner" if lease.get("host_session_id") == payload.get("session_id") else "different_session"
+            )
+            record = {"event": event if event in ("PreToolUse", "PostToolUse", "Stop",
+                                                  "SubagentStop", "SessionStart", "SessionEnd") else "other",
+                      "tool": tool if tool in names else "other", "fields": sorted(fields & payload.keys()),
+                      "binding": binding, "root_handle": str(payload.get("agent_id", "")).startswith("/root/")}
+            for key, source in (("input", "tool_input"), ("output", "tool_response")):
+                obj = payload.get(source)
+                if isinstance(obj, str):
+                    try:
+                        obj = json.loads(obj)
+                    except (ValueError, RecursionError):
+                        obj = None
+                record[key] = sorted(fields & obj.keys()) if isinstance(obj, dict) else []
+                if isinstance(obj, dict):
+                    record[key + "_extra"] = bool(obj.keys() - fields)
+                    if key == "output" and isinstance(obj.get("task_name"), str):
+                        record["root_handle"] = obj["task_name"].startswith("/root/")
+            line = (json.dumps(record) + "\n").encode()
+            if info.st_size + len(line) <= 65536:
+                os.write(fd, line)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, RuntimeError):
+        # 诊断不可用时不影响真实回调，也不把本机路径写入宿主。
+        return
+
+
 def active_root(host: str) -> Path | None:
     payload = json.load(sys.stdin)
     if not isinstance(payload, dict):
@@ -50,6 +110,8 @@ def active_root(host: str) -> Path | None:
     root = Path(cwd).resolve(strict=True)
     if not root.is_dir() or "\n" in str(root):
         return None
+    if host == "codex":
+        diagnose(root, payload)
     if (
         host == "codex"
         and os.environ.get("AE_CODEX_HOOK_EVENT") == "SessionStart"

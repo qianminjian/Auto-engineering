@@ -291,7 +291,11 @@ def test_archive_cli_installs_and_verifies_exact_release(
     payload = json.loads(capsys.readouterr().out)
     assert payload["hook_activation"] == {
         "status": "not_verified",
-        "message": "Codex Hook 尚未验证启用；请在 Codex 输入 /hooks，审查并信任 Auto-Engineering 钩子。",
+        "message": (
+            "Codex 钩子尚未验证。即使版本号不变，更新插件内容也可能需要重新审核。"
+            "请在启动审核或 /hooks 中逐项核对 Auto-Engineering 钩子，"
+            "确认信任后新建对话验证。旧对话可能仍沿用更新前的状态。"
+        ),
     }
 
 
